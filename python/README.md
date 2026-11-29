@@ -1,6 +1,8 @@
-# `pydeepgraph` — WebGPU Billion-Point & Graph Widget for Python, DuckDB & Marimo
+# `pydeepgraph` — WebGPU Billion-Point Pyramid, Embedding & Ego-Network Widget for Python, DuckDB & Marimo
 
-`pydeepgraph` brings [`deepgraph`](https://github.com/kai-erlenbusch/deepgraph)'s pure-WebGPU `.arrowtiles` pyramid engine into **Marimo**, **JupyterLab**, **VS Code Notebooks**, and **Google Colab** via [`anywidget`](https://anywidget.dev/).
+`pydeepgraph` brings [`deepgraph`](https://github.com/kai-erlenbusch/deepgraph)'s pure-WebGPU `.arrowtiles` spatial pyramid, embedding, and ego-network engine into **Marimo**, **JupyterLab**, **VS Code Notebooks**, and **Google Colab** via [`anywidget`](https://anywidget.dev/).
+
+> **Scope Note:** `pydeepgraph` renders coordinates from `.arrowtiles` spatial pyramids, precomputed 2D embeddings (UMAP, NCVis, t-SNE, PCA), or chart axes, paired with static overview edges (`<= 100,000` `DGE1` binary Bézier arcs) and `< 5 ms` out-of-core Parquet CSR 1-hop ego neighborhoods. Browser-resident $O(V + E)$ force-directed spring simulation is intentionally out of scope.
 
 ## Quick Start
 
@@ -11,7 +13,17 @@ import pydeepgraph as dg
 w = dg.plot("lmsys_full_v01.arrowtiles", color="model")
 
 # 2. Or pass any Polars / Pandas / PyArrow / DuckDB relation (auto-built & cached via arrowtiles)
-w = dg.plot(df, x="umap_x", y="umap_y", color="cluster", edges="spatial_knn")
+w = dg.plot(df, x="umap_x", y="umap_y", color="cluster", edges="2d_euclidean_knn")
+
+# 3. Pre-index multi-million-edge graphs into co-sorted Parquet CSR (`ROW_GROUP_SIZE=8,192`)
+#    for `< 5 ms` row-group zonemap hover lookups (`0` RAM-resident graph, `0` nodes.parquet hover reads):
+dg.build_canonical_edges_parquet(
+    raw_edges_df,
+    "edges_csr.parquet",
+    nodes="nodes_sorted.parquet",
+    x_column="x",
+    y_column="y",
+)
 ```
 
 ### Reactive Marimo Integration (`mo.ui.anywidget`)
@@ -25,8 +37,10 @@ view = mo.ui.anywidget(
         "lmsys_full_v01.arrowtiles",
         x="x",
         y="y",
-        sidecar=prompts_parquet,
-        edges="spatial_knn",
+        sidecar="nodes_sorted.parquet",
+        edges="edges_csr.parquet",
+        static_edges="overview_bridges.parquet",  # chunked <= 512 KiB `DGE1` binary stream
+        pinned_edge_style={"width": [1.5, 3.2], "colorHex": 0xFBBF24},
         interaction_mode="brush",
     )
 )

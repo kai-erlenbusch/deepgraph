@@ -259,7 +259,7 @@ test.describe('Step 3A — Curved Quadratic Bézier Graph & Ego-Network Arcs (In
             const curv = 0.28;
             plot.setEdges(
                 [{ sourceRowId: 40064, targetRowId: 38479, source: src, target: dst, curvature: curv, colorHex: 0x00ffaa }],
-                { width: 3.6, opacity: 1.0, directed: false, animatePulse: false }
+                { width: 3.6, opacity: 1.0, directed: false, animatePulse: false, filterMode: 'ignore' }
             );
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
@@ -346,26 +346,26 @@ test.describe('Step 3A — Curved Quadratic Bézier Graph & Ego-Network Arcs (In
                     weight: (i % 10) / 10,
                 });
             }
-            plot.setEdges(edges, { width: 1.1, opacity: 0.45, animatePulse: false });
+            plot.setEdges(edges, { width: 1.1, opacity: 0.45, animatePulse: false, filterMode: 'auto' });
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
             return diag.edgeOverlay.getLiveGpuBytes();
         });
-        // 512 B dynamic uniform buffer + 25,000 * 48 B (1,200,000 B) = 1,200,512 B
-        expect(edges25kBytes).toBe(25_000 * 48 + 512);
+        // 768 B dynamic uniform buffer (3 x 256 B) + 25,000 * 48 B (1,200,000 B) = 1,200,768 B
+        expect(edges25kBytes).toBe(25_000 * 48 + 768);
 
         const shimmer25k = await measureStationaryShimmer(page);
         console.log('[1b. 25,000 Static Bézier Arcs Shimmer]', JSON.stringify(shimmer25k));
         expect(shimmer25k.litPixels).toBeGreaterThan(80_000);
         expect(shimmer25k.changedPixels).toBe(0);
 
-        // Clear static edges -> staticLayer GPUBuffer immediately destroyed (leaves 512 B uniform buffer)
+        // Clear static edges -> staticLayer GPUBuffer immediately destroyed (leaves 768 B uniform buffer)
         const afterClearStaticBytes = await page.evaluate(async () => {
             const { plot, diag } = (window as any).__edgesCtx;
             plot.setEdges([]);
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
             return diag.edgeOverlay.getLiveGpuBytes();
         });
-        expect(afterClearStaticBytes).toBe(512);
+        expect(afterClearStaticBytes).toBe(768);
 
         // =========================================================================
         // 2. ASYNC `resolveEdges` ('hover' ABORT SUPERSESSION + 'click' PIN + 2s TRANSITION)
@@ -480,12 +480,17 @@ test.describe('Step 3A — Curved Quadratic Bézier Graph & Ego-Network Arcs (In
             (plot as any).renderLoop.stop();
             (plot as any).rendererWrapper.updateCameraUniforms();
             const { current, previous } = (plot as any).buildProjectionContexts((plot as any).session);
-            (plot as any).computeRasterizer.render(diag.camera, store, (enc: any, view: any) => {
-                diag.edgeOverlay.encodePass(enc, view, diag.camera, store, current, previous);
-            });
+            (plot as any).computeRasterizer.render(
+                diag.camera,
+                store,
+                (enc: any, view: any) => {
+                    diag.edgeOverlay.encodePass(enc, view, diag.camera, store, current, previous);
+                },
+                current
+            );
             const bytesMidTransition = diag.edgeOverlay.getLiveGpuBytes();
             const staticNullCulledInstances = (diag.edgeOverlay as any).staticLayer.instanceCount;
-            const egoValidInstances = (diag.edgeOverlay as any).egoLayer.instanceCount;
+            const egoValidInstances = (diag.edgeOverlay as any).pinnedEgoLayer.instanceCount;
             return {
                 pinnedBytesBeforeMove,
                 bytesMidTransition,
@@ -520,13 +525,268 @@ test.describe('Step 3A — Curved Quadratic Bézier Graph & Ego-Network Arcs (In
             '[2b. Click-Pinned Ego Arcs, Null-Chart Cull & 2s Transition]',
             JSON.stringify({ ...pinnedAndMidTransition, ...midTransLit })
         );
-        // 512 B uniform + 2 * 48 B = 608 B (static null-attr edge was culled -> 0 static buffer bytes!)
-        expect(pinnedAndMidTransition.pinnedBytesBeforeMove).toBe(512 + 2 * 48);
+        // 768 B uniform + 2 * 48 B = 864 B (static null-attr edge was culled -> 0 static buffer bytes!)
+        expect(pinnedAndMidTransition.pinnedBytesBeforeMove).toBe(768 + 2 * 48);
         expect(pinnedAndMidTransition.staticNullCulledInstances).toBe(0);
         expect(pinnedAndMidTransition.egoValidInstances).toBe(2);
-        expect(pinnedAndMidTransition.bytesMidTransition).toBe(512 + 2 * 48);
+        expect(pinnedAndMidTransition.bytesMidTransition).toBe(768 + 2 * 48);
         expect(midTransLit.lit).toBeGreaterThan(50);
-        expect(midTransLit.bytesAfterClearSelection).toBe(512);
+        expect(midTransLit.bytesAfterClearSelection).toBe(768);
+
+        // =========================================================================
+        // 2c. v0.1.3 HORIZON 1: 3-SLOT COEXISTENCE, UNLOADED NEIGHBOR CLICK-TO-HOP,
+        //     DGE1 COLUMNAR CROSS-FILTERING (`rect` + `setFilteredRowIds`) & UNIFORM-ONLY STYLE
+        // =========================================================================
+        await page.evaluate(async () => {
+            const { plot, diag } = (window as any).__edgesCtx;
+            plot.setFilter(null);
+            plot.setEncoding({ x: null, y: null });
+            diag.tileStore.isTransitioning = false;
+            diag.tileStore.transitionT = 1.0;
+            (plot as any).renderLoop.start();
+            plot.fitView();
+            // Override resolveEdges to emit real neighbor IDs including an unloaded synthetic neighbor `99999999` at (50, 50)
+            (plot as any).resolveEdges = async (hit: any) => [
+                {
+                    sourceRowId: hit.rowId,
+                    targetRowId: 99999999,
+                    source: { x: hit.spatialX, y: hit.spatialY },
+                    target: { x: 50.0, y: 50.0 },
+                    sourceAttributes: hit.attributes,
+                    targetAttributes: { num_of_tokens: 210, model: 'gpt-4' },
+                    weight: 0.95,
+                },
+            ];
+            plot.setEdges([
+                {
+                    source: { x: 15, y: 15 },
+                    target: { x: 85, y: 85 },
+                    weight: 0.5,
+                },
+            ]);
+            plot.setViewport({ x: 88.76073587009975, y: 69.12738843695004, zoom: 128 });
+            const d = performance.now() + 6000;
+            while (performance.now() < d) {
+                await new Promise((r) => setTimeout(r, 40));
+                const tm: any = diag.getTileManager();
+                if (tm && tm.loadingTiles.size === 0 && tm.currentMaxZ >= 4) break;
+            }
+        });
+
+        // Click 40064 to pin slot 1 (`pinnedEgoLayer`), then hover 38479 to populate slot 2 (`hoverEgoLayer`) simultaneously!
+        const clickHits: any[] = [];
+        await page.evaluate(() => {
+            (window as any).__clickHits = [];
+            (window as any).__edgesCtx.plot.on('click', (h: any) => {
+                if (h) (window as any).__clickHits.push(h);
+            });
+        });
+        await page.mouse.click(centerPageX, centerPageY);
+        await expect
+            .poll(
+                async () =>
+                    await page.evaluate(
+                        () => (window as any).__edgesCtx.diag.edgeOverlay.pinnedEgoLayer.instanceCount
+                    ),
+                { timeout: 5000 }
+            )
+            .toBe(1);
+
+        // Move viewport to 38479 and hover it -> verify all 3 slots (`static` + `pinnedEgo` + `hoverEgo`) are live simultaneously!
+        await page.evaluate(async () => {
+            const { plot, diag } = (window as any).__edgesCtx;
+            plot.setViewport({ x: 87.7994427209227, y: 29.497411031549206, zoom: 128 });
+            const d = performance.now() + 6000;
+            while (performance.now() < d) {
+                await new Promise((r) => setTimeout(r, 40));
+                const tm: any = diag.getTileManager();
+                if (tm && tm.loadingTiles.size === 0 && tm.currentMaxZ >= 4) break;
+            }
+        });
+        await page.mouse.move(centerPageX - 30, centerPageY - 30);
+        await page.mouse.move(centerPageX, centerPageY);
+        await expect
+            .poll(
+                async () => {
+                    await page.mouse.move(centerPageX, centerPageY);
+                    return await page.evaluate(
+                        () => (window as any).__edgesCtx.diag.edgeOverlay.hoverEgoLayer.instanceCount
+                    );
+                },
+                { timeout: 5000, intervals: [50, 80] }
+            )
+            .toBe(1);
+
+        const threeSlotState = await page.evaluate(() => {
+            const eo = (window as any).__edgesCtx.diag.edgeOverlay;
+            const ho = (window as any).__edgesCtx.diag.highlightOverlay;
+            const firstClick = (window as any).__clickHits[0];
+            return {
+                staticCount: eo.staticLayer.instanceCount,
+                pinnedCount: eo.pinnedEgoLayer.instanceCount,
+                hoverCount: eo.hoverEgoLayer.instanceCount,
+                neighborMarkers: ho.neighborMarkers.length,
+                hasSpatialXY:
+                    Number.isFinite(firstClick?.spatialX) && Number.isFinite(firstClick?.spatialY),
+            };
+        });
+        console.log('[2c-1. 3-Slot Coexistence + Neighbor Marker]', JSON.stringify(threeSlotState));
+        expect(threeSlotState.staticCount).toBe(1);
+        expect(threeSlotState.pinnedCount).toBe(1);
+        expect(threeSlotState.hoverCount).toBe(1);
+        expect(threeSlotState.neighborMarkers).toBe(1);
+        expect(threeSlotState.hasSpatialXY).toBe(true);
+        void clickHits;
+
+        // Frame unloaded neighbor `99999999` at (50.0, 50.0) in isolated empty space and click it -> Click-to-Hop!
+        await page.evaluate(async () => {
+            const { plot } = (window as any).__edgesCtx;
+            plot.setViewport({ x: 50.0, y: 50.0, zoom: 64 });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        });
+        await page.mouse.click(centerPageX, centerPageY);
+        await expect
+            .poll(
+                async () =>
+                    await page.evaluate(() =>
+                        (window as any).__clickHits.some((h: any) => h.rowId === 99999999)
+                    ),
+                { timeout: 5000 }
+            )
+            .toBe(true);
+
+        // Verify DGE1 ColumnarEdgeBatch cross-filter (`rect` + `setFilteredRowIds` worker probe) & uniform-only `setEdgeStyle`
+        const filterAndDge1Check = await page.evaluate(async () => {
+            const { plot, diag } = (window as any).__edgesCtx;
+            const { encodeDge1ColumnarEdgeBatch, decodeDge1ColumnarEdgeBatch } = await import(
+                '/src/edgeBinaryCodec.ts'
+            );
+            plot.clearSelection();
+            plot.fitView();
+
+            const encoded = encodeDge1ColumnarEdgeBatch({
+                count: 1,
+                sourceXY: new Float64Array([20.0, 50.0]),
+                targetXY: new Float64Array([80.0, 50.0]),
+                sourceRowIds: new BigUint64Array([40064n]),
+                targetRowIds: new BigUint64Array([38479n]),
+                colorHexes: new Uint32Array([0x00ffcc]),
+            });
+            const batch = decodeDge1ColumnarEdgeBatch(encoded);
+            plot.setEdges(batch, {
+                width: 3.4,
+                curvature: 0.0,
+                opacity: 1.0,
+                directed: false,
+                animatePulse: false,
+                filterMode: 'auto',
+            });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            // Uniform-only style tweak (`width` + `opacity`) must NOT clear `isPackedForAxisKey`
+            plot.setEdgeStyle({ width: 3.8, opacity: 0.98 });
+            const keptPackedAfterUniformPatch = diag.edgeOverlay.staticLayer.isPackedForAxisKey;
+
+            // 1. Worker `setFilteredRowIds` probe: `[40064n]` excludes target `38479n` -> bit4 (`dstNonGeoOk=16`) cleared!
+            await plot.setFilteredRowIds([40064n]);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const flagsExcluded = new Uint32Array(diag.edgeOverlay.staticLayer.cpuPackedBuf)[11];
+
+            // 2. Worker `setFilteredRowIds` probe: `[40064n, 38479n]` includes both -> bits 3 & 4 (`8 | 16 = 24`) set!
+            await plot.setFilteredRowIds([40064n, 38479n]);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const flagsIncluded = new Uint32Array(diag.edgeOverlay.staticLayer.cpuPackedBuf)[11];
+
+            // 3. String > 2^53-1 & negative signed bigint EdgeSpec rowIds + concurrent setFilteredRowIds(ids) -> setFilteredRowIds(null) race
+            const bigGaiaStr = '5900000000000000123';
+            const negInt64Big = -9223372036854775800n;
+            const extractedNb = (plot as any).extractNeighborMarkersFromEdges(
+                {
+                    rowId: 40064,
+                    screenX: 0,
+                    screenY: 0,
+                    dataX: 10,
+                    dataY: 10,
+                    spatialX: 10,
+                    spatialY: 10,
+                    attributes: {},
+                },
+                [
+                    {
+                        sourceRowId: 40064,
+                        targetRowId: bigGaiaStr,
+                        source: { x: 10, y: 10 },
+                        target: { x: 30, y: 30 },
+                    },
+                    {
+                        sourceRowId: 40064,
+                        targetRowId: negInt64Big,
+                        source: { x: 10, y: 10 },
+                        target: { x: 40, y: 40 },
+                    },
+                ]
+            );
+            const extractedGaiaStr = extractedNb[0]?.rowIdBigInt?.toString() ?? '';
+            const extractedNegStr = extractedNb[1]?.rowIdBigInt?.toString() ?? '';
+
+            // Fire `setFilteredRowIds([40064n])` without awaiting, immediately superseded by `setFilteredRowIds(null)`!
+            const pRace1 = plot.setFilteredRowIds([40064n]);
+            const pRace2 = plot.setFilteredRowIds(null);
+            await Promise.all([pRace1, pRace2]);
+            const tmAfterRace: any = diag.getTileManager();
+            const workerFilterAfterClearRace = Boolean(tmAfterRace?.hasActiveRowIdFilter);
+
+            // Non-finite `ColumnarEdgeBatch.count` (`NaN`) safely resolves to `rawCount === 0`
+            plot.setEdges({
+                count: Number.NaN,
+                sourceXY: new Float64Array(0),
+                targetXY: new Float64Array(0),
+            });
+            const nanBatchRawCount = diag.edgeOverlay.staticLayer.rawCount;
+
+            plot.setEdges([]);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            return {
+                keptPackedAfterUniformPatch,
+                srcDstOkWhenTargetExcluded: (flagsExcluded & 24) >>> 3,
+                srcDstOkWhenBothIncluded: (flagsIncluded & 24) >>> 3,
+                extractedGaiaStr,
+                extractedNegStr,
+                workerFilterAfterClearRace,
+                nanBatchRawCount,
+                retainedCpuAfterClear: diag.edgeOverlay.getRetainedCpuBytes(),
+            };
+        });
+        console.log('[2c-2. DGE1 + Worker RowId Probe + Uniform Style]', JSON.stringify(filterAndDge1Check));
+        expect(filterAndDge1Check.keptPackedAfterUniformPatch).toBe(true);
+        expect(filterAndDge1Check.srcDstOkWhenTargetExcluded).toBe(1); // src=1, dst=0 -> bitmask 0b01 = 1
+        expect(filterAndDge1Check.srcDstOkWhenBothIncluded).toBe(3); // src=1, dst=1 -> bitmask 0b11 = 3
+        expect(filterAndDge1Check.extractedGaiaStr).toBe('5900000000000000123');
+        expect(filterAndDge1Check.extractedNegStr).toBe('-9223372036854775800');
+        expect(filterAndDge1Check.workerFilterAfterClearRace).toBe(false);
+        expect(filterAndDge1Check.nanBatchRawCount).toBe(0);
+        expect(filterAndDge1Check.retainedCpuAfterClear).toBe(0);
+
+        // Verify clicking empty space in `'pan'` mode clears active `rect` brush and emits `brush: { kind: 'none' }`!
+        await page.evaluate(() => {
+            const plot = (window as any).__edgesCtx.plot;
+            (window as any).__panClearBrushes = [];
+            plot.on('brush', (c: any) => (window as any).__panClearBrushes.push(c));
+            plot.setInteractionMode('pan');
+            plot.setFilter({ rect: { minX: 0, maxX: 5, minY: 0, maxY: 5 } });
+        });
+        await page.locator('canvas').first().click({ position: { x: 4, y: 4 } });
+        const panEmptyClearCheck = await page.evaluate(async () => {
+            await new Promise((r) => setTimeout(r, 80));
+            const plot = (window as any).__edgesCtx.plot;
+            const brushes = (window as any).__panClearBrushes as any[];
+            return {
+                filterAfterClick: plot.getFilter(),
+                lastBrushKind: brushes.at(-1)?.kind ?? null,
+            };
+        });
+        expect(panEmptyClearCheck.filterAfterClick).toBeNull();
+        expect(panEmptyClearCheck.lastBrushKind).toBe('none');
 
         // =========================================================================
         // 3. DETERMINISTIC ZERO-LEAK GPU TEARDOWN

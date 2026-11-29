@@ -1,28 +1,121 @@
-import type { EdgeSpec, EdgeStyleOptions } from '../lib/types.ts';
-import { projectDataToWorld64, type AxisProjectionContext } from './FilterGpuResources.ts';
+import type {
+    ColumnarEdgeBatch,
+    EdgeFilterMode,
+    EdgeSpec,
+    EdgeStyleOptions,
+} from '../lib/types.ts';
+import {
+    buildGlobalFilterUniformsAndLassoWGSL,
+    evaluateNonGeoFilterColumnarCpu,
+    evaluateNonGeoFilterCpu,
+    FilterGpuResources,
+    GLOBAL_FILTER_UNIFORM_BYTES,
+    parseOptionalRowId64,
+    projectDataToWorld64,
+    type AxisProjectionContext,
+} from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
 import type { TileGpuStore } from './TileGpuStore.ts';
 
 export const MAX_EDGES_PER_LAYER = 100_000;
+export type EdgeLayerSlotName = 'static' | 'pinnedEgo' | 'hoverEgo';
+
 const BEZIER_SEGMENTS = 16;
-const VERTS_PER_INSTANCE = BEZIER_SEGMENTS * 6; // 96 vertices per curved ribbon
+const VERTS_PER_INSTANCE = (BEZIER_SEGMENTS + 1) * 2; // 34 vertices per curved triangle-strip ribbon (0 B index buffer)
 // 12 x 4B = 48 B/instance:
 // [0..3]: srcRelX, srcRelY, dstRelX, dstRelY (target axis world - anchor64)
 // [4..7]: prevSrcRelX, prevSrcRelY, prevDstRelX, prevDstRelY (prev axis world - prevAnchor64)
 // [8..11]: normWeight_f32, curvature_f32, rgbaPacked_u32, edgeFlags_u32
 const BYTES_PER_EDGE_INSTANCE = 48;
 const EDGE_UNIFORM_BINDING_SIZE = 128;
-const EDGE_UNIFORM_SLOT_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment (slot 0 = static, slot 1 = ego)
+const EDGE_UNIFORM_SLOT_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment
+const EDGE_UNIFORM_SLOT_COUNT = 3; // slot 0 = static, slot 1 = pinnedEgo, slot 2 = hoverEgo (768 B total)
 
-interface PackedEdgeLayer {
+const EP_BATCH_HAS_SRC_ID = 1;
+const EP_BATCH_HAS_DST_ID = 2;
+const EP_BATCH_HAS_DIR_OVERRIDE = 4;
+const EP_BATCH_DIR_VALUE = 8;
+const EP_BATCH_HAS_COLOR_OVERRIDE = 16;
+
+// Packed per-instance `u32[base + 11]` (`in.colorAndFlags.y` in WGSL):
+// bit 0: isDirected
+// bits 1..2: filterModeCode (0 = 'ignore', 1 = 'auto', 2 = 'both', 3 = 'either')
+// bit 3: srcNonGeoOk
+// bit 4: dstNonGeoOk
+// bit 5: hasSrcRowId
+// bit 6: hasDstRowId
+const INSTANCE_FLAG_DIRECTED = 1;
+const INSTANCE_FLAG_SRC_NON_GEO_OK = 8;
+const INSTANCE_FLAG_DST_NON_GEO_OK = 16;
+const INSTANCE_FLAG_HAS_SRC_ROW_ID = 32;
+const INSTANCE_FLAG_HAS_DST_ROW_ID = 64;
+
+export interface PackedEdgeLayer {
     specs: EdgeSpec[];
+    batch: ColumnarEdgeBatch | null;
+    rawCount: number;
+    truncated: boolean;
+    dataGen: number;
     gpuBuffer: GPUBuffer | null;
+    cpuPackedBuf: ArrayBuffer | null;
+    packedEdgeIndices: Uint32Array | null;
+    rowIdEndpointMask: Uint8Array | null;
+    rowIdMaskSeq: number;
     instanceCount: number;
     anchorWorldX: number;
     anchorWorldY: number;
     prevAnchorWorldX: number;
     prevAnchorWorldY: number;
     packedAxisKey: string;
+    isPackedForAxisKey: boolean;
+    packedNonGeoRev: number;
+}
+
+function createEmptyEdgeLayer(): PackedEdgeLayer {
+    return {
+        specs: [],
+        batch: null,
+        rawCount: 0,
+        truncated: false,
+        dataGen: 0,
+        gpuBuffer: null,
+        cpuPackedBuf: null,
+        packedEdgeIndices: null,
+        rowIdEndpointMask: null,
+        rowIdMaskSeq: -1,
+        instanceCount: 0,
+        anchorWorldX: 0,
+        anchorWorldY: 0,
+        prevAnchorWorldX: 0,
+        prevAnchorWorldY: 0,
+        packedAxisKey: '',
+        isPackedForAxisKey: false,
+        packedNonGeoRev: -1,
+    };
+}
+
+function isColumnarEdgeBatch(
+    edges: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch
+): edges is ColumnarEdgeBatch {
+    return (
+        typeof edges === 'object' &&
+        edges !== null &&
+        !Array.isArray(edges) &&
+        typeof (edges as ColumnarEdgeBatch).count === 'number'
+    );
+}
+
+function encodeFilterModeCode(mode: EdgeFilterMode): number {
+    switch (mode) {
+        case 'ignore':
+            return 0;
+        case 'auto':
+            return 1;
+        case 'both':
+            return 2;
+        case 'either':
+            return 3;
+    }
 }
 
 function packColorRgbaU32(hex: number, alpha01: number): number {
@@ -30,53 +123,70 @@ function packColorRgbaU32(hex: number, alpha01: number): number {
     const g = (hex >>> 8) & 0xff;
     const b = hex & 0xff;
     const a = Math.max(0, Math.min(255, Math.round(alpha01 * 255)));
-    return ((r | (g << 8) | (b << 16) | (a << 24)) >>> 0);
+    return (r | (g << 8) | (b << 16) | (a << 24)) >>> 0;
+}
+
+function estimateColumnarBatchCpuBytes(batch: ColumnarEdgeBatch | null): number {
+    if (!batch) return 0;
+    const seen = new Set<ArrayBufferLike>();
+    let total = 0;
+    const addView = (v: unknown) => {
+        if (ArrayBuffer.isView(v)) {
+            if (!seen.has(v.buffer)) {
+                seen.add(v.buffer);
+                total += v.buffer.byteLength;
+            }
+        }
+    };
+    addView(batch.sourceXY);
+    addView(batch.targetXY);
+    addView(batch.sourceRowIds);
+    addView(batch.targetRowIds);
+    addView(batch.endpointFlags);
+    addView(batch.weights);
+    addView(batch.curvatures);
+    addView(batch.colorHexes);
+    if (batch.sourceAttributes) {
+        for (const v of Object.values(batch.sourceAttributes)) addView(v);
+    }
+    if (batch.targetAttributes) {
+        for (const v of Object.values(batch.targetAttributes)) addView(v);
+    }
+    return total;
 }
 
 /**
- * Instanced Plain-WebGPU Quadratic Bézier Graph & Ego-Network Arc Pass (`Step 3A`).
+ * Instanced Plain-WebGPU 3-Slot Quadratic Bézier Graph & Ego-Network Arc Pass (`v0.1.3`).
  *
- * - Renders up to `100,000` curved arcs per layer (`staticLayer` + `egoLayer`) using
- *   `GPUBufferUsage.VERTEX` instance attributes (`0` storage buffers, `1` `128 B` uniform buffer).
- * - Projects endpoints into `Float64` dataset-anchor-relative world coordinates (`1D RTO`) once
- *   when edges or axes change, then uploads **only `128 B` of `Float64` camera-relative `RTC`
- *   uniforms per frame** (`O(1)` CPU per pan/zoom/transition frame at `180 FPS`).
- * - Right-handed perpendicular control-point offset automatically separates `A -> B` and `B -> A`
- *   bidirectional edges; `animatePulse` defaults to `false` (`0.0000%` stationary shimmer).
+ * - Renders up to `100,000` curved arcs per layer across 3 independent dynamic-uniform slots
+ *   (`staticLayer` @ `0`, `pinnedEgoLayer` @ `256`, `hoverEgoLayer` @ `512` -> `768 B` total)
+ *   using 34-vertex `triangle-strip` ribbons (`0` storage buffers, `0 B` index buffer).
+ * - Binds `FilterGpuResources.globalFilterBuffer` at `@binding(1)` so 2D brush and 64-vertex
+ *   freehand lasso cross-filters execute at `180 FPS` directly in WGSL in target world space
+ *   prior to 2-second axis transition `mix(...)`.
  */
 export class EdgeOverlay {
     private rendererWrapper: Renderer;
+    private filterResources: FilterGpuResources;
     private device!: GPUDevice;
     private pipeline!: GPURenderPipeline;
     private bindGroupLayout!: GPUBindGroupLayout;
     private uniformBuffer: GPUBuffer | null = null;
     private bindGroup: GPUBindGroup | null = null;
-    private uniformStaging = new ArrayBuffer(EDGE_UNIFORM_SLOT_STRIDE * 2);
+    private boundFilterBuffer: GPUBuffer | null = null;
+    private uniformStaging = new ArrayBuffer(EDGE_UNIFORM_SLOT_STRIDE * EDGE_UNIFORM_SLOT_COUNT);
     private uniformF32 = new Float32Array(this.uniformStaging);
 
-    private staticLayer: PackedEdgeLayer = {
-        specs: [],
-        gpuBuffer: null,
-        instanceCount: 0,
-        anchorWorldX: 0,
-        anchorWorldY: 0,
-        prevAnchorWorldX: 0,
-        prevAnchorWorldY: 0,
-        packedAxisKey: '',
-    };
+    public staticLayer: PackedEdgeLayer = createEmptyEdgeLayer();
+    public pinnedEgoLayer: PackedEdgeLayer = createEmptyEdgeLayer();
+    public hoverEgoLayer: PackedEdgeLayer = createEmptyEdgeLayer();
 
-    private egoLayer: PackedEdgeLayer = {
-        specs: [],
-        gpuBuffer: null,
-        instanceCount: 0,
-        anchorWorldX: 0,
-        anchorWorldY: 0,
-        prevAnchorWorldX: 0,
-        prevAnchorWorldY: 0,
-        packedAxisKey: '',
-    };
+    /** @internal Backwards-compatible alias for `pinnedEgoLayer`. */
+    public get egoLayer(): PackedEdgeLayer {
+        return this.pinnedEgoLayer;
+    }
 
-    private style: Required<EdgeStyleOptions> = {
+    private staticStyle: Required<EdgeStyleOptions> = {
         width: 1.35,
         weightDomain: [0.0, 1.0],
         curvature: 0.18,
@@ -84,91 +194,470 @@ export class EdgeOverlay {
         colorHex: 0x7dd3fc,
         directed: true,
         animatePulse: false,
+        filterMode: 'auto',
     };
+
+    private pinnedStyle: Required<EdgeStyleOptions> = {
+        width: [1.15, 2.6],
+        weightDomain: [0.0, 1.0],
+        curvature: 0.18,
+        opacity: 0.86,
+        colorHex: 0xfbbf24,
+        directed: true,
+        animatePulse: false,
+        filterMode: 'auto',
+    };
+
+    private pinnedExplicitKeys = new Set<keyof EdgeStyleOptions>();
+    private activeRowIdFilterSeq = 0;
 
     private initialized = false;
     private disposed = false;
 
-    constructor(rendererWrapper: Renderer, initialStyle?: EdgeStyleOptions) {
+    constructor(
+        rendererWrapper: Renderer,
+        filterResources: FilterGpuResources,
+        initialStyle?: EdgeStyleOptions,
+        initialPinnedStyle?: EdgeStyleOptions
+    ) {
         this.rendererWrapper = rendererWrapper;
+        this.filterResources = filterResources;
         if (initialStyle) {
             this.setStyle(initialStyle);
+        }
+        if (initialPinnedStyle) {
+            this.setPinnedStyle(initialPinnedStyle);
         }
     }
 
     public get isPulseAnimated(): boolean {
         return (
-            this.style.animatePulse &&
-            (this.staticLayer.specs.length > 0 || this.egoLayer.specs.length > 0)
+            (this.staticStyle.animatePulse &&
+                (this.staticLayer.rawCount > 0 || this.hoverEgoLayer.rawCount > 0)) ||
+            (this.pinnedStyle.animatePulse && this.pinnedEgoLayer.rawCount > 0)
         );
     }
 
-    public setStyle(patch: EdgeStyleOptions): void {
-        if (patch.width !== undefined) this.style.width = patch.width;
+    public get activeStaticEdges(): number {
+        return this.staticLayer.instanceCount;
+    }
+
+    public get activeEgoEdges(): number {
+        return this.pinnedEgoLayer.instanceCount + this.hoverEgoLayer.instanceCount;
+    }
+
+    public get edgesTruncated(): boolean {
+        return (
+            this.staticLayer.truncated ||
+            this.pinnedEgoLayer.truncated ||
+            this.hoverEgoLayer.truncated
+        );
+    }
+
+    private invalidateLayerPacking(layer: PackedEdgeLayer): void {
+        layer.packedAxisKey = '';
+        layer.isPackedForAxisKey = false;
+        layer.packedNonGeoRev = -1;
+    }
+
+    private releaseLayerBuffers(layer: PackedEdgeLayer, clearInput: boolean): void {
+        if (layer.gpuBuffer) {
+            layer.gpuBuffer.destroy();
+            layer.gpuBuffer = null;
+        }
+        layer.cpuPackedBuf = null;
+        layer.packedEdgeIndices = null;
+        layer.instanceCount = 0;
+        if (clearInput) {
+            layer.specs = [];
+            layer.batch = null;
+            layer.rawCount = 0;
+            layer.truncated = false;
+            layer.rowIdEndpointMask = null;
+            layer.rowIdMaskSeq = -1;
+            this.invalidateLayerPacking(layer);
+        }
+    }
+
+    private applyStylePatch(
+        target: Required<EdgeStyleOptions>,
+        patch: EdgeStyleOptions
+    ): boolean {
+        let needsInstanceRepack = false;
+        if (patch.width !== undefined) {
+            if (Array.isArray(patch.width)) {
+                const w0 = patch.width[0];
+                const w1 = patch.width[1];
+                if (Number.isFinite(w0) && Number.isFinite(w1)) {
+                    target.width = [
+                        Math.max(0.1, Math.min(64.0, w0)),
+                        Math.max(0.1, Math.min(64.0, w1)),
+                    ];
+                }
+            } else if (Number.isFinite(patch.width)) {
+                target.width = Math.max(0.1, Math.min(64.0, patch.width));
+            }
+        }
         if (patch.weightDomain !== undefined) {
-            this.style.weightDomain = [patch.weightDomain[0], patch.weightDomain[1]];
+            const d0 = patch.weightDomain[0];
+            const d1 = patch.weightDomain[1];
+            if (
+                Number.isFinite(d0) &&
+                Number.isFinite(d1) &&
+                (target.weightDomain[0] !== d0 || target.weightDomain[1] !== d1)
+            ) {
+                target.weightDomain = [d0, d1];
+                needsInstanceRepack = true;
+            }
         }
         if (patch.curvature !== undefined && Number.isFinite(patch.curvature)) {
-            this.style.curvature = Math.max(-1.5, Math.min(1.5, patch.curvature));
+            const clamped = Math.max(-1.5, Math.min(1.5, patch.curvature));
+            if (target.curvature !== clamped) {
+                target.curvature = clamped;
+                needsInstanceRepack = true;
+            }
         }
         if (patch.opacity !== undefined && Number.isFinite(patch.opacity)) {
-            this.style.opacity = Math.max(0.0, Math.min(1.0, patch.opacity));
+            target.opacity = Math.max(0.0, Math.min(1.0, patch.opacity));
         }
         if (patch.colorHex !== undefined && Number.isFinite(patch.colorHex)) {
-            this.style.colorHex = patch.colorHex >>> 0;
+            const c = patch.colorHex >>> 0;
+            if (target.colorHex !== c) {
+                target.colorHex = c;
+                needsInstanceRepack = true;
+            }
         }
-        if (patch.directed !== undefined) this.style.directed = Boolean(patch.directed);
+        if (patch.directed !== undefined) {
+            const dir = Boolean(patch.directed);
+            if (target.directed !== dir) {
+                target.directed = dir;
+                needsInstanceRepack = true;
+            }
+        }
         if (patch.animatePulse !== undefined) {
-            this.style.animatePulse = Boolean(patch.animatePulse);
+            target.animatePulse = Boolean(patch.animatePulse);
         }
-        // Force instance repack on next frame if per-edge defaults (color/curvature/weightDomain) changed
-        this.staticLayer.packedAxisKey = '';
-        this.egoLayer.packedAxisKey = '';
+        if (patch.filterMode !== undefined && target.filterMode !== patch.filterMode) {
+            target.filterMode = patch.filterMode;
+            needsInstanceRepack = true;
+        }
+        return needsInstanceRepack;
     }
 
-    public setStaticEdges(edges: ReadonlyArray<EdgeSpec>, style?: EdgeStyleOptions): void {
+    public setStyle(patch: EdgeStyleOptions): void {
+        const repackStatic = this.applyStylePatch(this.staticStyle, patch);
+        if (repackStatic) {
+            this.invalidateLayerPacking(this.staticLayer);
+            this.invalidateLayerPacking(this.hoverEgoLayer);
+        }
+
+        // Propagate shared geometry/filter defaults to `pinnedStyle` unless explicitly customized via `setPinnedStyle`
+        const inheritedForPinned: EdgeStyleOptions = {};
+        if (patch.width !== undefined && !this.pinnedExplicitKeys.has('width')) {
+            inheritedForPinned.width = patch.width;
+        }
+        if (patch.weightDomain !== undefined && !this.pinnedExplicitKeys.has('weightDomain')) {
+            inheritedForPinned.weightDomain = patch.weightDomain;
+        }
+        if (patch.curvature !== undefined && !this.pinnedExplicitKeys.has('curvature')) {
+            inheritedForPinned.curvature = patch.curvature;
+        }
+        if (patch.directed !== undefined && !this.pinnedExplicitKeys.has('directed')) {
+            inheritedForPinned.directed = patch.directed;
+        }
+        if (patch.animatePulse !== undefined && !this.pinnedExplicitKeys.has('animatePulse')) {
+            inheritedForPinned.animatePulse = patch.animatePulse;
+        }
+        if (patch.filterMode !== undefined && !this.pinnedExplicitKeys.has('filterMode')) {
+            inheritedForPinned.filterMode = patch.filterMode;
+        }
+        if (this.applyStylePatch(this.pinnedStyle, inheritedForPinned)) {
+            this.invalidateLayerPacking(this.pinnedEgoLayer);
+        }
+    }
+
+    public setPinnedStyle(patch: EdgeStyleOptions): void {
+        for (const k of Object.keys(patch) as (keyof EdgeStyleOptions)[]) {
+            if (patch[k] !== undefined) {
+                this.pinnedExplicitKeys.add(k);
+            }
+        }
+        if (this.applyStylePatch(this.pinnedStyle, patch)) {
+            this.invalidateLayerPacking(this.pinnedEgoLayer);
+        }
+    }
+
+    private assignLayerInput(
+        layer: PackedEdgeLayer,
+        edges: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch
+    ): void {
+        layer.dataGen++;
+        layer.rowIdEndpointMask = null;
+        layer.rowIdMaskSeq = -1;
+        this.invalidateLayerPacking(layer);
+
+        if (isColumnarEdgeBatch(edges)) {
+            const inCount = Number.isFinite(edges.count) ? Math.max(0, Math.trunc(edges.count)) : 0;
+            const capped = Math.min(inCount, MAX_EDGES_PER_LAYER);
+            if (capped === 0) {
+                this.releaseLayerBuffers(layer, true);
+                return;
+            }
+            layer.specs = [];
+            layer.batch = capped === inCount ? edges : { ...edges, count: capped, truncated: true };
+            layer.rawCount = capped;
+            layer.truncated = Boolean(edges.truncated) || inCount > MAX_EDGES_PER_LAYER;
+            return;
+        }
+
+        const inCount = edges.length;
+        if (inCount === 0) {
+            this.releaseLayerBuffers(layer, true);
+            return;
+        }
+        layer.batch = null;
+        layer.specs = inCount > MAX_EDGES_PER_LAYER ? edges.slice(0, MAX_EDGES_PER_LAYER) : Array.from(edges);
+        layer.rawCount = layer.specs.length;
+        layer.truncated = inCount > MAX_EDGES_PER_LAYER;
+    }
+
+    public setStaticEdges(
+        edges: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch,
+        style?: EdgeStyleOptions
+    ): void {
         if (this.disposed) return;
         if (style) this.setStyle(style);
-        this.staticLayer.specs = edges.slice(0, MAX_EDGES_PER_LAYER);
-        this.staticLayer.packedAxisKey = '';
-        if (this.staticLayer.specs.length === 0 && this.staticLayer.gpuBuffer) {
-            this.staticLayer.gpuBuffer.destroy();
-            this.staticLayer.gpuBuffer = null;
-            this.staticLayer.instanceCount = 0;
-        }
+        this.assignLayerInput(this.staticLayer, edges);
     }
 
-    public setEgoEdges(edges: ReadonlyArray<EdgeSpec>): void {
+    public setPinnedEgoEdges(
+        edges: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch,
+        style?: EdgeStyleOptions
+    ): void {
         if (this.disposed) return;
-        this.egoLayer.specs = edges.slice(0, MAX_EDGES_PER_LAYER);
-        this.egoLayer.packedAxisKey = '';
-        if (this.egoLayer.specs.length === 0 && this.egoLayer.gpuBuffer) {
-            this.egoLayer.gpuBuffer.destroy();
-            this.egoLayer.gpuBuffer = null;
-            this.egoLayer.instanceCount = 0;
-        }
+        if (style) this.setPinnedStyle(style);
+        this.assignLayerInput(this.pinnedEgoLayer, edges);
+    }
+
+    public setHoverEgoEdges(edges: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch): void {
+        if (this.disposed) return;
+        this.assignLayerInput(this.hoverEgoLayer, edges);
+    }
+
+    /** Backwards-compatible alias setting pinned ego edges. */
+    public setEgoEdges(edges: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch): void {
+        this.setPinnedEgoEdges(edges);
+    }
+
+    public clearPinnedEgoEdges(): void {
+        if (this.disposed) return;
+        this.pinnedEgoLayer.dataGen++;
+        this.releaseLayerBuffers(this.pinnedEgoLayer, true);
+    }
+
+    public clearHoverEgoEdges(): void {
+        if (this.disposed) return;
+        this.hoverEgoLayer.dataGen++;
+        this.releaseLayerBuffers(this.hoverEgoLayer, true);
     }
 
     public clearEgoEdges(): void {
-        this.setEgoEdges([]);
+        this.clearPinnedEgoEdges();
+        this.clearHoverEgoEdges();
     }
 
     public clearAll(): void {
-        this.setStaticEdges([]);
-        this.setEgoEdges([]);
+        if (this.disposed) return;
+        this.staticLayer.dataGen++;
+        this.releaseLayerBuffers(this.staticLayer, true);
+        this.clearEgoEdges();
+    }
+
+    private getLayerBySlot(slot: EdgeLayerSlotName): PackedEdgeLayer {
+        if (slot === 'static') return this.staticLayer;
+        if (slot === 'pinnedEgo') return this.pinnedEgoLayer;
+        return this.hoverEgoLayer;
+    }
+
+    public setActiveRowIdFilterSeq(seq: number): void {
+        this.activeRowIdFilterSeq = seq;
+        this.staticLayer.packedNonGeoRev = -1;
+        this.pinnedEgoLayer.packedNonGeoRev = -1;
+        this.hoverEgoLayer.packedNonGeoRev = -1;
+    }
+
+    public clearRowIdMasks(seq: number): void {
+        this.activeRowIdFilterSeq = seq;
+        for (const layer of [this.staticLayer, this.pinnedEgoLayer, this.hoverEgoLayer]) {
+            layer.rowIdEndpointMask = null;
+            layer.rowIdMaskSeq = seq;
+            layer.packedNonGeoRev = -1;
+        }
+    }
+
+    public invalidateAllLayerPacking(): void {
+        for (const layer of [this.staticLayer, this.pinnedEgoLayer, this.hoverEgoLayer]) {
+            layer.isPackedForAxisKey = false;
+            layer.packedAxisKey = '';
+            layer.packedNonGeoRev = -1;
+        }
+    }
+
+    /**
+     * Collects unboxed 64-bit `row_id`s for all endpoints in `slot` so `ViewerLayer` can
+     * probe them off-main-thread on `pmtiles.worker.ts` without any `Map<bigint, boolean>`.
+     */
+    public collectLayerProbeRowIds(slot: EdgeLayerSlotName): {
+        dataGen: number;
+        rawCount: number;
+        epPresence: Uint8Array;
+        probeIds: BigUint64Array;
+    } | null {
+        const layer = this.getLayerBySlot(slot);
+        const N = layer.rawCount;
+        if (N === 0) return null;
+
+        const epPresence = new Uint8Array(N);
+        let idCount = 0;
+
+        if (layer.batch) {
+            const b = layer.batch;
+            const epFlags = b.endpointFlags;
+            for (let i = 0; i < N; i++) {
+                const hasSrc = epFlags
+                    ? (epFlags[i] & EP_BATCH_HAS_SRC_ID) !== 0 && Boolean(b.sourceRowIds)
+                    : Boolean(b.sourceRowIds && i < b.sourceRowIds.length);
+                const hasDst = epFlags
+                    ? (epFlags[i] & EP_BATCH_HAS_DST_ID) !== 0 && Boolean(b.targetRowIds)
+                    : Boolean(b.targetRowIds && i < b.targetRowIds.length);
+                let mask = 0;
+                if (hasSrc) {
+                    mask |= 1;
+                    idCount++;
+                }
+                if (hasDst) {
+                    mask |= 2;
+                    idCount++;
+                }
+                epPresence[i] = mask;
+            }
+            const probeIds = new BigUint64Array(idCount);
+            let cursor = 0;
+            for (let i = 0; i < N; i++) {
+                const m = epPresence[i];
+                if ((m & 1) !== 0 && b.sourceRowIds) {
+                    const v = b.sourceRowIds[i];
+                    probeIds[cursor++] =
+                        typeof v === 'bigint' ? BigInt.asUintN(64, v) : BigInt(v >>> 0);
+                }
+                if ((m & 2) !== 0 && b.targetRowIds) {
+                    const v = b.targetRowIds[i];
+                    probeIds[cursor++] =
+                        typeof v === 'bigint' ? BigInt.asUintN(64, v) : BigInt(v >>> 0);
+                }
+            }
+            return { dataGen: layer.dataGen, rawCount: N, epPresence, probeIds };
+        }
+
+        const tempIds = new BigUint64Array(N * 2);
+        for (let i = 0; i < N; i++) {
+            const e = layer.specs[i];
+            const sId = parseOptionalRowId64(e.sourceRowId);
+            const tId = parseOptionalRowId64(e.targetRowId);
+            let mask = 0;
+            if (sId !== null) {
+                mask |= 1;
+                tempIds[idCount++] = sId;
+            }
+            if (tId !== null) {
+                mask |= 2;
+                tempIds[idCount++] = tId;
+            }
+            epPresence[i] = mask;
+        }
+        return {
+            dataGen: layer.dataGen,
+            rawCount: N,
+            epPresence,
+            probeIds: idCount === tempIds.length ? tempIds : tempIds.slice(0, idCount),
+        };
+    }
+
+    public applyLayerProbedMask(
+        slot: EdgeLayerSlotName,
+        expectedDataGen: number,
+        filterSeq: number,
+        epPresence: Uint8Array,
+        probedMatches: Uint8Array,
+        matchStartOffset = 0
+    ): number {
+        const layer = this.getLayerBySlot(slot);
+        let cursor = matchStartOffset;
+        const N = epPresence.length;
+        const mask = new Uint8Array(N);
+        for (let i = 0; i < N; i++) {
+            const pres = epPresence[i];
+            let allowed = 3;
+            if ((pres & 1) !== 0) {
+                if (!probedMatches[cursor++]) allowed &= ~1;
+            }
+            if ((pres & 2) !== 0) {
+                if (!probedMatches[cursor++]) allowed &= ~2;
+            }
+            mask[i] = allowed;
+        }
+        if (layer.dataGen === expectedDataGen) {
+            layer.rowIdEndpointMask = mask;
+            layer.rowIdMaskSeq = filterSeq;
+            layer.packedNonGeoRev = -1;
+        }
+        return cursor;
     }
 
     public init(): boolean {
         if (this.disposed) return false;
-        if (this.initialized) return true;
+        if (this.initialized) {
+            if (
+                this.filterResources.globalFilterBuffer &&
+                this.boundFilterBuffer !== this.filterResources.globalFilterBuffer &&
+                this.uniformBuffer
+            ) {
+                this.boundFilterBuffer = this.filterResources.globalFilterBuffer;
+                this.bindGroup = this.device.createBindGroup({
+                    layout: this.bindGroupLayout,
+                    entries: [
+                        {
+                            binding: 0,
+                            resource: {
+                                buffer: this.uniformBuffer,
+                                offset: 0,
+                                size: EDGE_UNIFORM_BINDING_SIZE,
+                            },
+                        },
+                        {
+                            binding: 1,
+                            resource: {
+                                buffer: this.boundFilterBuffer,
+                                offset: 0,
+                                size: GLOBAL_FILTER_UNIFORM_BYTES,
+                            },
+                        },
+                    ],
+                });
+            }
+            return true;
+        }
 
         const device = this.rendererWrapper.device;
         if (!device) return false;
+        if (!this.filterResources.init() || !this.filterResources.globalFilterBuffer) {
+            return false;
+        }
         this.device = device;
 
         this.uniformBuffer = this.device.createBuffer({
-            label: 'EdgeOverlay_GlobalUniforms_512B',
-            size: EDGE_UNIFORM_SLOT_STRIDE * 2,
+            label: 'EdgeOverlay_GlobalUniforms_768B',
+            size: EDGE_UNIFORM_SLOT_STRIDE * EDGE_UNIFORM_SLOT_COUNT,
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
 
@@ -181,18 +670,19 @@ struct EdgeUniforms {
     projAndScreen: vec4<f32>,
     // x = dpr, y = minWidthCssPx, z = maxWidthCssPx, w = transitionT
     widthAndTrans: vec4<f32>,
-    // x = baseOpacity, y = globalTime, z = flags (bit0=isTransitioning, bit1=animatePulse, bit2=isLightBg), w = pad
+    // x = baseOpacity, y = globalTime, z = flags (bit0=isTrans, bit1=animatePulse, bit2=isLightBg, bit3=allowUnselectedDim), w = pad
     styleAndFlags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: EdgeUniforms;
+${buildGlobalFilterUniformsAndLassoWGSL(1)}
 
 struct VSIn {
     @builtin(vertex_index) vid: u32,
     @location(0) curEndpoints: vec4<f32>,  // srcRelX, srcRelY, dstRelX, dstRelY
     @location(1) prevEndpoints: vec4<f32>, // prevSrcRelX, prevSrcRelY, prevDstRelX, prevDstRelY
     @location(2) weightCurv: vec2<f32>,    // normWeight, curvature
-    @location(3) colorAndFlags: vec2<u32>, // rgbaPacked, bit0=directed
+    @location(3) colorAndFlags: vec2<u32>, // rgbaPacked, edgeFlags
 };
 
 struct VSOut {
@@ -203,6 +693,45 @@ struct VSOut {
     @location(3) vColor: vec4<f32>,
     @location(4) @interpolate(flat) vDirected: u32,
 };
+
+fn cull_vertex() -> VSOut {
+    var out: VSOut;
+    out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+    out.vCrossPx = 0.0;
+    out.vHalfStrokePx = 0.0;
+    out.vT = 0.0;
+    out.vColor = vec4<f32>(0.0);
+    out.vDirected = 0u;
+    return out;
+}
+
+fn eval_endpoint_geo_ok(
+    pt: vec2<f32>,
+    checkGeo: bool,
+    hasRect: bool,
+    hasLasso: bool,
+    nVerts: u32
+) -> bool {
+    if (!checkGeo) {
+        return true;
+    }
+    if (hasRect) {
+        if (pt.x < filterU.rectRelBounds.x || pt.x > filterU.rectRelBounds.y ||
+            pt.y < filterU.rectRelBounds.z || pt.y > filterU.rectRelBounds.w) {
+            return false;
+        }
+    }
+    if (hasLasso) {
+        if (pt.x < filterU.lassoRelAabb.x || pt.x > filterU.lassoRelAabb.y ||
+            pt.y < filterU.lassoRelAabb.z || pt.y > filterU.lassoRelAabb.w) {
+            return false;
+        }
+        if (!eval_lasso_contains(pt.x, pt.y, nVerts)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 fn eval_qbezier(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, t: f32) -> vec2<f32> {
     let omt = 1.0 - t;
@@ -222,18 +751,50 @@ fn eval_qbezier_tan(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, t: f32) -> vec2
 
 @vertex
 fn vs_main(in: VSIn) -> VSOut {
-    var out: VSOut;
     let flags = u32(u.styleAndFlags.z);
     let isTrans = (flags & 1u) != 0u;
+    let allowUnselectedDim = (flags & 8u) != 0u;
 
-    var srcRelCam = vec2<f32>(
+    let targetSrcRelCam = vec2<f32>(
         u.rtcOffsets.x + in.curEndpoints.x,
         u.rtcOffsets.y - in.curEndpoints.y
     );
-    var dstRelCam = vec2<f32>(
+    let targetDstRelCam = vec2<f32>(
         u.rtcOffsets.x + in.curEndpoints.z,
         u.rtcOffsets.y - in.curEndpoints.w
     );
+
+    // Evaluate 2D brush/lasso in target space BEFORE transition mix() (ComputeRasterizer parity)
+    let eFlags = in.colorAndFlags.y;
+    let modeCode = (eFlags >> 1u) & 3u;
+    var filterAlphaMul = 1.0;
+
+    if (modeCode != 0u) {
+        let activeFlags = filterU.header.x;
+        let hasRect = (activeFlags & 4u) != 0u;
+        let hasLasso = (activeFlags & 8u) != 0u;
+        let nVerts = filterU.header.y;
+
+        let srcNonGeoOk = (eFlags & 8u) != 0u;
+        let dstNonGeoOk = (eFlags & 16u) != 0u;
+        let checkSrcGeo = select(true, (eFlags & 32u) != 0u, modeCode == 1u);
+        let checkDstGeo = select(true, (eFlags & 64u) != 0u, modeCode == 1u);
+
+        let srcOk = srcNonGeoOk && eval_endpoint_geo_ok(targetSrcRelCam, checkSrcGeo, hasRect, hasLasso, nVerts);
+        let dstOk = dstNonGeoOk && eval_endpoint_geo_ok(targetDstRelCam, checkDstGeo, hasRect, hasLasso, nVerts);
+        let edgeSelected = select(srcOk && dstOk, srcOk || dstOk, modeCode == 3u);
+
+        if (!edgeSelected) {
+            let unselAlpha = select(0.0, filterU.styleParams.x, allowUnselectedDim);
+            if (unselAlpha <= 0.001) {
+                return cull_vertex();
+            }
+            filterAlphaMul = unselAlpha;
+        }
+    }
+
+    var srcRelCam = targetSrcRelCam;
+    var dstRelCam = targetDstRelCam;
 
     if (isTrans) {
         let prevSrcCam = vec2<f32>(
@@ -261,14 +822,8 @@ fn vs_main(in: VSIn) -> VSOut {
 
     let chord = p2 - p0;
     let chordLen = length(chord);
-    if (chordLen < 0.35) {
-        out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
-        out.vCrossPx = 0.0;
-        out.vHalfStrokePx = 0.0;
-        out.vT = 0.0;
-        out.vColor = vec4<f32>(0.0);
-        out.vDirected = 0u;
-        return out;
+    if (!(chordLen >= 0.35 && chordLen < 1e15)) {
+        return cull_vertex();
     }
 
     let dir = chord / chordLen;
@@ -284,23 +839,13 @@ fn vs_main(in: VSIn) -> VSOut {
     let minBox = min(min(p0, p1), p2) - vec2<f32>(halfQuadPx + 2.0);
     let maxBox = max(max(p0, p1), p2) + vec2<f32>(halfQuadPx + 2.0);
     if (maxBox.x < 0.0 || minBox.x > screenW || maxBox.y < 0.0 || minBox.y > screenH) {
-        out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
-        out.vCrossPx = 0.0;
-        out.vHalfStrokePx = 0.0;
-        out.vT = 0.0;
-        out.vColor = vec4<f32>(0.0);
-        out.vDirected = 0u;
-        return out;
+        return cull_vertex();
     }
 
-    let segIdx = in.vid / 6u;
-    let corner = in.vid % 6u;
-    // 2 triangles per segment: (0,-1), (1,-1), (0,+1), (0,+1), (1,-1), (1,+1)
-    let endSel = array<f32, 6>(0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
-    let sideSel = array<f32, 6>(-1.0, -1.0, 1.0, 1.0, -1.0, 1.0);
-
-    let t = (f32(segIdx) + endSel[corner]) / ${BEZIER_SEGMENTS}.0;
-    let side = sideSel[corner];
+    // 34-vertex triangle-strip ribbon (vid 0..33 -> segIdx 0..16, side -1/+1)
+    let segIdx = in.vid >> 1u;
+    let side = select(-1.0, 1.0, (in.vid & 1u) != 0u);
+    let t = f32(segIdx) / ${BEZIER_SEGMENTS}.0;
 
     let centerPx = eval_qbezier(p0, p1, p2, t);
     let tanDir = eval_qbezier_tan(p0, p1, p2, t);
@@ -314,14 +859,15 @@ fn vs_main(in: VSIn) -> VSOut {
     let r = f32(packedC & 0xFFu) / 255.0;
     let g = f32((packedC >> 8u) & 0xFFu) / 255.0;
     let b = f32((packedC >> 16u) & 0xFFu) / 255.0;
-    let a = f32((packedC >> 24u) & 0xFFu) / 255.0;
+    let a = (f32((packedC >> 24u) & 0xFFu) / 255.0) * filterAlphaMul;
 
+    var out: VSOut;
     out.pos = vec4<f32>(ndcX, ndcY, 0.0, 1.0);
     out.vCrossPx = side * halfQuadPx;
     out.vHalfStrokePx = halfStrokePx;
     out.vT = t;
     out.vColor = vec4<f32>(r, g, b, a);
-    out.vDirected = in.colorAndFlags.y & 1u;
+    out.vDirected = eFlags & 1u;
     return out;
 }
 
@@ -378,6 +924,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                         minBindingSize: EDGE_UNIFORM_BINDING_SIZE,
                     },
                 },
+                {
+                    binding: 1,
+                    visibility: GPUShaderStage.VERTEX,
+                    buffer: {
+                        type: 'uniform',
+                        hasDynamicOffset: false,
+                        minBindingSize: GLOBAL_FILTER_UNIFORM_BYTES,
+                    },
+                },
             ],
         });
 
@@ -428,9 +983,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                     },
                 ],
             },
-            primitive: { topology: 'triangle-list' },
+            primitive: { topology: 'triangle-strip' },
         });
 
+        this.boundFilterBuffer = this.filterResources.globalFilterBuffer;
         this.bindGroup = this.device.createBindGroup({
             layout: this.bindGroupLayout,
             entries: [
@@ -442,6 +998,14 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                         size: EDGE_UNIFORM_BINDING_SIZE,
                     },
                 },
+                {
+                    binding: 1,
+                    resource: {
+                        buffer: this.boundFilterBuffer,
+                        offset: 0,
+                        size: GLOBAL_FILTER_UNIFORM_BYTES,
+                    },
+                },
             ],
         });
 
@@ -449,63 +1013,217 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         return true;
     }
 
-    private resolveEndpointCoord(
+    private coerceAttrScalar(
+        raw: unknown,
         axisField: string,
-        pt: { x: number; y: number } | undefined,
-        attrs: Record<string, unknown> | undefined,
-        isY: boolean,
         categories: Record<string, string[]>
     ): number | null {
-        if (axisField !== 'x_u16' && axisField !== 'y_u16') {
-            if (attrs !== undefined) {
-                const raw = attrs[axisField];
-                if (raw === null || raw === undefined) return null;
-                if (typeof raw === 'number') {
-                    return Number.isFinite(raw) ? raw : null;
-                }
-                if (typeof raw === 'string') {
-                    const dict = categories[axisField];
-                    const idx = dict ? dict.indexOf(raw) : -1;
-                    if (idx >= 0) return idx;
-                    const trimmed = raw.trim();
-                    if (!trimmed) return null;
-                    const parsed = Number(trimmed);
-                    return Number.isFinite(parsed) ? parsed : null;
-                }
-                return null;
-            }
-            if (pt) {
-                const v = isY ? pt.y : pt.x;
-                return Number.isFinite(v) ? v : null;
-            }
-            return null;
+        if (raw === null || raw === undefined) return null;
+        if (typeof raw === 'number') {
+            return Number.isFinite(raw) ? raw : null;
         }
-        if (pt) {
-            const v = isY ? pt.y : pt.x;
-            if (Number.isFinite(v)) return v;
+        if (typeof raw === 'string') {
+            const dict = categories[axisField];
+            const idx = dict ? dict.indexOf(raw) : -1;
+            if (idx >= 0) return idx;
+            const trimmed = raw.trim();
+            if (!trimmed) return null;
+            const parsed = Number(trimmed);
+            return Number.isFinite(parsed) ? parsed : null;
         }
         return null;
     }
 
+    private resolveSpecEndpointCoord(
+        axisField: string,
+        pt: { x: number; y: number } | undefined,
+        attrs: Record<string, unknown> | undefined,
+        _isYAxis: boolean,
+        categories: Record<string, string[]>
+    ): number | null {
+        if (axisField === 'x_u16' || axisField === 'y_u16') {
+            if (!pt) return null;
+            const v = axisField === 'y_u16' ? pt.y : pt.x;
+            return Number.isFinite(v) ? v : null;
+        }
+        if (attrs === undefined) return null;
+        return this.coerceAttrScalar(attrs[axisField], axisField, categories);
+    }
+
+    private resolveColumnarEndpointCoord(
+        axisField: string,
+        xy: Float32Array | Float64Array,
+        colAttrs: ColumnarEdgeBatch['sourceAttributes'],
+        edgeIdx: number,
+        _isYAxis: boolean,
+        categories: Record<string, string[]>
+    ): number | null {
+        if (axisField === 'x_u16' || axisField === 'y_u16') {
+            const v = axisField === 'y_u16' ? xy[edgeIdx * 2 + 1] : xy[edgeIdx * 2];
+            return Number.isFinite(v) ? v : null;
+        }
+        if (colAttrs === undefined) return null;
+        const col = colAttrs[axisField];
+        if (!col || edgeIdx >= col.length) return null;
+        return this.coerceAttrScalar(col[edgeIdx], axisField, categories);
+    }
+
+    private computeEdgeFlagsWord(
+        layer: PackedEdgeLayer,
+        rawIdx: number,
+        style: Required<EdgeStyleOptions>,
+        categories: Record<string, string[]>
+    ): number {
+        const modeCode = encodeFilterModeCode(style.filterMode);
+        const filter = this.filterResources.currentFilter;
+        const hasBitmask = this.filterResources.hasSlotBitmask;
+        const rowMaskReady =
+            !hasBitmask ||
+            (layer.rowIdEndpointMask !== null &&
+                layer.rowIdMaskSeq === this.activeRowIdFilterSeq);
+
+        let isDir = style.directed;
+        let hasSrcId = false;
+        let hasDstId = false;
+        let srcNonGeoOk = true;
+        let dstNonGeoOk = true;
+
+        if (layer.batch) {
+            const b = layer.batch;
+            const ep = b.endpointFlags ? b.endpointFlags[rawIdx] : 0;
+            if (b.endpointFlags) {
+                hasSrcId = (ep & EP_BATCH_HAS_SRC_ID) !== 0 && Boolean(b.sourceRowIds);
+                hasDstId = (ep & EP_BATCH_HAS_DST_ID) !== 0 && Boolean(b.targetRowIds);
+                if ((ep & EP_BATCH_HAS_DIR_OVERRIDE) !== 0) {
+                    isDir = (ep & EP_BATCH_DIR_VALUE) !== 0;
+                }
+            } else {
+                hasSrcId = Boolean(b.sourceRowIds && rawIdx < b.sourceRowIds.length);
+                hasDstId = Boolean(b.targetRowIds && rawIdx < b.targetRowIds.length);
+            }
+            if (modeCode !== 0) {
+                const sSpatialX = b.sourceXY[2 * rawIdx];
+                const sSpatialY = b.sourceXY[2 * rawIdx + 1];
+                const tSpatialX = b.targetXY[2 * rawIdx];
+                const tSpatialY = b.targetXY[2 * rawIdx + 1];
+                srcNonGeoOk = evaluateNonGeoFilterColumnarCpu(
+                    rawIdx,
+                    b.sourceAttributes,
+                    filter,
+                    categories,
+                    sSpatialX,
+                    sSpatialY
+                );
+                dstNonGeoOk = evaluateNonGeoFilterColumnarCpu(
+                    rawIdx,
+                    b.targetAttributes,
+                    filter,
+                    categories,
+                    tSpatialX,
+                    tSpatialY
+                );
+            }
+        } else {
+            const e = layer.specs[rawIdx];
+            if (e.directed !== undefined) isDir = Boolean(e.directed);
+            hasSrcId = parseOptionalRowId64(e.sourceRowId) !== null;
+            hasDstId = parseOptionalRowId64(e.targetRowId) !== null;
+            if (modeCode !== 0) {
+                srcNonGeoOk = evaluateNonGeoFilterCpu(
+                    e.sourceAttributes,
+                    filter,
+                    categories,
+                    e.source?.x,
+                    e.source?.y
+                );
+                dstNonGeoOk = evaluateNonGeoFilterCpu(
+                    e.targetAttributes,
+                    filter,
+                    categories,
+                    e.target?.x,
+                    e.target?.y
+                );
+            }
+        }
+
+        if (modeCode !== 0 && hasBitmask) {
+            if (hasSrcId) {
+                if (!rowMaskReady || (layer.rowIdEndpointMask![rawIdx] & 1) === 0) {
+                    srcNonGeoOk = false;
+                }
+            }
+            if (hasDstId) {
+                if (!rowMaskReady || (layer.rowIdEndpointMask![rawIdx] & 2) === 0) {
+                    dstNonGeoOk = false;
+                }
+            }
+        }
+
+        return (
+            ((isDir ? INSTANCE_FLAG_DIRECTED : 0) |
+                ((modeCode & 3) << 1) |
+                (srcNonGeoOk ? INSTANCE_FLAG_SRC_NON_GEO_OK : 0) |
+                (dstNonGeoOk ? INSTANCE_FLAG_DST_NON_GEO_OK : 0) |
+                (hasSrcId ? INSTANCE_FLAG_HAS_SRC_ROW_ID : 0) |
+                (hasDstId ? INSTANCE_FLAG_HAS_DST_ROW_ID : 0)) >>>
+            0
+        );
+    }
+
+    private patchLayerNonGeoFlags(
+        layer: PackedEdgeLayer,
+        style: Required<EdgeStyleOptions>,
+        tileStore: TileGpuStore
+    ): void {
+        layer.packedNonGeoRev = this.filterResources.nonGeoFilterRevision;
+        if (
+            layer.instanceCount <= 0 ||
+            !layer.cpuPackedBuf ||
+            !layer.packedEdgeIndices ||
+            !layer.gpuBuffer
+        ) {
+            return;
+        }
+        const u32 = new Uint32Array(layer.cpuPackedBuf);
+        const cats = tileStore.categoricalDictionaries;
+        const n = layer.instanceCount;
+        for (let validIdx = 0; validIdx < n; validIdx++) {
+            const rawIdx = layer.packedEdgeIndices[validIdx];
+            u32[validIdx * 12 + 11] = this.computeEdgeFlagsWord(layer, rawIdx, style, cats);
+        }
+        this.device.queue.writeBuffer(
+            layer.gpuBuffer,
+            0,
+            layer.cpuPackedBuf,
+            0,
+            n * BYTES_PER_EDGE_INSTANCE
+        );
+    }
+
     private ensureLayerPacked(
         layer: PackedEdgeLayer,
+        style: Required<EdgeStyleOptions>,
         projCtx: AxisProjectionContext,
         prevProjCtx: AxisProjectionContext | null,
         tileStore: TileGpuStore,
         axisKey: string
     ): void {
-        if (layer.specs.length === 0) {
-            layer.instanceCount = 0;
+        if (layer.rawCount === 0) {
+            this.releaseLayerBuffers(layer, false);
             return;
         }
-        if (layer.packedAxisKey === axisKey && layer.gpuBuffer) {
+        if (layer.isPackedForAxisKey && layer.packedAxisKey === axisKey) {
+            if (layer.packedNonGeoRev !== this.filterResources.nonGeoFilterRevision) {
+                this.patchLayerNonGeoFlags(layer, style, tileStore);
+            }
             return;
         }
 
-        const nMax = layer.specs.length;
-        const cpuBuf = new ArrayBuffer(nMax * BYTES_PER_EDGE_INSTANCE);
-        const f32 = new Float32Array(cpuBuf);
-        const u32 = new Uint32Array(cpuBuf);
+        const nMax = layer.rawCount;
+        const scratchBuf = new ArrayBuffer(nMax * BYTES_PER_EDGE_INSTANCE);
+        const f32 = new Float32Array(scratchBuf);
+        const u32 = new Uint32Array(scratchBuf);
+        const scratchIndices = new Uint32Array(nMax);
 
         let anchorX = 0;
         let anchorY = 0;
@@ -513,82 +1231,163 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         let prevAnchorY = 0;
         let anchorSet = false;
 
-        const wDom0 = this.style.weightDomain[0];
-        const wSpan = Math.max(1e-9, this.style.weightDomain[1] - wDom0);
+        const wDom0 = style.weightDomain[0];
+        const wSpan = Math.max(1e-9, style.weightDomain[1] - wDom0);
         const cats = tileStore.categoricalDictionaries;
+        const batch = layer.batch;
 
         let validCount = 0;
         for (let i = 0; i < nMax; i++) {
-            const e = layer.specs[i];
-            const sx = this.resolveEndpointCoord(
-                projCtx.xAxis.field,
-                e.source,
-                e.sourceAttributes,
-                false,
-                cats
-            );
-            const sy = this.resolveEndpointCoord(
-                projCtx.yAxis.field,
-                e.source,
-                e.sourceAttributes,
-                true,
-                cats
-            );
-            const tx = this.resolveEndpointCoord(
-                projCtx.xAxis.field,
-                e.target,
-                e.targetAttributes,
-                false,
-                cats
-            );
-            const ty = this.resolveEndpointCoord(
-                projCtx.yAxis.field,
-                e.target,
-                e.targetAttributes,
-                true,
-                cats
-            );
+            let sx: number | null;
+            let sy: number | null;
+            let tx: number | null;
+            let ty: number | null;
+
+            if (batch) {
+                sx = this.resolveColumnarEndpointCoord(
+                    projCtx.xAxis.field,
+                    batch.sourceXY,
+                    batch.sourceAttributes,
+                    i,
+                    false,
+                    cats
+                );
+                sy = this.resolveColumnarEndpointCoord(
+                    projCtx.yAxis.field,
+                    batch.sourceXY,
+                    batch.sourceAttributes,
+                    i,
+                    true,
+                    cats
+                );
+                tx = this.resolveColumnarEndpointCoord(
+                    projCtx.xAxis.field,
+                    batch.targetXY,
+                    batch.targetAttributes,
+                    i,
+                    false,
+                    cats
+                );
+                ty = this.resolveColumnarEndpointCoord(
+                    projCtx.yAxis.field,
+                    batch.targetXY,
+                    batch.targetAttributes,
+                    i,
+                    true,
+                    cats
+                );
+            } else {
+                const e = layer.specs[i];
+                sx = this.resolveSpecEndpointCoord(
+                    projCtx.xAxis.field,
+                    e.source,
+                    e.sourceAttributes,
+                    false,
+                    cats
+                );
+                sy = this.resolveSpecEndpointCoord(
+                    projCtx.yAxis.field,
+                    e.source,
+                    e.sourceAttributes,
+                    true,
+                    cats
+                );
+                tx = this.resolveSpecEndpointCoord(
+                    projCtx.xAxis.field,
+                    e.target,
+                    e.targetAttributes,
+                    false,
+                    cats
+                );
+                ty = this.resolveSpecEndpointCoord(
+                    projCtx.yAxis.field,
+                    e.target,
+                    e.targetAttributes,
+                    true,
+                    cats
+                );
+            }
             if (sx === null || sy === null || tx === null || ty === null) continue;
 
-            const curS = projectDataToWorld64(sx, sy, projCtx);
-            const curT = projectDataToWorld64(tx, ty, projCtx);
+            const curS = projectDataToWorld64(sx, sy, projCtx, true);
+            const curT = projectDataToWorld64(tx, ty, projCtx, true);
 
             let prevS = curS;
             let prevT = curT;
             if (prevProjCtx) {
-                const psx = this.resolveEndpointCoord(
-                    prevProjCtx.xAxis.field,
-                    e.source,
-                    e.sourceAttributes,
-                    false,
-                    cats
-                );
-                const psy = this.resolveEndpointCoord(
-                    prevProjCtx.yAxis.field,
-                    e.source,
-                    e.sourceAttributes,
-                    true,
-                    cats
-                );
-                const ptx = this.resolveEndpointCoord(
-                    prevProjCtx.xAxis.field,
-                    e.target,
-                    e.targetAttributes,
-                    false,
-                    cats
-                );
-                const pty = this.resolveEndpointCoord(
-                    prevProjCtx.yAxis.field,
-                    e.target,
-                    e.targetAttributes,
-                    true,
-                    cats
-                );
+                let psx: number | null;
+                let psy: number | null;
+                let ptx: number | null;
+                let pty: number | null;
+                if (batch) {
+                    psx = this.resolveColumnarEndpointCoord(
+                        prevProjCtx.xAxis.field,
+                        batch.sourceXY,
+                        batch.sourceAttributes,
+                        i,
+                        false,
+                        cats
+                    );
+                    psy = this.resolveColumnarEndpointCoord(
+                        prevProjCtx.yAxis.field,
+                        batch.sourceXY,
+                        batch.sourceAttributes,
+                        i,
+                        true,
+                        cats
+                    );
+                    ptx = this.resolveColumnarEndpointCoord(
+                        prevProjCtx.xAxis.field,
+                        batch.targetXY,
+                        batch.targetAttributes,
+                        i,
+                        false,
+                        cats
+                    );
+                    pty = this.resolveColumnarEndpointCoord(
+                        prevProjCtx.yAxis.field,
+                        batch.targetXY,
+                        batch.targetAttributes,
+                        i,
+                        true,
+                        cats
+                    );
+                } else {
+                    const e = layer.specs[i];
+                    psx = this.resolveSpecEndpointCoord(
+                        prevProjCtx.xAxis.field,
+                        e.source,
+                        e.sourceAttributes,
+                        false,
+                        cats
+                    );
+                    psy = this.resolveSpecEndpointCoord(
+                        prevProjCtx.yAxis.field,
+                        e.source,
+                        e.sourceAttributes,
+                        true,
+                        cats
+                    );
+                    ptx = this.resolveSpecEndpointCoord(
+                        prevProjCtx.xAxis.field,
+                        e.target,
+                        e.targetAttributes,
+                        false,
+                        cats
+                    );
+                    pty = this.resolveSpecEndpointCoord(
+                        prevProjCtx.yAxis.field,
+                        e.target,
+                        e.targetAttributes,
+                        true,
+                        cats
+                    );
+                }
                 if (psx === null || psy === null || ptx === null || pty === null) {
                     continue;
                 }
-                prevS = projectDataToWorld64(psx, psy, prevProjCtx);
-                prevT = projectDataToWorld64(ptx, pty, prevProjCtx);
+                prevS = projectDataToWorld64(psx, psy, prevProjCtx, true);
+                prevT = projectDataToWorld64(ptx, pty, prevProjCtx, true);
             }
 
             if (!anchorSet) {
@@ -610,26 +1409,42 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             f32[base + 6] = prevT.worldX - prevAnchorX;
             f32[base + 7] = prevT.worldY - prevAnchorY;
 
-            const normW =
-                e.weight !== undefined && Number.isFinite(e.weight)
-                    ? Math.max(0.0, Math.min(1.0, (e.weight - wDom0) / wSpan))
-                    : 0.5;
-            const weightAlpha =
-                e.weight !== undefined && Number.isFinite(e.weight)
-                    ? 0.45 + 0.55 * normW
-                    : 1.0;
+            let rawW: number | undefined;
+            let rawCurv: number | undefined;
+            let rawColor: number | undefined;
+            if (batch) {
+                if (batch.weights && i < batch.weights.length) rawW = batch.weights[i];
+                if (batch.curvatures && i < batch.curvatures.length) rawCurv = batch.curvatures[i];
+                if (batch.colorHexes && i < batch.colorHexes.length) {
+                    const useOverride = batch.endpointFlags
+                        ? (batch.endpointFlags[i] & EP_BATCH_HAS_COLOR_OVERRIDE) !== 0
+                        : true;
+                    if (useOverride) rawColor = batch.colorHexes[i];
+                }
+            } else {
+                const e = layer.specs[i];
+                rawW = e.weight;
+                rawCurv = e.curvature;
+                rawColor = e.colorHex;
+            }
+
+            const hasWeight = rawW !== undefined && Number.isFinite(rawW);
+            const normW = hasWeight
+                ? Math.max(0.0, Math.min(1.0, (rawW! - wDom0) / wSpan))
+                : 0.5;
+            const weightAlpha = hasWeight ? 0.45 + 0.55 * normW : 1.0;
 
             f32[base + 8] = normW;
             f32[base + 9] =
-                e.curvature !== undefined && Number.isFinite(e.curvature)
-                    ? Math.max(-1.5, Math.min(1.5, e.curvature))
-                    : this.style.curvature;
+                rawCurv !== undefined && Number.isFinite(rawCurv)
+                    ? Math.max(-1.5, Math.min(1.5, rawCurv))
+                    : style.curvature;
             u32[base + 10] = packColorRgbaU32(
-                e.colorHex !== undefined ? e.colorHex : this.style.colorHex,
+                rawColor !== undefined ? rawColor : style.colorHex,
                 weightAlpha
             );
-            const isDir = e.directed !== undefined ? e.directed : this.style.directed;
-            u32[base + 11] = isDir ? 1 : 0;
+            u32[base + 11] = this.computeEdgeFlagsWord(layer, i, style, cats);
+            scratchIndices[validCount] = i;
             validCount++;
         }
 
@@ -639,13 +1454,21 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         layer.prevAnchorWorldY = prevAnchorY;
         layer.instanceCount = validCount;
         layer.packedAxisKey = axisKey;
+        layer.isPackedForAxisKey = true;
+        layer.packedNonGeoRev = this.filterResources.nonGeoFilterRevision;
 
         if (validCount === 0) {
+            this.releaseLayerBuffers(layer, false);
             return;
         }
 
         const requiredBytes = validCount * BYTES_PER_EDGE_INSTANCE;
-        if (layer.gpuBuffer && layer.gpuBuffer.size < requiredBytes) {
+        layer.cpuPackedBuf =
+            validCount === nMax ? scratchBuf : scratchBuf.slice(0, requiredBytes);
+        layer.packedEdgeIndices =
+            validCount === nMax ? scratchIndices : scratchIndices.slice(0, validCount);
+
+        if (layer.gpuBuffer && layer.gpuBuffer.size !== requiredBytes) {
             layer.gpuBuffer.destroy();
             layer.gpuBuffer = null;
         }
@@ -656,14 +1479,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
             });
         }
-        this.device.queue.writeBuffer(layer.gpuBuffer, 0, cpuBuf, 0, requiredBytes);
+        this.device.queue.writeBuffer(layer.gpuBuffer, 0, layer.cpuPackedBuf, 0, requiredBytes);
     }
 
     private drawLayer(
         encoder: GPUCommandEncoder,
         targetView: GPUTextureView,
         layer: PackedEdgeLayer,
-        slotIndex: 0 | 1,
+        style: Required<EdgeStyleOptions>,
+        slotIndex: 0 | 1 | 2,
         camLeft: number,
         camTop: number,
         invSpanX: number,
@@ -674,18 +1498,20 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         isTransitioning: boolean,
         transitionT: number,
         lightBackground: boolean,
+        allowUnselectedDim: boolean,
         globalTime: number
     ): void {
         if (!layer.gpuBuffer || layer.instanceCount <= 0 || !this.uniformBuffer || !this.bindGroup) {
             return;
         }
 
-        const minW = Array.isArray(this.style.width) ? this.style.width[0] : this.style.width;
-        const maxW = Array.isArray(this.style.width) ? this.style.width[1] : this.style.width;
+        const minW = Array.isArray(style.width) ? style.width[0] : style.width;
+        const maxW = Array.isArray(style.width) ? style.width[1] : style.width;
         const flags =
             (isTransitioning ? 1 : 0) |
-            (this.style.animatePulse ? 2 : 0) |
-            (lightBackground ? 4 : 0);
+            (style.animatePulse ? 2 : 0) |
+            (lightBackground ? 4 : 0) |
+            (allowUnselectedDim ? 8 : 0);
 
         const base = slotIndex * (EDGE_UNIFORM_SLOT_STRIDE / 4);
         this.uniformF32[base + 0] = layer.anchorWorldX - camLeft;
@@ -703,7 +1529,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         this.uniformF32[base + 10] = maxW;
         this.uniformF32[base + 11] = transitionT;
 
-        this.uniformF32[base + 12] = this.style.opacity;
+        this.uniformF32[base + 12] = style.opacity;
         this.uniformF32[base + 13] = globalTime;
         this.uniformF32[base + 14] = flags;
         this.uniformF32[base + 15] = 0;
@@ -717,8 +1543,14 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             EDGE_UNIFORM_BINDING_SIZE
         );
 
+        const passLabel =
+            slotIndex === 0
+                ? 'EdgeOverlay_StaticPass'
+                : slotIndex === 1
+                  ? 'EdgeOverlay_PinnedEgoPass'
+                  : 'EdgeOverlay_HoverEgoPass';
         const pass = encoder.beginRenderPass({
-            label: slotIndex === 0 ? 'EdgeOverlay_StaticPass' : 'EdgeOverlay_EgoPass',
+            label: passLabel,
             colorAttachments: [
                 {
                     view: targetView,
@@ -734,14 +1566,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         pass.end();
     }
 
-    /**
-     * Note: When BOTH `staticLayer` and `egoLayer` are non-empty in the same frame,
-     * they may have distinct `anchorWorldX/Y`, so we give `egoLayer` its own `128 B`
-     * dynamic offset or second uniform buffer! Let's check: `queue.writeBuffer` runs
-     * before `encoder.finish()`, so giving `uniformBuffer` `2 * 256 = 512 B` with
-     * `hasDynamicOffset: true` lets static (`offset 0`) and ego (`offset 256`) draw
-     * in the exact same `GPUCommandEncoder` with zero uniform overwrite!
-     */
     public encodePass(
         encoder: GPUCommandEncoder,
         targetView: GPUTextureView,
@@ -751,13 +1575,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         prevProjCtx: AxisProjectionContext | null
     ): void {
         if (this.disposed) return;
-        const hasStatic = this.staticLayer.specs.length > 0;
-        const hasEgo = this.egoLayer.specs.length > 0;
-        if (!hasStatic && !hasEgo) return;
+        const hasStatic = this.staticLayer.rawCount > 0;
+        const hasPinned = this.pinnedEgoLayer.rawCount > 0;
+        const hasHover = this.hoverEgoLayer.rawCount > 0;
+        if (!hasStatic && !hasPinned && !hasHover) return;
         if (!this.init() || !this.uniformBuffer || !this.bindGroup) return;
 
         const computeMode = tileStore.computeMode;
         const isOptical = computeMode === 0 || computeMode === 3;
+        const allowUnselectedDim = computeMode === 0 || computeMode === 1;
         const isTransitioning =
             Boolean(prevProjCtx) &&
             tileStore.isTransitioning &&
@@ -766,28 +1592,62 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             computeMode !== 4;
         const effPrevCtx = isTransitioning ? prevProjCtx : null;
 
+        const db = projCtx.dataBounds;
+        const rb = projCtx.rootBounds;
+        const xOrig = projCtx.colOrigins?.[projCtx.xAxis.field] ?? 0;
+        const yOrig = projCtx.colOrigins?.[projCtx.yAxis.field] ?? 0;
         const axisKey = [
             projCtx.xAxis.field,
+            projCtx.xAxis.transform,
             projCtx.xAxis.domain[0],
             projCtx.xAxis.domain[1],
             projCtx.xAxis.range[0],
             projCtx.xAxis.range[1],
+            xOrig,
             projCtx.yAxis.field,
+            projCtx.yAxis.transform,
             projCtx.yAxis.domain[0],
             projCtx.yAxis.domain[1],
             projCtx.yAxis.range[0],
             projCtx.yAxis.range[1],
+            yOrig,
             projCtx.effectiveFlipY ? 1 : 0,
+            db ? `${db.min_x},${db.max_x},${db.min_y},${db.max_y}` : 'nodb',
+            `${rb.minX},${rb.maxX},${rb.minY},${rb.maxY}`,
             effPrevCtx
-                ? `${effPrevCtx.xAxis.field}:${effPrevCtx.xAxis.domain[0]}:${effPrevCtx.xAxis.domain[1]}:${effPrevCtx.yAxis.field}:${effPrevCtx.yAxis.domain[0]}:${effPrevCtx.yAxis.domain[1]}`
+                ? `${effPrevCtx.xAxis.field}:${effPrevCtx.xAxis.transform}:${effPrevCtx.xAxis.domain[0]}:${effPrevCtx.xAxis.domain[1]}:${effPrevCtx.xAxis.range[0]}:${effPrevCtx.xAxis.range[1]}:${effPrevCtx.yAxis.field}:${effPrevCtx.yAxis.transform}:${effPrevCtx.yAxis.domain[0]}:${effPrevCtx.yAxis.domain[1]}:${effPrevCtx.yAxis.range[0]}:${effPrevCtx.yAxis.range[1]}:${effPrevCtx.effectiveFlipY ? 1 : 0}`
                 : 'static',
         ].join('|');
 
         if (hasStatic) {
-            this.ensureLayerPacked(this.staticLayer, projCtx, effPrevCtx, tileStore, axisKey);
+            this.ensureLayerPacked(
+                this.staticLayer,
+                this.staticStyle,
+                projCtx,
+                effPrevCtx,
+                tileStore,
+                axisKey
+            );
         }
-        if (hasEgo) {
-            this.ensureLayerPacked(this.egoLayer, projCtx, effPrevCtx, tileStore, axisKey);
+        if (hasPinned) {
+            this.ensureLayerPacked(
+                this.pinnedEgoLayer,
+                this.pinnedStyle,
+                projCtx,
+                effPrevCtx,
+                tileStore,
+                axisKey
+            );
+        }
+        if (hasHover) {
+            this.ensureLayerPacked(
+                this.hoverEgoLayer,
+                this.staticStyle,
+                projCtx,
+                effPrevCtx,
+                tileStore,
+                axisKey
+            );
         }
 
         const canvas = this.rendererWrapper.canvas;
@@ -807,6 +1667,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 encoder,
                 targetView,
                 this.staticLayer,
+                this.staticStyle,
                 0,
                 camLeft,
                 camTop,
@@ -818,14 +1679,16 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 isTransitioning,
                 tileStore.transitionT,
                 tileStore.lightBackground,
+                allowUnselectedDim,
                 tileStore.globalTimeSec
             );
         }
-        if (hasEgo && this.egoLayer.instanceCount > 0) {
+        if (hasPinned && this.pinnedEgoLayer.instanceCount > 0) {
             this.drawLayer(
                 encoder,
                 targetView,
-                this.egoLayer,
+                this.pinnedEgoLayer,
+                this.pinnedStyle,
                 1,
                 camLeft,
                 camTop,
@@ -837,6 +1700,28 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 isTransitioning,
                 tileStore.transitionT,
                 tileStore.lightBackground,
+                allowUnselectedDim,
+                tileStore.globalTimeSec
+            );
+        }
+        if (hasHover && this.hoverEgoLayer.instanceCount > 0) {
+            this.drawLayer(
+                encoder,
+                targetView,
+                this.hoverEgoLayer,
+                this.staticStyle,
+                2,
+                camLeft,
+                camTop,
+                invSpanX,
+                invSpanY,
+                screenW,
+                screenH,
+                dpr,
+                isTransitioning,
+                tileStore.transitionT,
+                tileStore.lightBackground,
+                allowUnselectedDim,
                 tileStore.globalTimeSec
             );
         }
@@ -846,8 +1731,20 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         return (
             (this.uniformBuffer?.size ?? 0) +
             (this.staticLayer.gpuBuffer?.size ?? 0) +
-            (this.egoLayer.gpuBuffer?.size ?? 0)
+            (this.pinnedEgoLayer.gpuBuffer?.size ?? 0) +
+            (this.hoverEgoLayer.gpuBuffer?.size ?? 0)
         );
+    }
+
+    public getRetainedCpuBytes(): number {
+        let total = 0;
+        for (const layer of [this.staticLayer, this.pinnedEgoLayer, this.hoverEgoLayer]) {
+            total += layer.cpuPackedBuf?.byteLength ?? 0;
+            total += layer.packedEdgeIndices?.byteLength ?? 0;
+            total += layer.rowIdEndpointMask?.byteLength ?? 0;
+            total += estimateColumnarBatchCpuBytes(layer.batch);
+        }
+        return total;
     }
 
     public dispose(): void {
@@ -857,19 +1754,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             this.uniformBuffer.destroy();
             this.uniformBuffer = null;
         }
-        if (this.staticLayer.gpuBuffer) {
-            this.staticLayer.gpuBuffer.destroy();
-            this.staticLayer.gpuBuffer = null;
-        }
-        if (this.egoLayer.gpuBuffer) {
-            this.egoLayer.gpuBuffer.destroy();
-            this.egoLayer.gpuBuffer = null;
-        }
-        this.staticLayer.specs = [];
-        this.egoLayer.specs = [];
-        this.staticLayer.instanceCount = 0;
-        this.egoLayer.instanceCount = 0;
+        this.releaseLayerBuffers(this.staticLayer, true);
+        this.releaseLayerBuffers(this.pinnedEgoLayer, true);
+        this.releaseLayerBuffers(this.hoverEgoLayer, true);
         this.bindGroup = null;
+        this.boundFilterBuffer = null;
         this.initialized = false;
     }
 }

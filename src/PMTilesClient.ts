@@ -188,6 +188,7 @@ export class PMTilesClient {
     >();
     private retainRowIds = false;
     private hasActiveRowIdFilter = false;
+    private rowIdFilterGen = 0;
     private retainedFilterBufferBytes = 0;
     private indexedTileKeys = new Set<string>();
     private tileRowIndexBytes = new Map<string, number>();
@@ -435,9 +436,11 @@ export class PMTilesClient {
         this.rawPickTileCacheBytes = 0;
         this.workerCachedRowKey.clear();
         if (clearRowIds) {
+            this.rowIdFilterGen++;
             this.indexedTileKeys.clear();
             this.tileRowIndexBytes.clear();
             this.hasActiveRowIdFilter = false;
+            this.retainedFilterBufferBytes = 0;
         }
         for (const inflight of this.inFlightPickTileFetches.values()) {
             inflight.controller.abort();
@@ -550,6 +553,7 @@ export class PMTilesClient {
     ): Promise<{ masks: Map<string, ArrayBuffer[]>; probeMatches: Uint8Array | null }> {
         const result = new Map<string, ArrayBuffer[]>();
         if (this.destroyed) return { masks: result, probeMatches: null };
+        const myGen = ++this.rowIdFilterGen;
 
         if (ids === null) {
             this.hasActiveRowIdFilter = false;
@@ -574,6 +578,9 @@ export class PMTilesClient {
                         })
                 )
             );
+            if (this.destroyed || myGen !== this.rowIdFilterGen) {
+                return { masks: result, probeMatches: null };
+            }
             if (!this.retainRowIds) {
                 this.indexedTileKeys.clear();
                 this.tileRowIndexBytes.clear();
@@ -632,12 +639,14 @@ export class PMTilesClient {
             }
         }
 
+        this.setRetainRowIds(true);
+        await this.ensureResidentTilesIndexed();
+        if (this.destroyed || myGen !== this.rowIdFilterGen) {
+            return { masks: result, probeMatches: null };
+        }
         this.hasActiveRowIdFilter = true;
         const singleFilterBytes = rawU32?.byteLength ?? rawU64?.byteLength ?? 0;
         this.retainedFilterBufferBytes = singleFilterBytes * this.allWorkers.length;
-        this.setRetainRowIds(true);
-        await this.ensureResidentTilesIndexed();
-        if (this.destroyed) return { masks: result, probeMatches: null };
 
         let probeMatches: Uint8Array | null = null;
         const workerResponses = await Promise.all(
@@ -680,6 +689,9 @@ export class PMTilesClient {
                     })
             )
         );
+        if (this.destroyed || myGen !== this.rowIdFilterGen) {
+            return { masks: result, probeMatches: null };
+        }
 
         for (const masks of workerResponses) {
             for (const m of masks) {
@@ -691,6 +703,49 @@ export class PMTilesClient {
             }
         }
         return { masks: result, probeMatches };
+    }
+
+    /**
+     * Probes arbitrary 64-bit `row_id`s against the active sorted `setFilteredRowIds` arrays
+     * on worker 0 without detaching the caller's `probeRowIds` view. Returns `null` when no
+     * `row_id` filter is active.
+     */
+    public async probeRowIdsInActiveFilter(
+        probeRowIds: BigUint64Array
+    ): Promise<Uint8Array | null> {
+        if (this.destroyed || !this.hasActiveRowIdFilter || this.allWorkers.length === 0) {
+            return null;
+        }
+        if (probeRowIds.length === 0) {
+            return new Uint8Array(0);
+        }
+        const worker = this.allWorkers[0];
+        const probeCopy = probeRowIds.slice().buffer as ArrayBuffer;
+        return new Promise<Uint8Array | null>((resolve, reject) => {
+            if (this.destroyed || !this.hasActiveRowIdFilter) {
+                resolve(null);
+                return;
+            }
+            const id = `rowprobe_${++this.nextReqId}`;
+            this.workerRpcResolvers.set(id, {
+                resolve: (res) => {
+                    if (res.probeMaskBuffer instanceof ArrayBuffer) {
+                        resolve(new Uint8Array(res.probeMaskBuffer));
+                    } else {
+                        resolve(null);
+                    }
+                },
+                reject,
+            });
+            worker.postMessage(
+                {
+                    action: 'probe_rowids',
+                    id,
+                    probeRowIdsBuffer: probeCopy,
+                },
+                [probeCopy]
+            );
+        });
     }
 
     /** Queries loaded visible tiles in workers for `row_id`s matching a spatial `rect` or `lasso`. */
@@ -1289,8 +1344,11 @@ export class PMTilesClient {
             rpcReq.reject(new Error('PMTilesClient destroyed'));
         }
         this.workerRpcResolvers.clear();
+        this.rowIdFilterGen++;
         this.indexedTileKeys.clear();
         this.tileRowIndexBytes.clear();
+        this.hasActiveRowIdFilter = false;
+        this.retainedFilterBufferBytes = 0;
         for (const worker of this.allWorkers) {
             worker.terminate();
         }
@@ -1311,7 +1369,8 @@ export class PMTilesClient {
         if (
             data.action === 'set_rowid_filter' ||
             data.action === 'query_loaded_selection' ||
-            data.action === 'index_tile_rowids'
+            data.action === 'index_tile_rowids' ||
+            data.action === 'probe_rowids'
         ) {
             const resolver = this.workerRpcResolvers.get(data.id);
             if (resolver) {

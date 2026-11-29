@@ -8,6 +8,7 @@ import os
 import tempfile
 import threading
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -26,7 +27,23 @@ DEFAULT_MAX_FILTERED_ROW_IDS = 10_000_000  # 10M binary row_id safety ceiling
 MAX_JS_SAFE_INT = 9007199254740991
 
 _OPEN_SIDECAR_LOCK = threading.Lock()
-_OPEN_SIDECAR_PATHS: dict[Path, int] = {}
+_OPEN_PARQUET_PATHS: dict[Path, int] = {}
+
+
+def _register_open_parquet_path(path: Path) -> None:
+    resolved = path.resolve()
+    with _OPEN_SIDECAR_LOCK:
+        _OPEN_PARQUET_PATHS[resolved] = _OPEN_PARQUET_PATHS.get(resolved, 0) + 1
+
+
+def _unregister_open_parquet_path(path: Path) -> None:
+    resolved = path.resolve()
+    with _OPEN_SIDECAR_LOCK:
+        rem = _OPEN_PARQUET_PATHS.get(resolved, 0) - 1
+        if rem <= 0:
+            _OPEN_PARQUET_PATHS.pop(resolved, None)
+        else:
+            _OPEN_PARQUET_PATHS[resolved] = rem
 
 
 def quote_sql_ident(name: str) -> str:
@@ -50,42 +67,75 @@ def _prune_cache_dir(
     cache_dir: Path,
     max_bytes: int = DEFAULT_MAX_CACHE_BYTES,
     *,
-    protect: Path | None = None,
+    protect: Path | Iterable[Path] | None = None,
 ) -> None:
     protected_stems: set[Path] = set()
+    protected_paths: set[Path] = set()
     if protect is not None:
-        protected_stems.add(protect.resolve().with_suffix(""))
+        protect_items = [protect] if isinstance(protect, (str, os.PathLike, Path)) else list(protect)
+        for item in protect_items:
+            rp = Path(item).resolve()
+            protected_paths.add(rp)
+            protected_stems.add(rp.with_suffix(""))
     with _OPEN_SIDECAR_LOCK:
-        for open_pq in _OPEN_SIDECAR_PATHS:
+        for open_pq in _OPEN_PARQUET_PATHS:
+            protected_paths.add(open_pq)
             protected_stems.add(open_pq.with_suffix(""))
     daemon = get_shared_range_daemon_if_running()
     if daemon is not None:
         for open_at in daemon.active_paths():
-            protected_stems.add(open_at.with_suffix(""))
+            rp_at = open_at.resolve()
+            protected_paths.add(rp_at)
+            protected_stems.add(rp_at.with_suffix(""))
 
-    files: list[tuple[float, int, Path]] = []
+    # Track paired `.arrowtiles` (+ `.parquet`) bundles AND standalone `.parquet` caches,
+    # skipping `.tmp.*` in-progress atomic writes.
+    entries: list[tuple[float, int, list[Path], Path]] = []
+    paired_parquets: set[Path] = set()
     total = 0
+
     for p in cache_dir.glob("*.arrowtiles"):
+        if p.name.endswith(".tmp.arrowtiles"):
+            continue
         try:
-            st = p.stat()
-            pq_path = p.with_suffix(".parquet")
-            pq_sz = pq_path.stat().st_size if pq_path.is_file() else 0
-            pair_sz = st.st_size + pq_sz
-            files.append((st.st_mtime, pair_sz, p))
+            rp = p.resolve()
+            st = rp.stat()
+            pq_path = rp.with_suffix(".parquet")
+            group = [rp]
+            pair_sz = st.st_size
+            if pq_path.is_file() and not pq_path.name.endswith(".tmp.parquet"):
+                paired_parquets.add(pq_path)
+                pair_sz += pq_path.stat().st_size
+                group.append(pq_path)
+            entries.append((st.st_mtime, pair_sz, group, rp.with_suffix("")))
             total += pair_sz
         except OSError:
             continue
-    if total <= max_bytes:
-        return
-    files.sort(key=lambda item: item[0])  # oldest mtime first
-    for _, sz, p in files:
-        if total <= max_bytes:
-            break
-        if p.resolve().with_suffix("") in protected_stems:
+
+    for pq_file in cache_dir.glob("*.parquet"):
+        if pq_file.name.endswith(".tmp.parquet"):
             continue
         try:
-            p.unlink(missing_ok=True)
-            p.with_suffix(".parquet").unlink(missing_ok=True)
+            rpq = pq_file.resolve()
+            if rpq in paired_parquets:
+                continue
+            st_pq = rpq.stat()
+            entries.append((st_pq.st_mtime, st_pq.st_size, [rpq], rpq.with_suffix("")))
+            total += st_pq.st_size
+        except OSError:
+            continue
+
+    if total <= max_bytes:
+        return
+    entries.sort(key=lambda item: item[0])  # oldest mtime first
+    for _, sz, group_paths, stem in entries:
+        if total <= max_bytes:
+            break
+        if stem in protected_stems or any(gp in protected_paths for gp in group_paths):
+            continue
+        try:
+            for gp in group_paths:
+                gp.unlink(missing_ok=True)
             total -= sz
         except OSError:
             continue
@@ -122,8 +172,10 @@ class SidecarStore:
         self.row_id_column = row_id_column
         self._lock = threading.Lock()
         self._con = duckdb.connect(":memory:")
+        self._con.execute("SET parquet_metadata_cache = true;")
         self._table_expr: str
         self._columns: list[str] = []
+        self._col_types: dict[str, str] = {}
         self._rid_is_unsigned: bool = False
         self.parquet_path: Path | None = None
         self._closed: bool = False
@@ -133,10 +185,7 @@ class SidecarStore:
             self.close()
             raise
         if self.parquet_path is not None:
-            with _OPEN_SIDECAR_LOCK:
-                _OPEN_SIDECAR_PATHS[self.parquet_path] = (
-                    _OPEN_SIDECAR_PATHS.get(self.parquet_path, 0) + 1
-                )
+            _register_open_parquet_path(self.parquet_path)
 
     def _register_source(self, source: Any) -> None:
         if isinstance(source, (str, os.PathLike)):
@@ -164,26 +213,72 @@ class SidecarStore:
         col_types = {c: str(t).upper() for c, t in zip(schema_rel.columns, schema_rel.types, strict=False)}
         if self.row_id_column not in self._columns:
             q_rid = quote_sql_ident(self.row_id_column)
-            self._con.execute(
-                f"CREATE TABLE _dg_sidecar_mat AS "
-                f"SELECT (row_number() OVER () - 1)::UBIGINT AS {q_rid}, * FROM {self._table_expr}"
-            )
-            self._table_expr = "_dg_sidecar_mat"
+            if self.parquet_path is not None:
+                p = str(self.parquet_path).replace("'", "''")
+                if "file_row_number" not in self._columns:
+                    self._table_expr = (
+                        f"(SELECT CAST(file_row_number AS UBIGINT) AS {q_rid}, "
+                        f"* EXCLUDE (file_row_number) "
+                        f"FROM read_parquet('{p}', file_row_number=true))"
+                    )
+                else:
+                    self._table_expr = (
+                        f"(SELECT (row_number() OVER () - 1)::UBIGINT AS {q_rid}, * "
+                        f"FROM read_parquet('{p}'))"
+                    )
+            else:
+                self._con.execute(
+                    f"CREATE TABLE _dg_sidecar_mat AS "
+                    f"SELECT (row_number() OVER () - 1)::UBIGINT AS {q_rid}, * FROM {self._table_expr}"
+                )
+                self._table_expr = "_dg_sidecar_mat"
             self._columns = [self.row_id_column, *self._columns]
+            col_types[self.row_id_column] = "UBIGINT"
             self._rid_is_unsigned = True
         else:
             rid_t = col_types.get(self.row_id_column, "")
             self._rid_is_unsigned = rid_t.startswith("U")
+        self._col_types = col_types
+
+    def parquet_scan_sql(self) -> str | None:
+        """Returns a zero-RAM DuckDB `FROM` expression scanning `self.parquet_path` (preserving synthesized `row_id_column`), or `None` for non-Parquet sources."""
+        if self.parquet_path is None or not self.parquet_path.is_file():
+            return None
+        return self._table_expr
 
     @property
     def columns(self) -> list[str]:
         return list(self._columns)
 
+    def is_scalar_display_column(self, col: str) -> bool:
+        """Returns `False` for `BLOB`/nested/array/embedding columns (`FLOAT[1536]`, `STRUCT`, `MAP`, `LIST`)."""
+        t_up = self._col_types.get(col, "")
+        if not t_up:
+            return False
+        if "[" in t_up or any(
+            bad in t_up
+            for bad in ("BLOB", "BYTEA", "BINARY", "STRUCT", "MAP", "ARRAY", "LIST")
+        ):
+            return False
+        return True
+
+    def is_numeric_or_temporal_column(self, col: str) -> bool:
+        """Returns `True` for numeric/temporal/boolean columns eligible for `BETWEEN` / polygon SQL."""
+        t_up = self._col_types.get(col, "")
+        if not t_up or not self.is_scalar_display_column(col):
+            return False
+        if "CHAR" in t_up or t_up in ("STRING", "TEXT", "UTF8", "JSON", "UUID"):
+            return False
+        return True
+
     def lookup_row(self, row_id: int | str) -> dict[str, Any]:
         if isinstance(row_id, bool):
             return {}
         q_rid = quote_sql_ident(self.row_id_column)
-        rid_val = int(row_id)
+        try:
+            rid_val = int(row_id)
+        except (TypeError, ValueError, OverflowError):
+            return {}
         if self._rid_is_unsigned:
             if rid_val < 0 or rid_val > 0xFFFFFFFFFFFFFFFF:
                 return {}
@@ -269,12 +364,7 @@ class SidecarStore:
             except Exception:
                 pass
         if pq_path is not None:
-            with _OPEN_SIDECAR_LOCK:
-                rem = _OPEN_SIDECAR_PATHS.get(pq_path, 0) - 1
-                if rem <= 0:
-                    _OPEN_SIDECAR_PATHS.pop(pq_path, None)
-                else:
-                    _OPEN_SIDECAR_PATHS[pq_path] = rem
+            _unregister_open_parquet_path(pq_path)
 
 
 @dataclass
@@ -423,7 +513,10 @@ def resolve_dataset_input(
             tmp_at = cdir / f"dg_{digest}_{uuid.uuid4().hex[:8]}.tmp.arrowtiles"
             try:
                 pq_escaped = str(tmp_pq).replace("'", "''")
-                con.execute(f"COPY ({stage_sql}) TO '{pq_escaped}' (FORMAT PARQUET)")
+                con.execute(
+                    f"COPY (SELECT * FROM ({stage_sql}) _dg_stage ORDER BY {q_rid} ASC) "
+                    f"TO '{pq_escaped}' (FORMAT PARQUET, ROW_GROUP_SIZE 32768)"
+                )
                 tmp_pq.replace(staged_parquet)
 
                 # Pass `columns=columns, keep_source_xy=False` directly so `arrowtiles.build_generic`
@@ -446,7 +539,10 @@ def resolve_dataset_input(
             finally:
                 tmp_pq.unlink(missing_ok=True)
                 tmp_at.unlink(missing_ok=True)
-            _prune_cache_dir(cdir, max_cache_bytes, protect=out_archive)
+            protect_paths: list[Path] = [out_archive]
+            if isinstance(sidecar, (str, os.PathLike)):
+                protect_paths.append(Path(sidecar))
+            _prune_cache_dir(cdir, max_cache_bytes, protect=protect_paths)
         else:
             os.utime(out_archive, None)
 

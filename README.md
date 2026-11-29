@@ -2,9 +2,11 @@
 
 [![License: CC BY-NC 4.0](https://img.shields.io/badge/License-CC_BY--NC_4.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc/4.0/deed.en)
 
-**Deepgraph** is an embeddable, pure-WebGPU billion-point and graph visualization engine for streaming out-of-core **`.arrowtiles` (`v0.1`)** spatial pyramids over HTTP Range requests, local `File` handles, or custom `CustomRangeSource` transports.
+**Deepgraph** is an embeddable, pure-WebGPU billion-point spatial pyramid, embedding, and ego-network visualization engine for streaming out-of-core **`.arrowtiles` (`v0.1`)** archives over HTTP Range requests, local `File` handles, or custom `CustomRangeSource` transports.
 
-Built directly on plain WebGPU compute shaders (`0` Three.js / WebGL dependencies, `0 B` main-thread Arrow parser weight, `~72.8 kB` gzipped bundler entry), Deepgraph renders multi-million to billion-row datasets—verified end-to-end on **`1,348,176,623` ESA Gaia DR3 stars** (`31.81 GiB` archive; `~0.69–0.73s` cold TTFF over `50 ms / 50 Mbps` WAN, `174.8–178.9 FPS` up to `7.22M` active stars on RTX 5090 / `67.4–179.6 FPS` on Intel `xe-lpg` iGPU) and **`2,835,490` LMSys UMAP chat embeddings**—with `0.0000%` stationary shimmer, instant GPU hover/click picking, smooth 2-second WGSL axis transitions, and deterministic GPU memory teardown.
+Built directly on plain WebGPU compute and instanced ribbon shaders (`0` Three.js / WebGL dependencies, `0 B` main-thread Arrow parser weight, `~81.3 kB` gzipped bundler entry), Deepgraph renders multi-million to billion-row datasets—verified end-to-end on **`1,348,176,623` ESA Gaia DR3 stars** (`31.81 GiB` archive; `~0.69–0.73s` cold TTFF over `50 ms / 50 Mbps` WAN, `174.8–178.9 FPS` up to `7.22M` active stars on RTX 5090 / `67.4–179.6 FPS` on Intel `xe-lpg` iGPU) and **`2,835,490` LMSys UMAP/NCVis chat embeddings**—with `0.0000%` stationary shimmer, instant GPU hover/click picking, 3-slot cross-filter-aware quadratic Bézier graph/ego arcs, smooth 2-second WGSL axis transitions, and deterministic GPU memory teardown.
+
+> **Scope Note (Out-of-Core Coordinates vs. Force Simulation):** Deepgraph renders node positions from `.arrowtiles` spatial pyramids, precomputed 2D embeddings (UMAP, NCVis, t-SNE, PCA), or declarative chart columns, paired with static overview edges (`<= 100,000` instanced Bézier arcs) and out-of-core 1-hop ego neighborhoods. Browser-resident $O(V + E)$ spring/force-directed layout simulation is intentionally out of scope.
 
 The companion Python + Rust builder, reader, validator, and [`1.35B` hardware crucible benchmark](https://github.com/kai-erlenbusch/arrowtiles/blob/main/docs/BENCHMARK_v011_crucible.md) live in the sibling **[arrowtiles](https://github.com/kai-erlenbusch/arrowtiles)** repository (`pip install arrowtiles`).
 
@@ -50,6 +52,15 @@ pip install pydeepgraph
 import marimo as mo
 import pydeepgraph as dg
 
+# Optional one-time co-sorted Parquet CSR build (`ROW_GROUP_SIZE=8,192`, `< 5 ms` hover reads)
+dg.build_canonical_edges_parquet(
+    "raw_edges.parquet",
+    "csr_edges.parquet",
+    nodes="conversations.parquet",
+    x_column="x",
+    y_column="y",
+)
+
 scatter = mo.ui.anywidget(
     dg.plot(
         "embeddings.arrowtiles",
@@ -57,12 +68,13 @@ scatter = mo.ui.anywidget(
         y="y",
         color="model",
         sidecar="conversations.parquet",
-        edges="knn_edges.parquet",
+        edges="csr_edges.parquet",      # or "2d_euclidean_knn"
+        static_edges="bridges.parquet", # optional <= 100k `DGE1` binary overview arcs
     )
 )
 ```
 
-Launch the reactive Marimo DuckDB 10-NN ego-graph showcase locally:
+Launch the reactive Marimo out-of-core CSR ego-graph & `UMAP ↔ NCVis` manifold-tear showcase locally:
 
 ```bash
 marimo run python/examples/marimo_lmsys_mosaic.py
@@ -109,9 +121,9 @@ For contributor architecture rules and WebGPU/packaging invariants, see [`AGENTS
 ![Gaia Performance 2](assets/performance_2.png)
 ![Gaia Performance 3](assets/performance_3.png)
 
-### LMSys Chat Conversations (UMAP Embeddings)
+### LMSys Chat Conversations (UMAP & NCVis Embeddings + Ego-Graph)
 - **Scale:** 2,835,490 conversations across 38 source columns
-- **Visual Channels:** UMAP `(x_umap, y_umap)`, categorical `model` / `clusters_14` dictionaries, continuous `num_of_tokens` numeric mode, and on-demand `row_id` point inspection
+- **Visual Channels:** UMAP `(x_umap, y_umap)` <-> NCVis `(x_ncvis, y_ncvis)` 2-second GPU layout morphs, multi-turn `conversation_id` trajectories, `3,500` cross-manifold tear bridges (`DGE1` binary stream), categorical `model` / `clusters_28` dictionaries, and `< 1.2 ms` out-of-core Parquet CSR hover lookups
 
 ![LMSys Performance](assets/performance_4.png)
 
@@ -132,14 +144,14 @@ flowchart LR
 1. **`DatasetSession` & `PMTilesClient`:** Validates `.arrowtiles` `v0.1` headers (`0.x` minor-version & `required_features` gates), prefetches PMTiles leaf directories, and decodes Zstd-compressed Arrow IPC tiles off-main-thread across a Web Worker pool (`@bokuweb/zstd-wasm` + `@uwdata/flechette`, with `256 MiB` Zstd bomb protection and `1D RTO` `BigInt` precision).
 2. **`TileGpuStore`:** Manages bounded GPU storage-buffer slots with LRU eviction (`GPUBuffer.destroy()` on eviction and `plot.destroy()`) and Float64 relative-to-center (RTC) coordinate uniforms.
 3. **`ComputeRasterizer`:** Commutative, zero-shimmer `2 × u32` atomic WGSL compute splatting across Optical (`R16/G16/B16`), Categorical/Numeric Points (`1,024` levels), Density/Mean-Field KDE, and 6D Star Trails, plus 2-second WGSL axis transitions.
-4. **`PickingLayer` & `HighlightOverlay`:** Sub-millisecond `9×9 CSS px` GPU compute hit-testing with priority-aware tie-breaking, instant `32 B` GPU coordinate hover rings, compressed-tile LRU row decoding (`decode_row`), and opt-in async `resolveRowAttributes` sidecar enrichment.
+4. **`PickingLayer`, `EdgeOverlay` & `HighlightOverlay`:** Sub-millisecond `9×9 CSS px` GPU compute hit-testing with priority-aware tie-breaking, 3-slot (`static`, `pinnedEgo`, `hoverEgo`) 34-vertex `triangle-strip` quadratic Bézier ribbons with `@binding(1)` 180 FPS brush/lasso cross-filtering (`0` storage buffers), 64-slot neighbor rings with click-to-hop navigation, compressed-tile LRU row decoding (`decode_row`), and opt-in async `resolveRowAttributes` sidecar enrichment.
 
 ---
 
 ## Sibling & Ecosystem Projects
 
 - **[arrowtiles](https://github.com/kai-erlenbusch/arrowtiles)** (`pip install arrowtiles`): DuckDB + Rust (`PyO3`) `.arrowtiles` `v0.1` spatial pyramid builder, reader, validator, and format specification (`docs/SPEC.md`).
-- **Python / Marimo & Jupyter Widget ([`python/`](python/)):** `pydeepgraph` (`pip install pydeepgraph`) — zero-copy `mmap` HTTP `206` / `<= 512 KiB` `CommRangeSource` `anywidget` with DuckDB cold sidecar enrichment, SQL `row_id` bitmasks, and 1-hop kNN ego-network arcs.
+- **Python / Marimo & Jupyter Widget ([`python/`](python/)):** `pydeepgraph` (`pip install pydeepgraph`) — zero-copy `mmap` HTTP `206` / `<= 512 KiB` `CommRangeSource` `anywidget` with `row_id`-sorted Parquet sidecar enrichment, SQL `row_id` bitmasks, `DGE1` binary `static_edges`, and `< 5 ms` co-sorted Parquet CSR 1-hop ego-network arcs.
 
 ---
 
@@ -147,7 +159,7 @@ flowchart LR
 
 If you use Deepgraph in academic or scientific work, please cite:
 
-> Erlenbusch, K. (2026). *Deepgraph: WebGPU Billion-Point and Graph Visualization Engine* [Computer software]. https://github.com/kai-erlenbusch/deepgraph
+> Erlenbusch, K. (2026). *Deepgraph: WebGPU Billion-Point Spatial Pyramid, Embedding, and Ego-Network Visualization Engine* [Computer software]. https://github.com/kai-erlenbusch/deepgraph
 
 ## Licensing
 

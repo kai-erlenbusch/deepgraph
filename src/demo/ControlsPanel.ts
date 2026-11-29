@@ -789,8 +789,8 @@ export class ControlsPanel {
             candidates.map((t, idx) => ({
                 sourceRowId: hub.rowId,
                 targetRowId: t.rowId,
-                source: { x: hub.dataX, y: hub.dataY },
-                target: { x: t.dataX, y: t.dataY },
+                source: { x: hub.spatialX, y: hub.spatialY },
+                target: { x: t.spatialX, y: t.spatialY },
                 sourceAttributes: hub.attributes,
                 targetAttributes: t.attributes,
                 weight: 1.0 - (idx / Math.max(1, candidates.length)) * 0.65,

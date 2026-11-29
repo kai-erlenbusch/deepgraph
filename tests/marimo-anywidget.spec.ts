@@ -1,7 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -247,9 +248,21 @@ test.describe('Step 3B — pydeepgraph AnyWidget + Marimo Reactive DuckDB kNN & 
 
             await expect(
                 page.getByRole('heading', {
-                    name: `Ground-Truth 1-Hop kNN Neighbors for row_id=${targetHit!.rowId}`,
+                    name: new RegExp(
+                        `Ground-Truth 1-Hop (Ego|kNN) Neighbors for row_id=${targetHit!.rowId}`
+                    ),
                 })
             ).toBeVisible({ timeout: 15000 });
+
+            await expect
+                .poll(
+                    async () =>
+                        await widgetRoot.evaluate(
+                            (el: any) => el.__dgTelemetry?.activeEgoEdges ?? 0
+                        ),
+                    { timeout: 10000 }
+                )
+                .toBeGreaterThan(0);
 
             // 3. Click "Zoom to Clicked Ego-Neighborhood" (`B2` #1) -> adaptive camera zoom >= 8x!
             await page.getByRole('button', { name: 'Zoom to Clicked Ego-Neighborhood' }).click();
@@ -325,6 +338,29 @@ test.describe('Step 3B — pydeepgraph AnyWidget + Marimo Reactive DuckDB kNN & 
                     { timeout: 10000 }
                 )
                 .toBe(true);
+
+            // 7. Toggle layout to `Tokens × Spatial Y Chart` on `lmsys_sample.arrowtiles` -> keeps points visible (`> 0` lit!)
+            await searchInput.fill('');
+            await searchInput.press('Enter');
+            await searchInput.blur();
+            await page.getByText('Tokens × Spatial Y Chart').first().click();
+            await expect
+                .poll(
+                    async () =>
+                        await widgetRoot.evaluate(
+                            (el: any) => el.__dgPlot?.getViewState?.()?.xField ?? ''
+                        ),
+                    { timeout: 10000 }
+                )
+                .toBe('num_of_tokens');
+            await expect
+                .poll(
+                    async () =>
+                        await widgetRoot.evaluate((el: any) => el.__dgTelemetry?.activePoints ?? 0),
+                    { timeout: 10000 }
+                )
+                .toBeGreaterThan(10000);
+            await page.getByText('UMAP Spatial Pyramid').first().click();
 
             await page.goto('/__step3b_igpu_guard.html', { waitUntil: 'domcontentloaded' });
         } finally {
@@ -449,6 +485,129 @@ test.describe('Step 3B — pydeepgraph AnyWidget + Marimo Reactive DuckDB kNN & 
             await page.goto('/__step3b_igpu_guard.html', { waitUntil: 'domcontentloaded' });
         } finally {
             stopProcessTree(marimoGaiaProc);
+        }
+
+        // =========================================================================
+        // PART C: Multi-Chunk `DGE1` Binary `static_edges` (`12,000` Arcs > 512 KiB) + Clear Teardown
+        // =========================================================================
+        const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'dg-dge1-e2e-'));
+        const dge1Notebook = path.join(tmpDir, 'dge1_static_edges_app.py');
+        const escapedSample = lmsysSamplePath!.replace(/\\/g, '/');
+        writeFileSync(
+            dge1Notebook,
+            [
+                'import marimo',
+                '__generated_with = "0.26.0"',
+                'app = marimo.App(width="full")',
+                '',
+                '@app.cell',
+                'def _():',
+                '    import marimo as mo',
+                '    import numpy as np',
+                '    import pyarrow as pa',
+                '    import pydeepgraph as dg',
+                '    n = 12000',
+                '    idx = np.arange(n, dtype=np.float64)',
+                '    edges_tbl = pa.table({',
+                '        "source_row_id": np.arange(n, dtype=np.uint64),',
+                '        "target_row_id": np.arange(1, n + 1, dtype=np.uint64),',
+                '        "sx": 10.0 + (idx % 80.0),',
+                '        "sy": 10.0 + ((idx * 1.37) % 80.0),',
+                '        "tx": 15.0 + ((idx * 0.73) % 80.0),',
+                '        "ty": 15.0 + ((idx * 1.91) % 80.0),',
+                '        "weight": 0.25 + 0.75 * ((idx % 10.0) / 10.0),',
+                '    })',
+                `    w = mo.ui.anywidget(dg.plot("${escapedSample}", x="x", y="y", static_edges=edges_tbl, transport="comm", power_preference="${expectedPowerPref}", height=420))`,
+                '    clear_btn = mo.ui.button(label="Clear Static Edges", on_click=lambda _: w.widget.set_edges([]))',
+                '    view = mo.vstack([clear_btn, w])',
+                '    view',
+                '    return clear_btn, edges_tbl, view, w',
+                '',
+                'if __name__ == "__main__":',
+                '    app.run()',
+                '',
+            ].join('\n'),
+            'utf-8'
+        );
+
+        const dge1Port = await getFreePort();
+        const dge1Url = `http://127.0.0.1:${dge1Port}`;
+        let marimoDge1Proc: ChildProcess | null = null;
+        try {
+            marimoDge1Proc = spawn(
+                pyBin!,
+                [
+                    '-m',
+                    'marimo',
+                    'run',
+                    dge1Notebook,
+                    '--headless',
+                    '--host',
+                    '127.0.0.1',
+                    '--port',
+                    String(dge1Port),
+                    '--no-token',
+                ],
+                {
+                    cwd: REPO_ROOT,
+                    env: {
+                        ...process.env,
+                        PYDEEPGRAPH_POWER_PREFERENCE: expectedPowerPref,
+                        PYDEEPGRAPH_TRANSPORT: 'comm',
+                    },
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                }
+            );
+
+            await waitForHttpReady(dge1Url, 40000);
+            await page.goto(dge1Url, { waitUntil: 'domcontentloaded' });
+
+            const dge1Root = page.locator('.dg-anywidget-root').first();
+            await expect(dge1Root).toBeVisible({ timeout: 45000 });
+
+            await expect
+                .poll(
+                    async () =>
+                        await dge1Root.evaluate(
+                            (el: any) => el.__dgTelemetry?.activeStaticEdges ?? 0
+                        ),
+                    { timeout: 30000 }
+                )
+                .toBe(12000);
+
+            const staticStats = await dge1Root.evaluate((el: any) => ({
+                instanceCount: el.__dgPlot?.edgeOverlay?.staticLayer?.instanceCount ?? 0,
+                hasGpuBuffer: Boolean(el.__dgPlot?.edgeOverlay?.staticLayer?.gpuBuffer),
+                edgeGpuMB: el.__dgTelemetry?.edgeGpuMB ?? 0,
+                edgesTruncated: Boolean(el.__dgTelemetry?.edgesTruncated),
+            }));
+            expect(staticStats.instanceCount).toBe(12000);
+            expect(staticStats.hasGpuBuffer).toBe(true);
+            expect(staticStats.edgeGpuMB).toBeGreaterThan(0.5);
+            expect(staticStats.edgesTruncated).toBe(false);
+
+            await page.getByRole('button', { name: 'Clear Static Edges' }).click();
+            await expect
+                .poll(
+                    async () =>
+                        await dge1Root.evaluate(
+                            (el: any) => el.__dgTelemetry?.activeStaticEdges ?? -1
+                        ),
+                    { timeout: 15000 }
+                )
+                .toBe(0);
+
+            const clearedStats = await dge1Root.evaluate((el: any) => ({
+                instanceCount: el.__dgPlot?.edgeOverlay?.staticLayer?.instanceCount ?? -1,
+                gpuBufferIsNull: el.__dgPlot?.edgeOverlay?.staticLayer?.gpuBuffer === null,
+            }));
+            expect(clearedStats.instanceCount).toBe(0);
+            expect(clearedStats.gpuBufferIsNull).toBe(true);
+
+            await page.goto('/__step3b_igpu_guard.html', { waitUntil: 'domcontentloaded' });
+        } finally {
+            stopProcessTree(marimoDge1Proc);
+            rmSync(tmpDir, { recursive: true, force: true });
         }
 
         expect(pageErrors).toEqual([]);

@@ -1,7 +1,7 @@
 {
   "name": "deepgraph",
-  "version": "0.1.2",
-  "description": "WebGPU billion-point and graph visualization engine for .arrowtiles spatial pyramids",
+  "version": "0.1.3",
+  "description": "Pure-WebGPU billion-point spatial pyramid, embedding, and ego-network visualization engine",
   "author": "Kai Erlenbusch <erlenbusch@uchicago.edu>",
   "license": "CC-BY-NC-4.0",
   "repository": {

@@ -1,23 +1,28 @@
 from __future__ import annotations
 
+import json
 import math
 import mmap
 import os
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
 import anywidget
+import duckdb
+import narwhals as nw
 import numpy as np
 import pyarrow as pa
 import traitlets
 
-from ._edges import DuckDbEdgeResolver, EdgeResolverCallable
+from ._edges import DuckDbEdgeResolver, EdgeResolverCallable, _select_hot_node_attr_cols
 from ._http_range import EXPLICIT_RANGE_MAX_BYTES, get_shared_range_daemon
 from ._ingest import (
     DEFAULT_MAX_CACHE_BYTES,
     DEFAULT_MAX_FILTERED_ROW_IDS,
     SidecarStore,
+    _to_arrow_table,
     quote_sql_ident,
     resolve_dataset_input,
 )
@@ -25,6 +30,10 @@ from ._ingest import (
 # Strictly <= 512 KiB per WebSocket binary frame so Marimo / `websockets` (1 MiB cap)
 # and Jupyter Tornado (10 MiB cap) never drop large tile or directory reads!
 COMM_CHUNK_BYTES = 512 * 1024
+MAX_STATIC_EDGES = 100_000
+MAX_DGE1_PAYLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB binary static-edge ceiling
+DGE1_MAGIC = 0x31454744
+DGE1_VERSION = 1
 MAX_LASSO_COORD_ABS = 1e150  # Prevents DuckDB SIMD `DOUBLE` multiplication overflow (`< 1.79e308`)
 _STATIC_WIDGET_JS = Path(__file__).parent / "_static" / "widget.js"
 _SAFE_FALLBACK_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_./:-]{0,127}$")
@@ -182,6 +191,479 @@ def build_lasso_sql(
     return f"({aabb} AND {parity})"
 
 
+def _align8(n: int) -> int:
+    return (n + 7) & ~7
+
+
+def _encode_dge1_static_edges(
+    edges_input: Any,
+    *,
+    sidecar: SidecarStore | None = None,
+    x_column: str = "x",
+    y_column: str = "y",
+    row_id_column: str = "row_id",
+) -> bytes:
+    """
+    Normalizes up to `100,000` static edges (`LIMIT 100001` truncation probe) from a Parquet path,
+    DuckDB relation, Arrow Table, Polars/Pandas DataFrame, or dict list into an 8-byte-aligned
+    `DGE1` binary payload matching `src/edgeBinaryCodec.ts` byte-for-byte.
+    """
+    con = duckdb.connect(":memory:")
+    con.execute("SET parquet_metadata_cache = true;")
+    try:
+        if isinstance(edges_input, (str, os.PathLike)):
+            ep = str(Path(edges_input).resolve()).replace("'", "''")
+            raw_expr = f"read_parquet('{ep}')"
+        elif isinstance(edges_input, duckdb.DuckDBPyRelation):
+            # Slice relation in DuckDB before Arrow conversion so multi-million-row relations stay bounded
+            sliced_tbl = _to_arrow_table(edges_input.limit(MAX_STATIC_EDGES + 1))
+            con.register("_dg_stat_in", sliced_tbl)
+            raw_expr = "_dg_stat_in"
+        elif isinstance(edges_input, pa.Table):
+            con.register("_dg_stat_in", edges_input.slice(0, MAX_STATIC_EDGES + 1))
+            raw_expr = "_dg_stat_in"
+        elif isinstance(edges_input, list):
+            sliced_list = edges_input[: MAX_STATIC_EDGES + 1]
+            if not sliced_list:
+                return struct.pack("<8I", DGE1_MAGIC, DGE1_VERSION, 0, 0, 0, 0, 0, 0)
+            # Support JS-style `EdgeSpec` dicts (`source: {x, y}`, `target: {x, y}`) as well as tabular dicts
+            first = sliced_list[0]
+            if isinstance(first, dict) and isinstance(first.get("source"), dict):
+                norm_rows: list[dict[str, Any]] = []
+                for item in sliced_list:
+                    s_pt = item.get("source") or {}
+                    t_pt = item.get("target") or {}
+                    row_d: dict[str, Any] = {
+                        "sx": float(s_pt.get("x", float("nan"))),
+                        "sy": float(s_pt.get("y", float("nan"))),
+                        "tx": float(t_pt.get("x", float("nan"))),
+                        "ty": float(t_pt.get("y", float("nan"))),
+                    }
+                    if item.get("sourceRowId") is not None:
+                        row_d["src_id"] = str(int(item["sourceRowId"]))
+                    if item.get("targetRowId") is not None:
+                        row_d["dst_id"] = str(int(item["targetRowId"]))
+                    if item.get("weight") is not None:
+                        row_d["weight"] = float(item["weight"])
+                    if item.get("curvature") is not None:
+                        row_d["curvature"] = float(item["curvature"])
+                    if item.get("colorHex") is not None:
+                        row_d["edge_color_hex"] = int(item["colorHex"]) & 0xFFFFFFFF
+                    if item.get("directed") is not None:
+                        row_d["edge_directed"] = bool(item["directed"])
+                    for k_a, v_a in (item.get("sourceAttributes") or {}).items():
+                        row_d[f"src_{k_a}"] = v_a
+                    for k_a, v_a in (item.get("targetAttributes") or {}).items():
+                        row_d[f"dst_{k_a}"] = v_a
+                    norm_rows.append(row_d)
+                con.register("_dg_stat_in", pa.Table.from_pylist(norm_rows))
+            else:
+                con.register("_dg_stat_in", pa.Table.from_pylist(sliced_list))
+            raw_expr = "_dg_stat_in"
+        else:
+            nw_df = nw.from_native(edges_input, pass_through=False)
+            if isinstance(nw_df, nw.LazyFrame):
+                nw_df = nw_df.head(MAX_STATIC_EDGES + 1).collect()
+            else:
+                nw_df = nw_df.head(MAX_STATIC_EDGES + 1)
+            con.register("_dg_stat_in", nw_df.to_arrow())
+            raw_expr = "_dg_stat_in"
+
+        schema_rel = con.sql(f"SELECT * FROM {raw_expr} LIMIT 0")
+        cols = list(schema_rel.columns)
+        col_set = set(cols)
+
+        src_id_col: str | None = None
+        dst_id_col: str | None = None
+        for sc, tc in [
+            ("source_row_id", "target_row_id"),
+            ("src_id", "dst_id"),
+            ("sourceRowId", "targetRowId"),
+            ("source", "target"),
+            ("src", "dst"),
+            ("u", "v"),
+        ]:
+            if sc in col_set and tc in col_set:
+                src_id_col, dst_id_col = sc, tc
+                break
+
+        use_short_xy = {"sx", "sy", "tx", "ty"}.issubset(col_set)
+        has_xy = use_short_xy or {
+            "source_x",
+            "source_y",
+            "target_x",
+            "target_y",
+        }.issubset(col_set)
+
+        lim_n = MAX_STATIC_EDGES + 1
+
+        id_sql_type = "UBIGINT"
+        if src_id_col and dst_id_col:
+            q_s_chk = quote_sql_ident(src_id_col)
+            q_d_chk = quote_sql_ident(dst_id_col)
+            min_rows = con.execute(
+                f"SELECT least(min(TRY_CAST({q_s_chk} AS BIGINT)), min(TRY_CAST({q_d_chk} AS BIGINT))) "
+                f"FROM (SELECT * FROM {raw_expr} LIMIT {lim_n}) _dg_chk"
+            ).fetchall()
+            if min_rows and min_rows[0][0] is not None and int(min_rows[0][0]) < 0:
+                id_sql_type = "BIGINT"
+
+        if not has_xy:
+            if sidecar is None or src_id_col is None or dst_id_col is None:
+                raise ValueError(
+                    "static_edges missing (source_x, source_y, target_x, target_y) and no matching sidecar provided."
+                )
+            scan_sql = sidecar.parquet_scan_sql()
+            if scan_sql is not None:
+                nodes_expr = scan_sql
+                node_cols = sidecar.columns
+            else:
+                ntbl = sidecar.query_where(None, limit=None)
+                con.register("_dg_stat_nodes", ntbl)
+                nodes_expr = "_dg_stat_nodes"
+                node_cols = list(ntbl.column_names)
+
+            hot_cols = _select_hot_node_attr_cols(
+                con, nodes_expr, node_cols, {row_id_column, x_column, y_column, "id"}
+            )
+            q_nrid = quote_sql_ident(row_id_column)
+            qx = quote_sql_ident(x_column)
+            qy = quote_sql_ident(y_column)
+            q_s = quote_sql_ident(src_id_col)
+            q_d = quote_sql_ident(dst_id_col)
+            w_sel = (
+                f"TRY_CAST(e.{quote_sql_ident('weight')} AS DOUBLE) AS weight"
+                if "weight" in col_set
+                else "NULL::DOUBLE AS weight"
+            )
+            curv_sel = (
+                f"TRY_CAST(e.{quote_sql_ident('curvature')} AS DOUBLE) AS curvature"
+                if "curvature" in col_set
+                else "NULL::DOUBLE AS curvature"
+            )
+            col_c = (
+                "edge_color_hex"
+                if "edge_color_hex" in col_set
+                else ("color_hex" if "color_hex" in col_set else ("colorHex" if "colorHex" in col_set else None))
+            )
+            color_sel = (
+                f"TRY_CAST(e.{quote_sql_ident(col_c)} AS UINTEGER) AS edge_color_hex"
+                if col_c
+                else "NULL::UINTEGER AS edge_color_hex"
+            )
+            dir_c = (
+                "edge_directed"
+                if "edge_directed" in col_set
+                else ("directed" if "directed" in col_set else None)
+            )
+            dir_sel = (
+                f"TRY_CAST(e.{quote_sql_ident(dir_c)} AS BOOLEAN) AS edge_directed"
+                if dir_c
+                else "NULL::BOOLEAN AS edge_directed"
+            )
+            inline_parts: list[str] = []
+            for hc in hot_cols:
+                qhc = quote_sql_ident(hc)
+                inline_parts.append(f"s.{qhc} AS {quote_sql_ident('src_' + hc)}")
+                inline_parts.append(f"t.{qhc} AS {quote_sql_ident('dst_' + hc)}")
+            inline_sql = (", " + ", ".join(inline_parts)) if inline_parts else ""
+
+            sql = (
+                f"SELECT "
+                f"TRY_CAST(e.{q_s} AS {id_sql_type}) AS _dg_src_id, "
+                f"TRY_CAST(e.{q_d} AS {id_sql_type}) AS _dg_dst_id, "
+                f"CAST(s.{qx} AS DOUBLE) AS _dg_sx, "
+                f"CAST(s.{qy} AS DOUBLE) AS _dg_sy, "
+                f"CAST(t.{qx} AS DOUBLE) AS _dg_tx, "
+                f"CAST(t.{qy} AS DOUBLE) AS _dg_ty, "
+                f"{w_sel}, {curv_sel}, {color_sel}, {dir_sel}{inline_sql} "
+                f"FROM (SELECT * FROM {raw_expr} LIMIT {lim_n}) e "
+                f"JOIN {nodes_expr} s ON TRY_CAST(s.{q_nrid} AS {id_sql_type}) = TRY_CAST(e.{q_s} AS {id_sql_type}) "
+                f"JOIN {nodes_expr} t ON TRY_CAST(t.{q_nrid} AS {id_sql_type}) = TRY_CAST(e.{q_d} AS {id_sql_type})"
+            )
+            tbl = _to_arrow_table(con.sql(sql))
+        else:
+            sx_c = "sx" if use_short_xy else "source_x"
+            sy_c = "sy" if use_short_xy else "source_y"
+            tx_c = "tx" if use_short_xy else "target_x"
+            ty_c = "ty" if use_short_xy else "target_y"
+            s_id_sel = (
+                f"TRY_CAST({quote_sql_ident(src_id_col)} AS {id_sql_type}) AS _dg_src_id"
+                if src_id_col
+                else f"NULL::{id_sql_type} AS _dg_src_id"
+            )
+            d_id_sel = (
+                f"TRY_CAST({quote_sql_ident(dst_id_col)} AS {id_sql_type}) AS _dg_dst_id"
+                if dst_id_col
+                else f"NULL::{id_sql_type} AS _dg_dst_id"
+            )
+            w_sel = (
+                f"TRY_CAST({quote_sql_ident('weight')} AS DOUBLE) AS weight"
+                if "weight" in col_set
+                else "NULL::DOUBLE AS weight"
+            )
+            curv_sel = (
+                f"TRY_CAST({quote_sql_ident('curvature')} AS DOUBLE) AS curvature"
+                if "curvature" in col_set
+                else "NULL::DOUBLE AS curvature"
+            )
+            col_c = (
+                "edge_color_hex"
+                if "edge_color_hex" in col_set
+                else ("color_hex" if "color_hex" in col_set else ("colorHex" if "colorHex" in col_set else None))
+            )
+            color_sel = (
+                f"TRY_CAST({quote_sql_ident(col_c)} AS UINTEGER) AS edge_color_hex"
+                if col_c
+                else "NULL::UINTEGER AS edge_color_hex"
+            )
+            dir_c = (
+                "edge_directed"
+                if "edge_directed" in col_set
+                else ("directed" if "directed" in col_set else None)
+            )
+            dir_sel = (
+                f"TRY_CAST({quote_sql_ident(dir_c)} AS BOOLEAN) AS edge_directed"
+                if dir_c
+                else "NULL::BOOLEAN AS edge_directed"
+            )
+            inline_existing = [
+                c for c in cols if (c.startswith("src_") or c.startswith("dst_")) and c not in {"src_id", "dst_id"}
+            ]
+            inline_sql = (
+                ", " + ", ".join(quote_sql_ident(c) for c in inline_existing)
+                if inline_existing
+                else ""
+            )
+            sql = (
+                f"SELECT {s_id_sel}, {d_id_sel}, "
+                f"CAST({quote_sql_ident(sx_c)} AS DOUBLE) AS _dg_sx, "
+                f"CAST({quote_sql_ident(sy_c)} AS DOUBLE) AS _dg_sy, "
+                f"CAST({quote_sql_ident(tx_c)} AS DOUBLE) AS _dg_tx, "
+                f"CAST({quote_sql_ident(ty_c)} AS DOUBLE) AS _dg_ty, "
+                f"{w_sel}, {curv_sel}, {color_sel}, {dir_sel}{inline_sql} "
+                f"FROM {raw_expr} LIMIT {lim_n}"
+            )
+            tbl = _to_arrow_table(con.sql(sql))
+    finally:
+        con.close()
+
+    truncated = tbl.num_rows > MAX_STATIC_EDGES
+    if truncated:
+        tbl = tbl.slice(0, MAX_STATIC_EDGES)
+    N = tbl.num_rows
+    if N == 0:
+        hdr_flags = 1 if truncated else 0
+        return struct.pack("<8I", DGE1_MAGIC, DGE1_VERSION, 0, hdr_flags, 0, 0, 0, 0)
+
+    ep_flags = np.zeros(N, dtype=np.uint8)
+
+    s_id_col_arr = tbl["_dg_src_id"]
+    has_any_src_id = s_id_col_arr.null_count < N
+    src_ids_u64 = np.zeros(N, dtype="<u8")
+    if has_any_src_id:
+        valid_s = ~np.asarray(s_id_col_arr.is_null().to_numpy(zero_copy_only=False), dtype=bool)
+        filled_s = pa.compute.fill_null(s_id_col_arr, 0)
+        if pa.types.is_signed_integer(filled_s.type):
+            src_ids_u64[:] = np.asarray(
+                filled_s.to_numpy(zero_copy_only=False), dtype="<i8"
+            ).view("<u8")
+        else:
+            src_ids_u64[:] = np.asarray(filled_s.to_numpy(zero_copy_only=False), dtype="<u8")
+        ep_flags |= valid_s.astype(np.uint8) * 1
+
+    d_id_col_arr = tbl["_dg_dst_id"]
+    has_any_dst_id = d_id_col_arr.null_count < N
+    dst_ids_u64 = np.zeros(N, dtype="<u8")
+    if has_any_dst_id:
+        valid_d = ~np.asarray(d_id_col_arr.is_null().to_numpy(zero_copy_only=False), dtype=bool)
+        filled_d = pa.compute.fill_null(d_id_col_arr, 0)
+        if pa.types.is_signed_integer(filled_d.type):
+            dst_ids_u64[:] = np.asarray(
+                filled_d.to_numpy(zero_copy_only=False), dtype="<i8"
+            ).view("<u8")
+        else:
+            dst_ids_u64[:] = np.asarray(filled_d.to_numpy(zero_copy_only=False), dtype="<u8")
+        ep_flags |= valid_d.astype(np.uint8) * 2
+
+    src_xy = np.empty(2 * N, dtype="<f8")
+    src_xy[0::2] = np.asarray(
+        pa.compute.fill_null(tbl["_dg_sx"], float("nan")).to_numpy(zero_copy_only=False),
+        dtype="<f8",
+    )
+    src_xy[1::2] = np.asarray(
+        pa.compute.fill_null(tbl["_dg_sy"], float("nan")).to_numpy(zero_copy_only=False),
+        dtype="<f8",
+    )
+
+    dst_xy = np.empty(2 * N, dtype="<f8")
+    dst_xy[0::2] = np.asarray(
+        pa.compute.fill_null(tbl["_dg_tx"], float("nan")).to_numpy(zero_copy_only=False),
+        dtype="<f8",
+    )
+    dst_xy[1::2] = np.asarray(
+        pa.compute.fill_null(tbl["_dg_ty"], float("nan")).to_numpy(zero_copy_only=False),
+        dtype="<f8",
+    )
+
+    w_arr = tbl["weight"]
+    has_weights = w_arr.null_count < N
+    weights_f32 = (
+        np.asarray(
+            pa.compute.fill_null(w_arr, float("nan")).to_numpy(zero_copy_only=False),
+            dtype="<f4",
+        )
+        if has_weights
+        else np.full(N, np.nan, dtype="<f4")
+    )
+
+    c_arr = tbl["curvature"]
+    has_curv = c_arr.null_count < N
+    curv_f32 = (
+        np.asarray(
+            pa.compute.fill_null(c_arr, float("nan")).to_numpy(zero_copy_only=False),
+            dtype="<f4",
+        )
+        if has_curv
+        else np.full(N, np.nan, dtype="<f4")
+    )
+
+    col_arr = tbl["edge_color_hex"]
+    has_colors = col_arr.null_count < N
+    colors_u32 = np.zeros(N, dtype="<u4")
+    if has_colors:
+        valid_c = ~np.asarray(col_arr.is_null().to_numpy(zero_copy_only=False), dtype=bool)
+        colors_u32[:] = np.asarray(
+            pa.compute.fill_null(col_arr, 0).to_numpy(zero_copy_only=False), dtype="<u4"
+        )
+        ep_flags |= valid_c.astype(np.uint8) * 16
+
+    dir_arr = tbl["edge_directed"]
+    if dir_arr.null_count < N:
+        valid_dir = ~np.asarray(dir_arr.is_null().to_numpy(zero_copy_only=False), dtype=bool)
+        dir_vals = np.asarray(
+            pa.compute.fill_null(dir_arr, False).to_numpy(zero_copy_only=False), dtype=bool
+        )
+        ep_flags |= valid_dir.astype(np.uint8) * 4
+        ep_flags |= (valid_dir & dir_vals).astype(np.uint8) * 8
+
+    # Optional inlined `src_<col>` / `dst_<col>` attributes
+    descriptors: list[dict[str, Any]] = []
+    f64_blobs: list[bytes] = []
+    attr_bin_len = 0
+    for col_name in tbl.column_names:
+        if col_name in {"src_id", "dst_id"}:
+            continue
+        if col_name.startswith("src_"):
+            side = "source"
+            attr_name = col_name[4:]
+        elif col_name.startswith("dst_"):
+            side = "target"
+            attr_name = col_name[4:]
+        else:
+            continue
+        pa_col = tbl[col_name]
+        t_pa = pa_col.type
+        if pa.types.is_integer(t_pa) or pa.types.is_floating(t_pa) or pa.types.is_boolean(t_pa):
+            src_for_f64 = (
+                pa.compute.cast(pa_col, pa.uint8(), safe=False)
+                if pa.types.is_boolean(t_pa)
+                else pa_col
+            )
+            casted = pa.compute.cast(src_for_f64, pa.float64(), safe=False)
+            arr_f64 = np.asarray(
+                pa.compute.fill_null(casted, float("nan")).to_numpy(zero_copy_only=False),
+                dtype="<f8",
+            )
+            descriptors.append(
+                {
+                    "side": side,
+                    "name": attr_name,
+                    "kind": "f64",
+                    "byteOffset": attr_bin_len,
+                }
+            )
+            raw_b = arr_f64.tobytes()
+            f64_blobs.append(raw_b)
+            attr_bin_len += len(raw_b)
+        else:
+            vals = [None if v is None else str(v) for v in pa_col.to_pylist()]
+            descriptors.append(
+                {
+                    "side": side,
+                    "name": attr_name,
+                    "kind": "json",
+                    "values": vals,
+                }
+            )
+
+    has_attrs = len(descriptors) > 0
+    json_bytes = (
+        json.dumps(descriptors, separators=(",", ":")).encode("utf-8") if has_attrs else b""
+    )
+    attr_json_len = len(json_bytes)
+
+    flags_offset = 32 + 60 * N
+    flags_end = 32 + 61 * N
+    json_start = _align8(flags_end)
+    attr_bin_start = _align8(json_start + attr_json_len)
+    total_bytes = _align8(attr_bin_start + attr_bin_len)
+
+    if total_bytes > MAX_DGE1_PAYLOAD_BYTES:
+        raise ValueError(
+            f"Encoded DGE1 static_edges payload ({total_bytes:,} B) exceeds {MAX_DGE1_PAYLOAD_BYTES:,} B cap; "
+            f"drop wide string attributes or reduce static edge count."
+        )
+
+    header_flags = 2  # DGE1_HEADER_FLAG_HAS_ENDPOINT_FLAGS
+    if truncated:
+        header_flags |= 1
+    if has_weights:
+        header_flags |= 4
+    if has_curv:
+        header_flags |= 8
+    if has_colors:
+        header_flags |= 16
+    if has_any_src_id:
+        header_flags |= 32
+    if has_any_dst_id:
+        header_flags |= 64
+    if has_attrs:
+        header_flags |= 128
+
+    out = bytearray(total_bytes)
+    struct.pack_into(
+        "<8I",
+        out,
+        0,
+        DGE1_MAGIC,
+        DGE1_VERSION,
+        N,
+        header_flags,
+        attr_json_len,
+        attr_bin_len,
+        0,
+        0,
+    )
+    out[32 : 32 + 8 * N] = src_ids_u64.tobytes()
+    out[32 + 8 * N : 32 + 16 * N] = dst_ids_u64.tobytes()
+    out[32 + 16 * N : 32 + 32 * N] = src_xy.tobytes()
+    out[32 + 32 * N : 32 + 48 * N] = dst_xy.tobytes()
+    out[32 + 48 * N : 32 + 52 * N] = weights_f32.tobytes()
+    out[32 + 52 * N : 32 + 56 * N] = curv_f32.tobytes()
+    out[32 + 56 * N : 32 + 60 * N] = colors_u32.tobytes()
+    out[flags_offset:flags_end] = ep_flags.tobytes()
+
+    if attr_json_len > 0:
+        out[json_start : json_start + attr_json_len] = json_bytes
+    cursor = attr_bin_start
+    for b_chunk in f64_blobs:
+        out[cursor : cursor + len(b_chunk)] = b_chunk
+        cursor += len(b_chunk)
+
+    return bytes(out)
+
+
 class DeepgraphWidget(anywidget.AnyWidget):
     """
     Pure-WebGPU `.arrowtiles` scatterplot & ego-network `anywidget` for Marimo and Jupyter.
@@ -217,6 +699,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
     filter_spec = traitlets.Dict(allow_none=True, default_value=None).tag(sync=True)
     static_edges = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
     edge_style = traitlets.Dict(default_value={}).tag(sync=True)
+    pinned_edge_style = traitlets.Dict(default_value={}).tag(sync=True)
 
     has_sidecar = traitlets.Bool(False).tag(sync=True)
     has_edge_resolver = traitlets.Bool(False).tag(sync=True)
@@ -252,7 +735,9 @@ class DeepgraphWidget(anywidget.AnyWidget):
         filter_spec: dict[str, Any] | None = None,
         sidecar: Any | None = None,
         edges: Any | None = None,
+        static_edges: Any | None = None,
         edge_style: dict[str, Any] | None = None,
+        pinned_edge_style: dict[str, Any] | None = None,
         resolve_edges: EdgeResolverCallable | None = None,
         resolve_edges_on_hover: bool = True,
         bidirectional_edges: bool = False,
@@ -290,6 +775,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
         self._aborted_req_ids: set[str] = set()
         self._filter_seq: int = 0
         self._latest_row_filter: tuple[int, str, bytes] | None = None
+        self._edge_seq: int = 0
+        self._latest_static_edges: tuple[int, bytes] | None = None
         self.max_filtered_row_ids: int = max(0, int(max_filtered_row_ids))
         self._validated_selection_sql: str = ""
         self._updating_selection_sql: bool = False
@@ -318,6 +805,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
             view_options=dict(view_options or {}),
             filter_spec=filter_spec,
             edge_style=dict(edge_style or {}),
+            pinned_edge_style=dict(pinned_edge_style or {}),
             resolve_edges_on_hover=resolve_edges_on_hover,
             max_selected_row_ids=max(0, int(max_selected_row_ids)),
             **kwargs,
@@ -344,9 +832,13 @@ class DeepgraphWidget(anywidget.AnyWidget):
                     cache_dir=cache_dir,
                     max_cache_bytes=max_cache_bytes,
                 )
+                if static_edges is not None:
+                    self.set_edges(static_edges)
             except Exception:
                 self.close()
                 raise
+        elif static_edges is not None:
+            self.set_edges(static_edges)
 
     def _is_valid_sql_column(self, col: str) -> bool:
         if not col or not isinstance(col, str):
@@ -367,11 +859,12 @@ class DeepgraphWidget(anywidget.AnyWidget):
                 return ""
             try:
                 rid_int = int(raw_rid)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return ""
             if rid_int < -(1 << 63) or rid_int >= (1 << 64):
                 return ""
-            return f"{quote_sql_ident(rid_col)} = {rid_int}"
+            lit = f"{rid_int}::UBIGINT" if rid_int >= (1 << 63) else str(rid_int)
+            return f"{quote_sql_ident(rid_col)} = {lit}"
 
         clause = self.selection_clause
         if not isinstance(clause, dict):
@@ -385,6 +878,11 @@ class DeepgraphWidget(anywidget.AnyWidget):
         x_col = str(raw_x) if isinstance(raw_x, str) and raw_x else (self.x_column or "x")
         y_col = str(raw_y) if isinstance(raw_y, str) and raw_y else (self.y_column or "y")
         if not (self._is_valid_sql_column(x_col) and self._is_valid_sql_column(y_col)):
+            return ""
+        if self._sidecar_store is not None and not (
+            self._sidecar_store.is_numeric_or_temporal_column(x_col)
+            and self._sidecar_store.is_numeric_or_temporal_column(y_col)
+        ):
             return ""
 
         if kind == "rect":
@@ -588,6 +1086,9 @@ class DeepgraphWidget(anywidget.AnyWidget):
             if self._latest_row_filter is not None:
                 seq, dtype, raw_bytes = self._latest_row_filter
                 self._send_binary_row_filter(seq, dtype, raw_bytes)
+            if self._latest_static_edges is not None:
+                eseq, edge_bytes = self._latest_static_edges
+                self._send_binary_static_edges(eseq, edge_bytes)
             return
 
         if mtype in ("range_abort", "rpc_abort"):
@@ -719,8 +1220,10 @@ class DeepgraphWidget(anywidget.AnyWidget):
             try:
                 row_id = content["rowId"]
                 trigger = str(content.get("trigger", "click"))
-                dx = float(content.get("dataX", 0.0))
-                dy = float(content.get("dataY", 0.0))
+                raw_sx = content.get("spatialX", content.get("dataX", 0.0))
+                raw_sy = content.get("spatialY", content.get("dataY", 0.0))
+                dx = float(raw_sx if raw_sx is not None else 0.0)
+                dy = float(raw_sy if raw_sy is not None else 0.0)
                 if self._custom_edge_callable is not None:
                     edges_out = self._custom_edge_callable(row_id, trigger, dx, dy)
                 elif self._duck_edge_resolver is not None:
@@ -895,8 +1398,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
         rid = self.clicked_row.get("rowId")
         if rid is None or isinstance(rid, bool):
             return None
-        dx = self.clicked_row.get("dataX")
-        dy = self.clicked_row.get("dataY")
+        dx = self.clicked_row.get("spatialX", self.clicked_row.get("dataX"))
+        dy = self.clicked_row.get("spatialY", self.clicked_row.get("dataY"))
         try:
             fx = float(dx) if dx is not None and not isinstance(dx, bool) else None
             fy = float(dy) if dy is not None and not isinstance(dy, bool) else None
@@ -904,14 +1407,105 @@ class DeepgraphWidget(anywidget.AnyWidget):
         except (TypeError, ValueError, OverflowError):
             return None
 
+    def _send_binary_static_edges(self, seq: int, raw_bytes: bytes) -> None:
+        total_bytes = len(raw_bytes)
+        if total_bytes <= COMM_CHUNK_BYTES:
+            self.send(
+                {
+                    "type": "static_edges_bin",
+                    "edgeSeq": seq,
+                    "dtype": "dge1",
+                    "partIndex": 0,
+                    "totalParts": 1,
+                    "byteOffset": 0,
+                    "totalBytes": total_bytes,
+                },
+                buffers=[memoryview(raw_bytes)],
+            )
+            return
+        total_parts = math.ceil(total_bytes / COMM_CHUNK_BYTES)
+        mv_all = memoryview(raw_bytes)
+        try:
+            for part_idx in range(total_parts):
+                off = part_idx * COMM_CHUNK_BYTES
+                end = min(total_bytes, off + COMM_CHUNK_BYTES)
+                self.send(
+                    {
+                        "type": "static_edges_bin",
+                        "edgeSeq": seq,
+                        "dtype": "dge1",
+                        "partIndex": part_idx,
+                        "totalParts": total_parts,
+                        "byteOffset": off,
+                        "totalBytes": total_bytes,
+                    },
+                    buffers=[mv_all[off:end]],
+                )
+        finally:
+            mv_all.release()
+
     def set_edges(
         self,
-        edges: list[dict[str, Any]],
+        edges: Any | None,
         style: dict[str, Any] | None = None,
     ) -> None:
+        """Sets static curved Bézier arcs (`<= 100,000`). Small `<= 256`-item `EdgeSpec` lists sync
+        via JSON traitlet; larger lists, DataFrames, Arrow Tables, DuckDB relations, and Parquet paths
+        stream via `<= 512 KiB` `DGE1` binary WebSocket chunks."""
         if style is not None:
             self.edge_style = dict(style)
-        self.static_edges = list(edges)
+
+        self._edge_seq += 1
+        seq = self._edge_seq
+
+        if edges is None or (isinstance(edges, list) and len(edges) == 0):
+            self._latest_static_edges = None
+            self.static_edges = []
+            self.send({"type": "static_edges_bin", "edgeSeq": seq, "dtype": "clear"})
+            return
+
+        if (
+            isinstance(edges, list)
+            and len(edges) <= 256
+            and isinstance(edges[0], dict)
+            and isinstance(edges[0].get("source"), dict)
+            and isinstance(edges[0].get("target"), dict)
+        ):
+            self._latest_static_edges = None
+            self.send({"type": "static_edges_bin", "edgeSeq": seq, "dtype": "supersede_json"})
+            if self.static_edges:
+                self.static_edges = []
+            self.static_edges = list(edges)
+            return
+
+        dge1_bytes = _encode_dge1_static_edges(
+            edges,
+            sidecar=self._sidecar_store,
+            x_column=self.x_column,
+            y_column=self.y_column,
+            row_id_column=self.row_id_column,
+        )
+        # Check whether the table resolved to 0 rows
+        hdr_count = struct.unpack_from("<I", dge1_bytes, 8)[0] if len(dge1_bytes) >= 32 else 0
+        if hdr_count == 0:
+            self._latest_static_edges = None
+            self.static_edges = []
+            self.send({"type": "static_edges_bin", "edgeSeq": seq, "dtype": "clear"})
+            return
+
+        if self.static_edges:
+            self.static_edges = []
+        self._latest_static_edges = (seq, dge1_bytes)
+        self._send_binary_static_edges(seq, dge1_bytes)
+
+    def set_edge_style(self, style: dict[str, Any]) -> None:
+        self.edge_style = dict(style)
+
+    def set_pinned_edge_style(self, style: dict[str, Any]) -> None:
+        self.pinned_edge_style = dict(style)
+
+    def set_encoding(self, encoding: dict[str, Any]) -> None:
+        self.encoding = dict(encoding)
 
     def fit_view(self) -> None:
         self.send({"type": "fit_view"})
@@ -963,6 +1557,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
             self._archive_file = None
         self._archive_path = None
         self._latest_row_filter = None
+        self._latest_static_edges = None
         if self._duck_edge_resolver is not None:
             self._duck_edge_resolver.close()
             self._duck_edge_resolver = None

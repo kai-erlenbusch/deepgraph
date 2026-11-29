@@ -1,4 +1,4 @@
-import type { BoundingBox, DeepgraphFilter } from '../lib/types.ts';
+import type { BoundingBox, ColumnarEdgeBatch, DeepgraphFilter } from '../lib/types.ts';
 import type { Camera2D } from './Renderer.ts';
 import type { InternalAxisConfig, TileGpuStore } from './TileGpuStore.ts';
 
@@ -237,11 +237,12 @@ export function pointInPolygon2D(
 export function projectDataToWorld64(
     dataX: number,
     dataY: number,
-    ctx: AxisProjectionContext
+    ctx: AxisProjectionContext,
+    clampLinearChart = false
 ): { worldX: number; worldY: number } {
     const { xAxis, yAxis, rootBounds: rb, dataBounds: db, effectiveFlipY, colOrigins } = ctx;
 
-    const mapSpatialNorm = (isX: boolean, dataVal: number, fieldName: string): number => {
+    const mapSpatialNorm = (dataVal: number, fieldName: string): number => {
         if (fieldName === 'y_u16') {
             if (db) {
                 const span = Math.max(1e-12, db.max_y - db.min_y);
@@ -250,7 +251,7 @@ export function projectDataToWorld64(
             const span = Math.max(1e-12, rb.maxY - rb.minY);
             return effectiveFlipY ? (dataVal - rb.minY) / span : (rb.maxY - dataVal) / span;
         }
-        if (db && isX) {
+        if (db && fieldName === 'x_u16') {
             const span = Math.max(1e-12, db.max_x - db.min_x);
             return (dataVal - db.min_x) / span;
         }
@@ -260,14 +261,21 @@ export function projectDataToWorld64(
 
     let worldX: number;
     if (xAxis.field === 'x_u16' || xAxis.field === 'y_u16') {
-        const norm = mapSpatialNorm(true, dataX, xAxis.field);
+        const norm = mapSpatialNorm(dataX, xAxis.field);
         const domSpan = xAxis.domain[1] - xAxis.domain[0];
         const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
         worldX =
             xAxis.range[0] +
             ((norm - xAxis.domain[0]) / safeDom) * (xAxis.range[1] - xAxis.range[0]);
     } else {
-        const shifted = dataX - (colOrigins[xAxis.field] ?? 0);
+        const rawShifted = dataX - (colOrigins[xAxis.field] ?? 0);
+        const shifted =
+            clampLinearChart && xAxis.transform !== 'literal'
+                ? Math.max(
+                      Math.min(xAxis.domain[0], xAxis.domain[1]),
+                      Math.min(Math.max(xAxis.domain[0], xAxis.domain[1]), rawShifted)
+                  )
+                : rawShifted;
         const domSpan = xAxis.domain[1] - xAxis.domain[0];
         const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
         worldX =
@@ -277,14 +285,21 @@ export function projectDataToWorld64(
 
     let worldY: number;
     if (yAxis.field === 'y_u16' || yAxis.field === 'x_u16') {
-        const norm = mapSpatialNorm(false, dataY, yAxis.field);
+        const norm = mapSpatialNorm(dataY, yAxis.field);
         const domSpan = yAxis.domain[1] - yAxis.domain[0];
         const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
         worldY =
             yAxis.range[0] +
             ((norm - yAxis.domain[0]) / safeDom) * (yAxis.range[1] - yAxis.range[0]);
     } else {
-        const shifted = dataY - (colOrigins[yAxis.field] ?? 0);
+        const rawShifted = dataY - (colOrigins[yAxis.field] ?? 0);
+        const shifted =
+            clampLinearChart && yAxis.transform !== 'literal'
+                ? Math.max(
+                      Math.min(yAxis.domain[0], yAxis.domain[1]),
+                      Math.min(Math.max(yAxis.domain[0], yAxis.domain[1]), rawShifted)
+                  )
+                : rawShifted;
         const domSpan = yAxis.domain[1] - yAxis.domain[0];
         const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
         worldY =
@@ -728,6 +743,168 @@ export function packGlobalFilterUniforms(
     return { activeFlags, unselectedOpacity, simplifiedLasso };
 }
 
+/** Parses an optional numeric, `BigInt`, or decimal integer `string` `row_id` into exact signed/unsigned 64-bit `BigInt` (`[-2^63, 2^64 - 1]`). */
+export function parseExactRowIdBigInt(
+    raw: number | bigint | string | undefined | null
+): bigint | null {
+    if (typeof raw === 'bigint') {
+        if (raw < -(1n << 63n) || raw > 0xffffffffffffffffn) return null;
+        return raw;
+    }
+    if (typeof raw === 'number') {
+        if (!Number.isFinite(raw)) return null;
+        const b = BigInt(Math.trunc(raw));
+        if (b < -(1n << 63n) || b > 0xffffffffffffffffn) return null;
+        return b;
+    }
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed || !/^[+-]?\d+$/.test(trimmed)) return null;
+        try {
+            const b = BigInt(trimmed);
+            if (b < -(1n << 63n) || b > 0xffffffffffffffffn) return null;
+            return b;
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+/** Parses an optional numeric, `BigInt`, or decimal integer `string` `row_id` into canonical two's-complement unsigned 64-bit `BigInt` form. */
+export function parseOptionalRowId64(
+    raw: number | bigint | string | undefined | null
+): bigint | null {
+    const exact = parseExactRowIdBigInt(raw);
+    return exact !== null ? BigInt.asUintN(64, exact) : null;
+}
+
+function matchesSingleCategoryValue(
+    raw: unknown,
+    allowed: ReadonlyArray<string | number>,
+    dict: string[] | undefined
+): boolean {
+    if (allowed.length === 0 || raw === null || raw === undefined) return false;
+    for (const item of allowed) {
+        if (raw === item) return true;
+        if (typeof raw === 'number' && typeof item === 'string' && dict) {
+            if (dict[raw] === item) return true;
+        } else if (typeof raw === 'string' && typeof item === 'number' && dict) {
+            if (dict[item] === raw) return true;
+        }
+    }
+    return false;
+}
+
+/** Evaluates non-geometric (`ranges` & `categories`) filter clauses on CPU for an attribute bag. */
+function coerceFiniteRangeScalar(raw: unknown): number | null {
+    if (raw === null || raw === undefined || typeof raw === 'boolean') {
+        return null;
+    }
+    if (typeof raw === 'number') {
+        return Number.isFinite(raw) ? raw : null;
+    }
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        const parsed = Number(trimmed);
+        return Number.isFinite(parsed) ? parsed : null;
+    }
+    if (typeof raw === 'bigint') {
+        const num = Number(raw);
+        return Number.isFinite(num) ? num : null;
+    }
+    return null;
+}
+
+export function evaluateNonGeoFilterCpu(
+    attributes: Record<string, unknown> | undefined,
+    filter: DeepgraphFilter | null,
+    categories: Record<string, string[]>,
+    spatialX?: number,
+    spatialY?: number
+): boolean {
+    if (!filter) return true;
+
+    if (filter.ranges) {
+        for (const [col, pair] of Object.entries(filter.ranges)) {
+            if (!pair || pair.length < 2) continue;
+            const lo = Math.min(pair[0], pair[1]);
+            const hi = Math.max(pair[0], pair[1]);
+            if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+            if (col === 'x_u16' && spatialX !== undefined) {
+                if (!Number.isFinite(spatialX) || spatialX < lo || spatialX > hi) return false;
+                continue;
+            }
+            if (col === 'y_u16' && spatialY !== undefined) {
+                if (!Number.isFinite(spatialY) || spatialY < lo || spatialY > hi) return false;
+                continue;
+            }
+            if (!attributes) return false;
+            const v = coerceFiniteRangeScalar(attributes[col]);
+            if (v === null || v < lo || v > hi) return false;
+        }
+    }
+
+    if (filter.categories) {
+        for (const [col, allowed] of Object.entries(filter.categories)) {
+            if (!Array.isArray(allowed)) continue;
+            if (!attributes) return false;
+            if (!matchesSingleCategoryValue(attributes[col], allowed, categories[col])) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+/** Evaluates non-geometric (`ranges` & `categories`) filter clauses on CPU for row `rowIdx` of a `ColumnarEdgeBatch`. */
+export function evaluateNonGeoFilterColumnarCpu(
+    rowIdx: number,
+    colAttrs: ColumnarEdgeBatch['sourceAttributes'],
+    filter: DeepgraphFilter | null,
+    categories: Record<string, string[]>,
+    spatialX?: number,
+    spatialY?: number
+): boolean {
+    if (!filter) return true;
+
+    if (filter.ranges) {
+        for (const [col, pair] of Object.entries(filter.ranges)) {
+            if (!pair || pair.length < 2) continue;
+            const lo = Math.min(pair[0], pair[1]);
+            const hi = Math.max(pair[0], pair[1]);
+            if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+            if (col === 'x_u16' && spatialX !== undefined) {
+                if (!Number.isFinite(spatialX) || spatialX < lo || spatialX > hi) return false;
+                continue;
+            }
+            if (col === 'y_u16' && spatialY !== undefined) {
+                if (!Number.isFinite(spatialY) || spatialY < lo || spatialY > hi) return false;
+                continue;
+            }
+            const arr = colAttrs?.[col];
+            if (!arr || rowIdx < 0 || rowIdx >= arr.length) return false;
+            const v = coerceFiniteRangeScalar(arr[rowIdx]);
+            if (v === null || v < lo || v > hi) return false;
+        }
+    }
+
+    if (filter.categories) {
+        for (const [col, allowed] of Object.entries(filter.categories)) {
+            if (!Array.isArray(allowed)) continue;
+            const arr = colAttrs?.[col];
+            if (!arr || rowIdx < 0 || rowIdx >= arr.length) return false;
+            if (!matchesSingleCategoryValue(arr[rowIdx], allowed, categories[col])) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 /** Evaluates a `DeepgraphFilter` on CPU for a single decoded marker/row (used by `HighlightOverlay` & tests). */
 export function evaluatePointMatchesFilterCpu(
     dataX: number,
@@ -736,7 +913,9 @@ export function evaluatePointMatchesFilterCpu(
     filter: DeepgraphFilter | null,
     categories: Record<string, string[]>,
     activeFilteredRowIds?: ReadonlySet<bigint> | null,
-    rowIdBigInt?: bigint
+    rowIdBigInt?: bigint,
+    spatialX?: number,
+    spatialY?: number
 ): boolean {
     if (activeFilteredRowIds && rowIdBigInt !== undefined) {
         if (!activeFilteredRowIds.has(rowIdBigInt)) return false;
@@ -758,54 +937,14 @@ export function evaluatePointMatchesFilterCpu(
         }
     }
 
-    if (filter.ranges) {
-        for (const [col, pair] of Object.entries(filter.ranges)) {
-            if (!pair || pair.length < 2) continue;
-            const lo = Math.min(pair[0], pair[1]);
-            const hi = Math.max(pair[0], pair[1]);
-            const raw = attributes[col];
-            const v = typeof raw === 'number' ? raw : Number(raw);
-            if (!Number.isFinite(v) || v < lo || v > hi) return false;
-        }
-    }
-
-    if (filter.categories) {
-        for (const [col, allowed] of Object.entries(filter.categories)) {
-            if (!Array.isArray(allowed)) continue;
-            if (allowed.length === 0) return false;
-            const raw = attributes[col];
-            if (raw === null || raw === undefined) return false;
-            const dict = categories[col];
-            let matched = false;
-            for (const item of allowed) {
-                if (raw === item) {
-                    matched = true;
-                    break;
-                }
-                if (typeof raw === 'number' && typeof item === 'string' && dict) {
-                    if (dict[raw] === item) {
-                        matched = true;
-                        break;
-                    }
-                } else if (typeof raw === 'string' && typeof item === 'number' && dict) {
-                    if (dict[item] === raw) {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if (!matched) return false;
-        }
-    }
-
-    return true;
+    return evaluateNonGeoFilterCpu(attributes, filter, categories, spatialX, spatialY);
 }
 
 /**
- * Shared WGSL struct definitions & predicates injected into both `ComputeRasterizer`
- * (`@binding(10)`, `@binding(11)`) and `PickingLayer` (`@binding(9)`, `@binding(10)`).
+ * Shared `GlobalFilterUniforms` struct + 64-vertex even-odd polygon lasso WGSL helpers
+ * bound with `0` storage buffers (`EdgeOverlay`, `ComputeRasterizer`, `PickingLayer`).
  */
-export function buildSharedFilterWGSL(filterBinding: number, maskBinding: number): string {
+export function buildGlobalFilterUniformsAndLassoWGSL(filterBinding: number): string {
     return /* wgsl */ `
 struct GlobalFilterUniforms {
     header: vec4<u32>,
@@ -819,12 +958,7 @@ struct GlobalFilterUniforms {
     _tail: array<vec4<f32>, 14>,
 };
 
-struct SlotVisibilityMask {
-    words: array<vec4<u32>, 2048>,
-};
-
 @group(0) @binding(${filterBinding}) var<uniform> filterU: GlobalFilterUniforms;
-@group(0) @binding(${maskBinding}) var<uniform> rowMaskU: SlotVisibilityMask;
 
 fn get_lasso_vert(idx: u32) -> vec2<f32> {
     let pair = filterU.lassoVerts[idx >> 1u];
@@ -854,6 +988,22 @@ fn eval_lasso_contains(px: f32, py: f32, nVerts: u32) -> bool {
     }
     return inside;
 }
+`;
+}
+
+/**
+ * Shared WGSL struct definitions & predicates injected into both `ComputeRasterizer`
+ * (`@binding(10)`, `@binding(11)`) and `PickingLayer` (`@binding(9)`, `@binding(10)`).
+ */
+export function buildSharedFilterWGSL(filterBinding: number, maskBinding: number): string {
+    return /* wgsl */ `
+${buildGlobalFilterUniformsAndLassoWGSL(filterBinding)}
+
+struct SlotVisibilityMask {
+    words: array<vec4<u32>, 2048>,
+};
+
+@group(0) @binding(${maskBinding}) var<uniform> rowMaskU: SlotVisibilityMask;
 
 fn eval_cat_channel_val(
     ch: u32,
@@ -1019,6 +1169,7 @@ export class FilterGpuResources {
     public lastActiveFlags = 0;
     public lastUnselectedOpacity = 0.0;
     public maskBufferGeneration = 1;
+    public nonGeoFilterRevision = 0;
 
     private initialized = false;
     private disposed = false;
@@ -1103,6 +1254,10 @@ export class FilterGpuResources {
         this.maskBufferGeneration++;
     }
 
+    public bumpNonGeoFilterRevision(): void {
+        this.nonGeoFilterRevision++;
+    }
+
     public enableSlotBitmasks(): void {
         if (this.disposed) return;
         this.ensureSlotMaskBufferCapacity(this.maxSlots);
@@ -1110,6 +1265,7 @@ export class FilterGpuResources {
             this.hasSlotBitmask = true;
             this.maskBufferGeneration++;
         }
+        this.nonGeoFilterRevision++;
     }
 
     public clearSlotBitmasks(): void {
@@ -1124,6 +1280,7 @@ export class FilterGpuResources {
             this.allocatedMaskSlices = 0;
             this.maskBufferGeneration++;
         }
+        this.nonGeoFilterRevision++;
     }
 
     private releaseOverflowIndices(slotIdx: number): void {

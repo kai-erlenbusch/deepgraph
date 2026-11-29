@@ -57,16 +57,19 @@ try {
     const consumerTs = `
 import {
     Deepgraph,
+    type ColumnarEdgeBatch,
     type CustomRangeSource,
     type TileSource,
     type DeepgraphOptions,
     type DeepgraphPlot,
     type DeepgraphEncoding,
     type DeepgraphFilter,
+    type EdgeFilterMode,
     type EdgeSpec,
     type InteractionMode,
     type PointHitEvent,
     type PointSelectEvent,
+    type TelemetrySnapshot,
     type DatasetMetadataSummary,
 } from 'deepgraph';
 import { Deepgraph as StandaloneDeepgraph } from 'deepgraph/standalone';
@@ -109,6 +112,14 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     const edges: EdgeSpec[] = [
         { source: { x: 0, y: 0 }, target: { x: 1, y: 1 }, weight: 0.8, directed: true },
     ];
+    const fMode: EdgeFilterMode = 'auto';
+    const colBatch: ColumnarEdgeBatch = {
+        count: 1,
+        sourceXY: new Float64Array([0, 0]),
+        targetXY: new Float64Array([1, 1]),
+        sourceRowIds: new BigUint64Array([1n]),
+        targetRowIds: new BigUint64Array([2n]),
+    };
     const mode: InteractionMode = 'brush';
     const opts: DeepgraphOptions = {
         url: '/samples/lmsys_sample.arrowtiles',
@@ -117,9 +128,11 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         interactionMode: mode,
         filter: filt,
         edges,
+        edgeStyle: { filterMode: fMode },
+        pinnedEdgeStyle: { colorHex: 0xfbbf24, opacity: 0.9 },
         resolveEdges: async (hit) => [
             {
-                source: { x: hit.dataX, y: hit.dataY },
+                source: { x: hit.spatialX, y: hit.spatialY },
                 target: { x: 0, y: 0 },
                 sourceAttributes: hit.attributes,
                 targetAttributes: { num_of_tokens: null },
@@ -135,6 +148,8 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         },
     };
     const plot = await Deepgraph.create(el, opts);
+    plot.setEdges(colBatch, { filterMode: 'either' });
+    plot.setPinnedEdgeStyle({ width: [1.2, 2.8] });
     const meta: DatasetMetadataSummary | null = plot.getMetadata();
     void meta;
     const canGpu: boolean = plot.canApplyFilterOnGpu(filt);
@@ -142,7 +157,10 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     await plot.setFilteredRowIds([1n, 2n]);
     await plot.setFilteredRowIds(null);
     plot.on('click', (hit: PointHitEvent | null) => {
-        if (hit) console.log(hit.rowId, hit.dataX, hit.dataY);
+        if (hit) console.log(hit.rowId, hit.dataX, hit.dataY, hit.spatialX, hit.spatialY);
+    });
+    plot.on('telemetry', (snap: TelemetrySnapshot) => {
+        console.log(snap.activeStaticEdges, snap.activeEgoEdges, snap.edgeGpuMB, snap.edgesTruncated);
     });
     plot.on('select', (ev: PointSelectEvent) => {
         console.log(ev.clause?.kind, ev.points.length);

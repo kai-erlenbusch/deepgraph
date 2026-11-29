@@ -95,10 +95,13 @@ export interface SelectionGeometryClause {
     lasso?: LassoPolygonClause;
 }
 
+/** Cross-filter evaluation policy for curved graph/ego arcs (`EdgeOverlay`). */
+export type EdgeFilterMode = 'auto' | 'both' | 'either' | 'ignore';
+
 /** Curved quadratic Bézier graph/kNN arc specification (`EdgeOverlay`). */
 export interface EdgeSpec {
-    sourceRowId?: number | bigint;
-    targetRowId?: number | bigint;
+    sourceRowId?: number | bigint | string;
+    targetRowId?: number | bigint | string;
     /** Data-space source/target coordinates (renders edges even when endpoints reside in unloaded deep tiles). */
     source?: { x: number; y: number };
     target?: { x: number; y: number };
@@ -110,6 +113,49 @@ export interface EdgeSpec {
     curvature?: number;
     colorHex?: number;
     directed?: boolean;
+}
+
+/**
+ * Zero-object-allocation columnar batch of curved quadratic Bézier graph/kNN arcs (`<= 100,000` edges).
+ * Accepted directly by `DeepgraphOptions.edges` and `plot.setEdges(...)`.
+ */
+export interface ColumnarEdgeBatch {
+    count: number;
+    /** Interleaved `[srcX0, srcY0, srcX1, srcY1, ...]` (`length >= count * 2`). */
+    sourceXY: Float32Array | Float64Array;
+    /** Interleaved `[dstX0, dstY0, dstX1, dstY1, ...]` (`length >= count * 2`). */
+    targetXY: Float32Array | Float64Array;
+    /** Optional exact 64-bit or 32-bit source `row_id`s (`length >= count`). */
+    sourceRowIds?: BigUint64Array | BigInt64Array | Uint32Array;
+    /** Optional exact 64-bit or 32-bit target `row_id`s (`length >= count`). */
+    targetRowIds?: BigUint64Array | BigInt64Array | Uint32Array;
+    /**
+     * Optional per-edge bitmask flags (`length >= count`):
+     * - `bit 0 (1)`: `hasSourceRowId`
+     * - `bit 1 (2)`: `hasTargetRowId`
+     * - `bit 2 (4)`: `hasDirectedOverride`
+     * - `bit 3 (8)`: `directedOverrideValue`
+     * - `bit 4 (16)`: `hasColorOverride`
+     */
+    endpointFlags?: Uint8Array;
+    /** Optional per-edge weights (`length >= count`; `NaN` uses default weight). */
+    weights?: Float32Array | Float64Array;
+    /** Optional per-edge curvatures (`length >= count`; `NaN` falls back to `EdgeStyleOptions.curvature`). */
+    curvatures?: Float32Array;
+    /** Optional per-edge `0xRRGGBB` colors (`length >= count`; honored when `endpointFlags` omits or sets `bit 4`). */
+    colorHexes?: Uint32Array;
+    /** Optional columnar source endpoint attributes for non-spatial chart axes and attribute filters. */
+    sourceAttributes?: Record<
+        string,
+        Float32Array | Float64Array | Int32Array | Uint32Array | ReadonlyArray<string | number | null>
+    >;
+    /** Optional columnar target endpoint attributes for non-spatial chart axes and attribute filters. */
+    targetAttributes?: Record<
+        string,
+        Float32Array | Float64Array | Int32Array | Uint32Array | ReadonlyArray<string | number | null>
+    >;
+    /** `true` when upstream transport capped an input edge set to `count`. */
+    truncated?: boolean;
 }
 
 /** Visual styling options for curved quadratic Bézier graph arcs (`EdgeOverlay`). */
@@ -127,6 +173,14 @@ export interface EdgeStyleOptions {
     directed?: boolean;
     /** Optional subtle animated pulse along directed arcs (`false` default — stationary frames remain `0.0000%` shimmer!). */
     animatePulse?: boolean;
+    /**
+     * Cross-filter policy (`'auto'` default):
+     * - `'auto'`: requires active attribute/`row_id` filters on endpoints, and evaluates `rect`/`lasso` per endpoint that carries a `row_id`.
+     * - `'both'`: requires both endpoints to pass active geometric (`rect`/`lasso`) and attribute/`row_id` filters.
+     * - `'either'`: retains edges when at least one endpoint passes active filters.
+     * - `'ignore'`: renders edges unaffected by active point filters.
+     */
+    filterMode?: EdgeFilterMode;
 }
 
 /** Async or synchronous 1-hop ego-network / kNN edge resolver invoked on point hover or click. */
@@ -337,6 +391,14 @@ export interface TelemetrySnapshot {
     cpuPoolMB: number;
     activePoints: number;
     loadedPoints: number;
+    /** Number of active rendered static graph arcs (`slot 0`). */
+    activeStaticEdges: number;
+    /** Number of active rendered ego-network arcs across pinned (`slot 1`) + hover (`slot 2`). */
+    activeEgoEdges: number;
+    /** Live `EdgeOverlay` `GPUBuffer` bytes in MiB. */
+    edgeGpuMB: number;
+    /** `true` when static or ego edge inputs exceeded the `100,000`-edge per-layer cap. */
+    edgesTruncated: boolean;
     netLatencyMs: number;
     workerLatencyMs: number;
     coldBootMs: number;
@@ -360,6 +422,10 @@ export interface PointHitEvent {
     screenY: number;
     dataX: number;
     dataY: number;
+    /** Archive spatial X coordinate (invariant when non-spatial chart axes are active). */
+    spatialX: number;
+    /** Archive spatial Y coordinate (invariant when non-spatial chart axes are active). */
+    spatialY: number;
     attributes: Record<string, unknown>;
 }
 
@@ -407,10 +473,12 @@ export interface DeepgraphOptions {
     maxSelectedRowIds?: number;
     /** Initial declarative GPU cross-filter. */
     filter?: DeepgraphFilter | null;
-    /** Initial static curved graph/kNN edges (`EdgeOverlay`). */
-    edges?: ReadonlyArray<EdgeSpec>;
-    /** Initial visual styling for `EdgeOverlay` arcs. */
+    /** Initial static curved graph/kNN edges (`EdgeOverlay`, object array or `ColumnarEdgeBatch`). */
+    edges?: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch;
+    /** Initial visual styling for static & hover `EdgeOverlay` arcs. */
     edgeStyle?: EdgeStyleOptions;
+    /** Optional visual styling override for click-pinned ego-network arcs (`slot 1`). */
+    pinnedEdgeStyle?: EdgeStyleOptions;
     /** Optional async/sync resolver for 1-hop ego-network / kNN arcs on hover or click. */
     resolveEdges?: EgoEdgeResolver;
     /** Whether `resolveEdges` runs on `'hover'` as well as `'click'` (`true` default when `resolveEdges` is set). */
@@ -488,9 +556,11 @@ export interface DeepgraphPlot {
         truncated: boolean;
     }>;
     /** Replaces the static curved graph/kNN edge layer (`<= 100,000` instanced quadratic Bézier arcs). */
-    setEdges(edges: ReadonlyArray<EdgeSpec>, style?: EdgeStyleOptions): void;
-    /** Updates visual styling for static and ego-resolved graph arcs. */
+    setEdges(edges: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch, style?: EdgeStyleOptions): void;
+    /** Updates visual styling for static and hover-preview graph arcs. */
     setEdgeStyle(style: EdgeStyleOptions): void;
+    /** Updates visual styling for click-pinned ego-network arcs (`slot 1`). */
+    setPinnedEdgeStyle(style: EdgeStyleOptions): void;
     on<K extends keyof DeepgraphEventMap>(
         event: K,
         handler: (payload: DeepgraphEventMap[K]) => void

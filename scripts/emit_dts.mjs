@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -140,9 +141,16 @@ for (const forbiddenMainArrow of [
         );
     }
 }
-if (Buffer.byteLength(indexJs, 'utf8') > 325 * 1024) {
+const indexRawBytes = Buffer.byteLength(indexJs, 'utf8');
+if (indexRawBytes > 360 * 1024) {
     throw new Error(
-        `dist/index.js (${Buffer.byteLength(indexJs, 'utf8')} B) exceeds 325 KiB externalized bundler ceiling`
+        `dist/index.js (${indexRawBytes} B) exceeds 360 KiB externalized bundler ceiling`
+    );
+}
+const indexGzipBytes = zlib.gzipSync(Buffer.from(indexJs, 'utf8')).byteLength;
+if (indexGzipBytes > 90 * 1024) {
+    throw new Error(
+        `dist/index.js (${indexGzipBytes} B gzipped) exceeds 90 KiB gzipped bundler ceiling`
     );
 }
 

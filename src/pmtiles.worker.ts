@@ -169,6 +169,41 @@ if (isWorkerScope) {
             return;
         }
 
+        if (data.action === 'probe_rowids') {
+            try {
+                if (!hasActiveRowIdFilter || !(data.probeRowIdsBuffer instanceof ArrayBuffer)) {
+                    self.postMessage({
+                        id: data.id,
+                        action: 'probe_rowids',
+                        probeMaskBuffer: null,
+                    });
+                    return;
+                }
+                const probeIds = new BigUint64Array(data.probeRowIdsBuffer);
+                const probeRes = testProbeRowIdsInFilter(
+                    probeIds,
+                    activeFilterU32,
+                    activeFilterU64
+                );
+                const outBuf = probeRes.buffer as ArrayBuffer;
+                self.postMessage(
+                    {
+                        id: data.id,
+                        action: 'probe_rowids',
+                        probeMaskBuffer: outBuf,
+                    },
+                    { transfer: [outBuf] } as any
+                );
+            } catch (error: any) {
+                self.postMessage({
+                    id: data.id,
+                    action: 'probe_rowids',
+                    error: error.stack || error.message || 'Unknown error',
+                });
+            }
+            return;
+        }
+
         if (data.action === 'query_loaded_selection') {
             try {
                 const maxIds =

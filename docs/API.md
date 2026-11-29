@@ -1,8 +1,8 @@
-# Deepgraph Public JavaScript / TypeScript API (`v0.1.2`)
+# Deepgraph Public JavaScript / TypeScript API (`v0.1.3`)
 
-> **Status:** `v0.1.2` (`npm install deepgraph`; license: `CC-BY-NC-4.0` + commercial license via `erlenbusch@uchicago.edu`).
+> **Status:** `v0.1.3` (`npm install deepgraph`; license: `CC-BY-NC-4.0` + commercial license via `erlenbusch@uchicago.edu`).
 
-`Deepgraph` is an embeddable WebGPU compute scatterplot & spatial-pyramid library for streaming multi-million to billion-point **`.arrowtiles` (`v0.1`)** archives over HTTP Range requests, local `File` handles, or custom byte-range transports (`CustomRangeSource`).
+`Deepgraph` is an embeddable WebGPU compute spatial-pyramid, embedding, and ego-network library for streaming multi-million to billion-point **`.arrowtiles` (`v0.1`)** archives over HTTP Range requests, local `File` handles, or custom byte-range transports (`CustomRangeSource`). Node coordinates come from `.arrowtiles` pyramids, precomputed 2D embeddings (UMAP, NCVis, t-SNE, PCA), or chart axes; browser-resident $O(V + E)$ force-directed layout simulation is intentionally out of scope.
 
 The core library exports **only** `Deepgraph` (`create`, `isSupported`) and pure TypeScript interfaces from `src/index.ts`. It has **zero dependency on `lil-gui`**, never reads `window.location` or URL query parameters, never mutates DOM elements outside the host `container` element passed to `Deepgraph.create(...)`, and keeps all domain-specific extensions cleanly isolated behind optional `preset` / `experimental` configuration.
 
@@ -99,10 +99,12 @@ interface DeepgraphOptions {
   maxSelectedRowIds?: number;
   /** Initial zero-SQL GPU cross-filter (`rect`, `lasso`, `ranges`, `categories`, `unselectedOpacity`). */
   filter?: DeepgraphFilter | null;
-  /** Initial static curved quadratic Bézier graph/kNN arcs (`<= 100,000`). */
-  edges?: ReadonlyArray<EdgeSpec>;
-  /** Initial visual styling for static and ego-network arcs (`width`, `curvature`, `opacity`, `colorHex`, `directed`, `animatePulse`). */
+  /** Initial static curved quadratic Bézier graph/kNN arcs (`<= 100,000` `EdgeSpec[]` or `ColumnarEdgeBatch`). */
+  edges?: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch;
+  /** Initial visual styling for static and hover ego-network arcs (`width`, `curvature`, `opacity`, `colorHex`, `directed`, `animatePulse`, `filterMode`). */
   edgeStyle?: EdgeStyleOptions;
+  /** Optional distinct visual styling for click-pinned ego-network arcs (`slot 1`). */
+  pinnedEdgeStyle?: EdgeStyleOptions;
   /** Optional async or sync 1-hop ego-network / kNN resolver `(hit, trigger, signal) => Promise<EdgeSpec[]> | EdgeSpec[]`. */
   resolveEdges?: EgoEdgeResolver;
   /** Whether `resolveEdges` runs on `'hover'` as well as `'click'` (`true` default). */
@@ -207,14 +209,14 @@ interface DeepgraphEncoding {
 | **`getViewport`** | `getViewport(): { x: number; y: number; zoom: number }` | Returns current viewport center `(x, y)` in **data coordinates** (`dataBounds` when spatial, active axis `domain` on chart axes) and camera `zoom`. |
 | **`setViewport`** | `setViewport(vp: { x?: number; y?: number; zoom?: number }): void` | Pans/zooms the viewport using **data coordinates** `(x, y)` and magnification `zoom`. |
 | **`fitView`** | `fitView(): void` | Resets camera center and zoom to frame the full active dataset bounds. |
-| **`pickAt`** | `pickAt(cssX: number, cssY: number): Promise<PointHitEvent \| null>` | Dispatches a `9×9 CSS px` GPU picking pass around `(cssX, cssY)` (`1 KB` `slotBestHit` buffer, breaking ties by coarser zoom `z` then `rawRowIdx`) and decodes `row_id` + retained columns directly from `.arrowtiles` on demand (skipping filtered-out and dimmed context points). |
+| **`pickAt`** | `pickAt(cssX: number, cssY: number): Promise<PointHitEvent \| null>` | Dispatches a `9×9 CSS px` GPU picking pass around `(cssX, cssY)` (`1 KB` `slotBestHit` buffer, breaking ties by coarser zoom `z` then `rawRowIdx`)—plus symmetric distance-aware hit-testing against visible 1-hop `HighlightOverlay` neighbor markers (including unloaded deep-pyramid neighbors)—and decodes `row_id` + retained/sidecar columns on demand (skipping filtered-out and dimmed context points). |
 | **`setInteractionMode` / `getInteractionMode`** | `setInteractionMode(mode: 'pan' \| 'brush' \| 'lasso'): void` | Switches left-drag canvas pointer mode (`'pan'` default; `Shift+drag` triggers `shiftDragMode`, and dragging inside an active `'brush'` rectangle translates it smoothly as a spotlight lens). |
 | **`setFilter` / `getFilter`** | `setFilter(filter: DeepgraphFilter \| null): void` | Applies or clears a zero-SQL GPU cross-filter (`rect`, `lasso`, `ranges`, `categories`, `unselectedOpacity`) evaluated at `60–180 FPS` inside `@binding(10)` uniforms (using a 2-pass premultiplied resolve when `unselectedOpacity > 0` in Mode `0`/`1`, and hard-culling Mode `2` mean fields). |
 | **`canApplyFilterOnGpu`** | `canApplyFilterOnGpu(filter: DeepgraphFilter \| null): boolean` | Returns `true` when `filter` fits completely within the GPU uniform fast path (`<= 6` GPU-resident range slots including up to `2` idle spatial slots, and `<= 2` categorical columns with `< 512` codes). |
 | **`setFilteredRowIds`** | `setFilteredRowIds(ids: Iterable<number \| bigint \| string> \| Uint32Array \| BigUint64Array \| null): Promise<void>` | Compiles per-slot `32 KiB` (`262,144`-bit, `vec4<u32>`-aligned) `@binding(11)` visibility bitmasks in Web Workers (`0` main-thread $O(N)$ loops; lazily allocated and `.destroy()`ed when cleared). |
-| **`clearSelection`** | `clearSelection(): void` | Clears any active interactive `rect`/`lasso` selection, selected point rings, and click-pinned ego-graph arcs. |
+| **`clearSelection`** | `clearSelection(): void` | Clears any active interactive `rect`/`lasso` selection, selected/neighbor point rings, and click-pinned + hover ego-graph arcs. |
 | **`getSelectedRowIds`** | `getSelectedRowIds(maxCount?: number): Promise<{ rowIds: number[]; rowIdsBigInt: bigint[]; totalMatched: number; truncated: boolean }>` | Queries loaded visible spatial tiles in Web Workers (intersected with any active `setFilteredRowIds` bitmask, capped to `maxCount` / `options.maxSelectedRowIds` without main-thread `Set<bigint>` allocation) for `row_id`s matching the active spatial brush/lasso or clicked point. On non-spatial chart axes (or to query all `N` rows including unloaded deep tiles), evaluate `PointSelectEvent.clause` in DuckDB/Mosaic. |
-| **`setEdges` / `setEdgeStyle`** | `setEdges(edges: ReadonlyArray<EdgeSpec>, style?: EdgeStyleOptions): void` | Renders up to `100,000` anti-aliased curved quadratic Bézier graph/kNN arcs via `EdgeOverlay` (`0` storage buffers, `Float64` RTC uniforms, complementary `A→B` / `B→A` curvature, and 2-second axis transitions). |
+| **`setEdges` / `setEdgeStyle` / `setPinnedEdgeStyle`** | `setEdges(edges: ReadonlyArray<EdgeSpec> \| ColumnarEdgeBatch, style?: EdgeStyleOptions): void` | Renders up to `100,000` anti-aliased curved quadratic Bézier arcs per layer across 3 independent dynamic-uniform slots (`static`, `pinnedEgo`, `hoverEgo` — `3 × 256 B = 768 B`) using 34-vertex `triangle-strip` ribbons (`0` storage buffers, `@binding(1)` 180 FPS brush/lasso cross-filtering via `EdgeFilterMode`, worker-probed `setFilteredRowIds` masks, and 64-slot neighbor click-to-hop). |
 | **`on` / `off`** | `on(event, handler): () => void` / `off(event, handler): void` | Subscribes or unsubscribes from typed events (`click`, `hover`, `select`, `brush`, `telemetry`, `load`, `error`). `on(...)` returns an unsubscribe function. |
 | **`destroy`** | `destroy(): void` | Cancels any in-flight `load()`, terminates Web Workers, destroys all `TileGpuStore`, `ComputeRasterizer`, `FilterGpuResources`, `PickingLayer`, `EdgeOverlay`, `SelectionOverlay`, and `HighlightOverlay` `GPUBuffer`s, unconfigures the WebGPU swapchain context, calls `device.destroy()`, removes `ResizeObserver` & pointer/wheel listeners, and removes `<canvas>` from `container`. |
 
@@ -225,10 +227,10 @@ interface DeepgraphEncoding {
 | Event | Payload Type | Semantics |
 | :--- | :--- | :--- |
 | `'load'` | `DatasetMetadataSummary` | Fired when `load(...)` completes (and refreshed internally if a legacy `v0.0` tile provides lazy category dictionaries). |
-| `'telemetry'` | `TelemetrySnapshot` | Fired every `~250 ms` with frame timings, active tile/point counts, live tile VRAM bytes, `coldBootMs`, and steady-state `sloP95Ms`. |
+| `'telemetry'` | `TelemetrySnapshot` | Fired every `~250 ms` with frame timings, active tile/point counts, `activeStaticEdges`, `activeEgoEdges`, `edgeGpuMB`, `edgesTruncated`, live tile VRAM bytes, `cpuPoolMB` (including retained `EdgeOverlay` CPU buffers), `coldBootMs`, and steady-state `sloP95Ms`. |
 | `'error'` | `Error` | Fired on uncaptured WebGPU device errors, point-decode / `resolveRowAttributes` exceptions, or fatal render-loop errors. |
-| `'click'` | `PointHitEvent \| null` | Triggered on `< 4 CSS px` pointer clicks via the `9×9 CSS px` GPU `PickingLayer`, returning `{ rowId: number, rowIdBigInt?: bigint, screenX, screenY, dataX, dataY, attributes }` decoded directly from `.arrowtiles` (plus optional `resolveRowAttributes`), or `null` on empty space. |
-| `'hover'` | `PointHitEvent \| null` | Throttled (`45 ms`), single-in-flight pointer-hover hit event (dispatched only when at least one `'hover'` listener is attached). Renders the cyan hover ring immediately from GPU winner coordinates (`0 ms` network wait), deduplicates repeated hovers over the same point, reuses a byte-capped (`<= 8` tiles / `<= 24 MiB`) compressed-tile LRU + 1-tile worker Arrow `Table` cache (`O(1)` consecutive intra-tile lookups), cancels stale decodes via `AbortSignal`, and clears automatically (`hover: null`) on `pointerleave`. |
+| `'click'` | `PointHitEvent \| null` | Triggered on `< 4 CSS px` pointer clicks via the `9×9 CSS px` GPU `PickingLayer` (or symmetric distance-aware click-to-hop on a highlighted 1-hop neighbor marker, including unloaded deep-pyramid neighbors), returning `{ rowId: number, rowIdBigInt?: bigint, screenX, screenY, dataX, dataY, spatialX, spatialY, attributes }` or `null` on empty space. |
+| `'hover'` | `PointHitEvent \| null` | Throttled (`45 ms`), single-in-flight pointer-hover hit event (dispatched when at least one `'hover'` listener is attached, `resolveEdgesOnHover` is active, or 1-hop neighbor markers are rendered). Renders the cyan hover ring immediately from GPU winner coordinates (`0 ms` network wait), deduplicates repeated hovers over the same point, reuses a byte-capped (`<= 8` tiles / `<= 24 MiB`) compressed-tile LRU + 1-tile worker Arrow `Table` cache (`O(1)` consecutive intra-tile lookups), cancels stale decodes via `AbortSignal`, and clears automatically (`hover: null`) on `pointerleave`. |
 | `'select'` | `PointSelectEvent` | Emitted on committed point click, `pointerup` after `'brush'`/`'lasso'` drag, or brush clear (`{ points, clause?: SelectionGeometryClause, rowIds?, rowIdsBigInt?, totalMatched?, rowIdsTruncated? }`). |
 | `'brush'` | `SelectionGeometryClause` | Throttled (`16 ms`) live selection geometry (`kind: 'rect' \| 'lasso' \| 'none'`, `xField`, `yField`, `rect`, `lasso`) emitted during interactive drag. |
 
@@ -259,7 +261,7 @@ const client = new DeepgraphMosaicClient({
 
 - **Path A (`0` SQL queries, `< 0.25 ms`):** Interval, categorical (`<= 512` codes), and 2D brush/lasso predicates targeting GPU-resident columns (`canApplyFilterOnGpu(filter) === true`) execute directly on `@binding(10)` uniforms with zero database round-trips.
 - **Path B (DuckDB `row_id` Escape Hatch):** Cold/text columns (`ILIKE`), `OR`-unions, or high-cardinality predicates automatically query `SELECT row_id FROM <table> WHERE <predicate>` through the Mosaic `Coordinator` and compile `@binding(11)` `32 KiB` worker bitmasks.
-- **Outbound Lasso Pushdown:** `buildLassoDuckDbSql(xCol, yCol, points)` emits an axis-aligned `BETWEEN` zonemap pushdown guard plus a division-free inline SQL even-odd polygon test (requiring zero DuckDB C++ extensions).
+- **Outbound Lasso Pushdown:** `buildLassoDuckDbSql(xCol, yCol, points)` simplifies $> 64$-vertex freehand lassos via Ramer–Douglas–Peucker (`simplifyRdpPolygon`, matching WebGPU's `<= 64`-vertex polygon) and emits an axis-aligned `BETWEEN` zonemap pushdown guard plus a division-free inline SQL even-odd polygon test (requiring zero DuckDB C++ extensions).
 
 ---
 

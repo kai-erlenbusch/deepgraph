@@ -1,11 +1,12 @@
+import { parseOptionalRowId64, type AxisProjectionContext } from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
 import type { InternalAxisConfig, TileGpuStore } from './TileGpuStore.ts';
 
-const MAX_OVERLAY_MARKERS = 64;
-const FLOATS_PER_MARKER = 8; // centerNdc.xy, radiusNdc.xy, innerOuterPx.xy, colorKind.xy
+export const MAX_OVERLAY_MARKERS = 64;
+const FLOATS_PER_MARKER = 8; // posAndScreen.xyzw, ringParams.xyzw
 
 export interface HighlightMarkerSpec {
-    kind: 'hover' | 'selected';
+    kind: 'hover' | 'selected' | 'neighbor';
     rowId: number;
     rowIdBigInt?: bigint;
     rawRowIdx: number;
@@ -14,6 +15,11 @@ export interface HighlightMarkerSpec {
     tileY: number;
     xU16: number;
     yU16: number;
+    /** Data-space spatial coordinates for unloaded neighbor markers (`rawRowIdx < 0`). */
+    spatialX?: number;
+    spatialY?: number;
+    /** `true` ONLY on transient undecoded GPU hover markers before `decodeTileRow` resolves. */
+    pendingDecode?: boolean;
     attributes: Record<string, unknown>;
 }
 
@@ -25,8 +31,20 @@ function pcgHashJS(vIn: number): number {
     return res / 4294967295.0;
 }
 
-function isSameHighlightMarker(a: HighlightMarkerSpec, b: HighlightMarkerSpec): boolean {
+export function isSameHighlightMarker(a: HighlightMarkerSpec, b: HighlightMarkerSpec): boolean {
+    if (a.pendingDecode || b.pendingDecode) {
+        return (
+            a.rawRowIdx >= 0 &&
+            b.rawRowIdx >= 0 &&
+            a.tileZ === b.tileZ &&
+            a.tileX === b.tileX &&
+            a.tileY === b.tileY &&
+            a.rawRowIdx === b.rawRowIdx
+        );
+    }
     if (
+        a.rawRowIdx >= 0 &&
+        b.rawRowIdx >= 0 &&
         a.tileZ === b.tileZ &&
         a.tileX === b.tileX &&
         a.tileY === b.tileY &&
@@ -34,22 +52,19 @@ function isSameHighlightMarker(a: HighlightMarkerSpec, b: HighlightMarkerSpec): 
     ) {
         return true;
     }
-    if (a.rowIdBigInt !== undefined && b.rowIdBigInt !== undefined) {
-        return a.rowIdBigInt === b.rowIdBigInt;
-    }
-    if (a.rowIdBigInt !== undefined || b.rowIdBigInt !== undefined) {
-        return false;
-    }
-    return a.rowId >= 0 && b.rowId >= 0 && a.rowId === b.rowId;
+    const idA = parseOptionalRowId64(a.rowIdBigInt ?? a.rowId);
+    const idB = parseOptionalRowId64(b.rowIdBigInt ?? b.rowId);
+    return idA !== null && idB !== null && idA === idB;
 }
 
 /**
- * Plain-WebGPU Hover & Selection Ring Overlay (`D9` + `Phase 7`).
+ * Plain-WebGPU Hover, Selection & 1-Hop Neighbor Ring Overlay (`D9` + `v0.1.3`).
  *
- * Renders crisp anti-aliased dual-contrast rings over picked/hovered points using
+ * Renders crisp anti-aliased dual-contrast rings over picked, hovered, and 1-hop ego-neighbor
+ * points (`0` = cyan hover, `1` = gold selected, `2` = emerald-teal neighbor) using
  * `loadOp: 'load'` in the same `GPUCommandEncoder` as `ComputeRasterizer`, tracking
- * pan, deep-zoom (`Float64` RTC), and 2-second smoothstep axis transitions with `0 B`
- * per-frame overhead when no markers are active.
+ * pan, deep-zoom (`Float64` RTC), unloaded deep-tile neighbor coordinates, and 2-second
+ * smoothstep axis transitions with `0 B` per-frame overhead when no markers are active.
  */
 export class HighlightOverlay {
     private rendererWrapper: Renderer;
@@ -62,6 +77,7 @@ export class HighlightOverlay {
 
     public hoverMarker: HighlightMarkerSpec | null = null;
     public selectedMarkers: HighlightMarkerSpec[] = [];
+    public neighborMarkers: HighlightMarkerSpec[] = [];
 
     private initialized = false;
     private disposed = false;
@@ -88,7 +104,7 @@ export class HighlightOverlay {
 struct Marker {
     // x = centerBackingX, y = centerBackingY, z = screenWidth, w = screenHeight
     posAndScreen: vec4<f32>,
-    // x = outerRadiusBackingPx, y = ringRadiusBackingPx, z = strokeBackingPx, w = styleKind (0 = hover, 1 = selected)
+    // x = outerRadiusBackingPx, y = ringRadiusBackingPx, z = strokeBackingPx, w = styleKind (0 = hover, 1 = selected, 2 = neighbor)
     ringParams: vec4<f32>,
 };
 
@@ -137,21 +153,25 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let d = length(in.localPx);
     let rRing = m.ringParams.y;
     let halfStroke = m.ringParams.z;
-    let isSelected = m.ringParams.w >= 0.5;
+    let kind = m.ringParams.w;
+    let isSelected = kind >= 0.5 && kind < 1.5;
+    let isNeighbor = kind >= 1.5;
 
     // Outer dark contrast halo so the ring is crisp over both bright cores and light backgrounds
     let haloDist = abs(d - rRing);
-    let haloAlpha = (1.0 - smoothstep(halfStroke + 0.8, halfStroke + 2.4, haloDist)) * 0.72;
+    let haloWeight = select(0.72, 0.60, isNeighbor);
+    let haloAlpha = (1.0 - smoothstep(halfStroke + 0.8, halfStroke + 2.4, haloDist)) * haloWeight;
     let coreAlpha = 1.0 - smoothstep(max(0.4, halfStroke - 0.6), halfStroke + 0.7, haloDist);
 
-    // Optional center crosshair dot on selected points
+    // Center crosshair dot on selected hub points
     let centerDot = select(0.0, 1.0 - smoothstep(1.2, 2.4, d), isSelected);
 
-    let ringRgb = select(
-        vec3<f32>(0.45, 0.90, 1.00),
-        vec3<f32>(1.00, 0.82, 0.22),
-        isSelected
-    );
+    var ringRgb = vec3<f32>(0.45, 0.90, 1.00);
+    if (isSelected) {
+        ringRgb = vec3<f32>(1.00, 0.82, 0.22);
+    } else if (isNeighbor) {
+        ringRgb = vec3<f32>(0.20, 0.92, 0.72);
+    }
 
     let outAlpha = max(haloAlpha, max(coreAlpha, centerDot * 0.9));
     if (outAlpha <= 0.01) {
@@ -230,10 +250,39 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         subY: number,
         isYAxis: boolean,
         camLeftOrTop: number,
-        tileStore: TileGpuStore
+        tileStore: TileGpuStore,
+        projCtx?: AxisProjectionContext
     ): number | null {
         const isSpatial = axis.field === 'x_u16' || axis.field === 'y_u16';
         if (isSpatial) {
+            if (marker.rawRowIdx < 0) {
+                // Unloaded neighbor marker: project exact data-space `spatialX` / `spatialY`
+                const dataVal = axis.field === 'y_u16' ? marker.spatialY : marker.spatialX;
+                if (dataVal === undefined || !Number.isFinite(dataVal)) return null;
+                const rb = projCtx?.rootBounds ?? tileStore.rootBounds;
+                const db = projCtx?.dataBounds;
+                const effFlip = projCtx?.effectiveFlipY ?? false;
+                let norm: number;
+                if (axis.field === 'y_u16') {
+                    if (db) {
+                        norm = (db.max_y - dataVal) / Math.max(1e-12, db.max_y - db.min_y);
+                    } else {
+                        const span = Math.max(1e-12, rb.maxY - rb.minY);
+                        norm = effFlip ? (dataVal - rb.minY) / span : (rb.maxY - dataVal) / span;
+                    }
+                } else if (db) {
+                    norm = (dataVal - db.min_x) / Math.max(1e-12, db.max_x - db.min_x);
+                } else {
+                    norm = (dataVal - rb.minX) / Math.max(1e-12, rb.maxX - rb.minX);
+                }
+                const domSpan = axis.domain[1] - axis.domain[0];
+                const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
+                const worldPos =
+                    axis.range[0] +
+                    ((norm - axis.domain[0]) / safeDom) * (axis.range[1] - axis.range[0]);
+                return isYAxis ? camLeftOrTop - worldPos : worldPos - camLeftOrTop;
+            }
+
             const isY16 = axis.field === 'y_u16';
             const scale = Math.pow(2.0, -marker.tileZ);
             const tileOff = (isY16 ? marker.tileY : marker.tileX) * scale;
@@ -249,15 +298,21 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         }
 
         const rawVal = marker.attributes[axis.field];
+        if (rawVal === null || rawVal === undefined) return null;
         let numVal: number;
         if (typeof rawVal === 'number') {
             numVal = rawVal;
         } else if (typeof rawVal === 'string') {
             const dict = tileStore.categoricalDictionaries[axis.field];
             const dictIdx = dict && dict.length > 0 ? dict.indexOf(rawVal) : -1;
-            numVal = dictIdx >= 0 ? dictIdx : Number(rawVal);
+            if (dictIdx >= 0) {
+                numVal = dictIdx;
+            } else {
+                const trimmed = rawVal.trim();
+                numVal = trimmed ? Number(trimmed) : Number.NaN;
+            }
         } else {
-            numVal = Number(rawVal);
+            numVal = Number.NaN;
         }
         if (!Number.isFinite(numVal)) return null;
 
@@ -280,17 +335,213 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         return (effVal - camAnchorData) * (isYAxis ? -worldScale : worldScale);
     }
 
+    private projectMarkerBackingPx(
+        m: HighlightMarkerSpec,
+        xAxis: InternalAxisConfig,
+        yAxis: InternalAxisConfig,
+        prevCfg: { x: InternalAxisConfig; y: InternalAxisConfig },
+        isTransitioning: boolean,
+        camLeft: number,
+        camTop: number,
+        invSpanX: number,
+        invSpanY: number,
+        screenW: number,
+        screenH: number,
+        tileStore: TileGpuStore,
+        projCtx?: AxisProjectionContext,
+        prevProjCtx?: AxisProjectionContext | null
+    ): { bx: number; by: number } | null {
+        const subX =
+            m.rawRowIdx >= 0
+                ? m.xU16 / 65535.0 + (pcgHashJS(m.rawRowIdx) - 0.5) / 65535.0
+                : 0.0;
+        const subY =
+            m.rawRowIdx >= 0
+                ? m.yU16 / 65535.0 + (pcgHashJS(m.rawRowIdx + 12345) - 0.5) / 65535.0
+                : 0.0;
+
+        let relX = this.projectAxisRelWorld(
+            xAxis,
+            m,
+            subX,
+            subY,
+            false,
+            camLeft,
+            tileStore,
+            projCtx
+        );
+        let fromTopY = this.projectAxisRelWorld(
+            yAxis,
+            m,
+            subX,
+            subY,
+            true,
+            camTop,
+            tileStore,
+            projCtx
+        );
+        if (relX === null || fromTopY === null) return null;
+
+        if (isTransitioning) {
+            const prevRelX = this.projectAxisRelWorld(
+                prevCfg.x,
+                m,
+                subX,
+                subY,
+                false,
+                camLeft,
+                tileStore,
+                prevProjCtx ?? projCtx
+            );
+            const prevFromTopY = this.projectAxisRelWorld(
+                prevCfg.y,
+                m,
+                subX,
+                subY,
+                true,
+                camTop,
+                tileStore,
+                prevProjCtx ?? projCtx
+            );
+            if (prevRelX !== null && prevFromTopY !== null) {
+                const t = tileStore.transitionT;
+                relX = prevRelX + (relX - prevRelX) * t;
+                fromTopY = prevFromTopY + (fromTopY - prevFromTopY) * t;
+            }
+        }
+
+        return {
+            bx: relX * invSpanX * screenW,
+            by: fromTopY * invSpanY * screenH,
+        };
+    }
+
+    private getBudgetedMarkers(): {
+        selected: HighlightMarkerSpec[];
+        hover: HighlightMarkerSpec | null;
+        neighbors: HighlightMarkerSpec[];
+    } {
+        const selected: HighlightMarkerSpec[] = [];
+        for (const sel of this.selectedMarkers) {
+            if (selected.length >= MAX_OVERLAY_MARKERS) break;
+            selected.push(sel);
+        }
+        let hover: HighlightMarkerSpec | null = null;
+        if (
+            this.hoverMarker &&
+            selected.length < MAX_OVERLAY_MARKERS &&
+            !selected.some((s) => isSameHighlightMarker(s, this.hoverMarker!))
+        ) {
+            hover = this.hoverMarker;
+        }
+        const remainingSlots = MAX_OVERLAY_MARKERS - selected.length - (hover ? 1 : 0);
+        const neighbors: HighlightMarkerSpec[] = [];
+        if (remainingSlots > 0 && this.neighborMarkers.length > 0) {
+            for (const nb of this.neighborMarkers) {
+                if (neighbors.length >= remainingSlots) break;
+                if (selected.some((s) => isSameHighlightMarker(s, nb))) continue;
+                if (hover && isSameHighlightMarker(hover, nb)) continue;
+                if (neighbors.some((n) => isSameHighlightMarker(n, nb))) continue;
+                neighbors.push(nb);
+            }
+        }
+        return { selected, hover, neighbors };
+    }
+
+    /**
+     * Finds the closest visible 1-hop `neighborMarkers` entry within `maxRadiusCssPx` of `(cssX, cssY)`
+     * in **CSS pixel space** (`bx / dpr`, `by / dpr`), enabling click-to-hop onto unloaded deep-tile neighbors.
+     */
+    public findNearestNeighborMarkerCss(
+        cssX: number,
+        cssY: number,
+        camera: Camera2D,
+        tileStore: TileGpuStore,
+        projCtx?: AxisProjectionContext,
+        prevProjCtx?: AxisProjectionContext | null,
+        isMarkerVisible?: (marker: HighlightMarkerSpec) => boolean,
+        maxRadiusCssPx = 7.0
+    ): { marker: HighlightMarkerSpec; distCssPx: number } | null {
+        if (this.disposed || this.neighborMarkers.length === 0) return null;
+        const { neighbors: budgetedNeighbors } = this.getBudgetedMarkers();
+        if (budgetedNeighbors.length === 0) return null;
+
+        const canvas = this.rendererWrapper.canvas;
+        const dpr = Math.max(1, this.rendererWrapper.dpr);
+        const screenW = Math.max(1, canvas.width);
+        const screenH = Math.max(1, canvas.height);
+
+        const camLeft = camera.position.x + camera.left / camera.zoom;
+        const camRight = camera.position.x + camera.right / camera.zoom;
+        const camBottom = camera.position.y + camera.bottom / camera.zoom;
+        const camTop = camera.position.y + camera.top / camera.zoom;
+        const invSpanX = 1.0 / Math.max(1e-12, camRight - camLeft);
+        const invSpanY = 1.0 / Math.max(1e-12, camTop - camBottom);
+
+        const computeMode = tileStore.computeMode;
+        const isOptical = computeMode === 0 || computeMode === 3;
+        const cfg = tileStore.currentConfig;
+        const prevCfg = tileStore.previousConfig;
+        const xAxis: InternalAxisConfig = isOptical
+            ? { field: 'x_u16', transform: 'linear', domain: cfg.x.domain, range: cfg.x.range }
+            : cfg.x;
+        const yAxis: InternalAxisConfig = isOptical
+            ? { field: 'y_u16', transform: 'linear', domain: cfg.y.domain, range: cfg.y.range }
+            : cfg.y;
+        const isTransitioning =
+            tileStore.isTransitioning && !isOptical && computeMode !== 3 && computeMode !== 4;
+
+        let bestMarker: HighlightMarkerSpec | null = null;
+        let bestDistSq = maxRadiusCssPx * maxRadiusCssPx;
+
+        for (let i = 0; i < budgetedNeighbors.length; i++) {
+            const m = budgetedNeighbors[i];
+            if (isMarkerVisible && !isMarkerVisible(m)) continue;
+            const proj = this.projectMarkerBackingPx(
+                m,
+                xAxis,
+                yAxis,
+                prevCfg,
+                isTransitioning,
+                camLeft,
+                camTop,
+                invSpanX,
+                invSpanY,
+                screenW,
+                screenH,
+                tileStore,
+                projCtx,
+                prevProjCtx
+            );
+            if (!proj) continue;
+            const mCssX = proj.bx / dpr;
+            const mCssY = proj.by / dpr;
+            const dx = mCssX - cssX;
+            const dy = mCssY - cssY;
+            const dSq = dx * dx + dy * dy;
+            if (dSq <= bestDistSq) {
+                bestDistSq = dSq;
+                bestMarker = m;
+            }
+        }
+
+        return bestMarker ? { marker: bestMarker, distCssPx: Math.sqrt(bestDistSq) } : null;
+    }
+
     public encodePass(
         encoder: GPUCommandEncoder,
         targetView: GPUTextureView,
         camera: Camera2D,
         tileStore: TileGpuStore,
-        isMarkerVisible?: (marker: HighlightMarkerSpec) => boolean
+        isMarkerVisible?: (marker: HighlightMarkerSpec) => boolean,
+        projCtx?: AxisProjectionContext,
+        prevProjCtx?: AxisProjectionContext | null
     ): void {
         if (this.disposed) return;
         const hasHover = Boolean(this.hoverMarker);
         const hasSelected = this.selectedMarkers.length > 0;
-        if (!hasHover && !hasSelected) return;
+        const hasNeighbors = this.neighborMarkers.length > 0;
+        if (!hasHover && !hasSelected && !hasNeighbors) return;
         if (!this.init() || !this.markerBuffer || !this.bindGroup) return;
 
         const canvas = this.rendererWrapper.canvas;
@@ -318,65 +569,52 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const isTransitioning =
             tileStore.isTransitioning && !isOptical && computeMode !== 3 && computeMode !== 4;
 
-        const queueList: HighlightMarkerSpec[] = [];
-        for (const sel of this.selectedMarkers) {
-            if (queueList.length < MAX_OVERLAY_MARKERS) queueList.push(sel);
-        }
-        if (
-            this.hoverMarker &&
-            queueList.length < MAX_OVERLAY_MARKERS &&
-            !queueList.some((s) => isSameHighlightMarker(s, this.hoverMarker!))
-        ) {
-            queueList.push(this.hoverMarker);
-        }
+        // Budget up to 64 slots: `selected` -> `hover` -> `neighbors`
+        const {
+            selected: budgetedSelected,
+            hover: budgetedHover,
+            neighbors: budgetedNeighbors,
+        } = this.getBudgetedMarkers();
+
+        // Painter's draw order: `neighbors` underneath -> `selected` -> `hover` on top
+        const drawList: HighlightMarkerSpec[] = [
+            ...budgetedNeighbors,
+            ...budgetedSelected,
+            ...(budgetedHover ? [budgetedHover] : []),
+        ];
 
         let count = 0;
-        for (const m of queueList) {
+        for (const m of drawList) {
             if (isMarkerVisible && !isMarkerVisible(m)) continue;
-            const subX = m.xU16 / 65535.0 + (pcgHashJS(m.rawRowIdx) - 0.5) / 65535.0;
-            const subY = m.yU16 / 65535.0 + (pcgHashJS(m.rawRowIdx + 12345) - 0.5) / 65535.0;
-
-            let relX = this.projectAxisRelWorld(xAxis, m, subX, subY, false, camLeft, tileStore);
-            let fromTopY = this.projectAxisRelWorld(yAxis, m, subX, subY, true, camTop, tileStore);
-            if (relX === null || fromTopY === null) continue;
-
-            if (isTransitioning) {
-                const prevRelX = this.projectAxisRelWorld(
-                    prevCfg.x,
-                    m,
-                    subX,
-                    subY,
-                    false,
-                    camLeft,
-                    tileStore
-                );
-                const prevFromTopY = this.projectAxisRelWorld(
-                    prevCfg.y,
-                    m,
-                    subX,
-                    subY,
-                    true,
-                    camTop,
-                    tileStore
-                );
-                if (prevRelX !== null && prevFromTopY !== null) {
-                    const t = tileStore.transitionT;
-                    relX = prevRelX + (relX - prevRelX) * t;
-                    fromTopY = prevFromTopY + (fromTopY - prevFromTopY) * t;
-                }
-            }
-
-            const bx = relX * invSpanX * screenW;
-            const by = fromTopY * invSpanY * screenH;
+            const proj = this.projectMarkerBackingPx(
+                m,
+                xAxis,
+                yAxis,
+                prevCfg,
+                isTransitioning,
+                camLeft,
+                camTop,
+                invSpanX,
+                invSpanY,
+                screenW,
+                screenH,
+                tileStore,
+                projCtx,
+                prevProjCtx
+            );
+            if (!proj) continue;
+            const { bx, by } = proj;
             const margin = 24 * dpr;
             if (bx < -margin || bx > screenW + margin || by < -margin || by > screenH + margin) {
                 continue;
             }
 
             const isSelected = m.kind === 'selected';
-            const ringRadiusPx = (isSelected ? 8.5 : 6.5) * dpr;
-            const halfStrokePx = (isSelected ? 1.35 : 1.05) * dpr;
+            const isNeighbor = m.kind === 'neighbor';
+            const ringRadiusPx = (isSelected ? 8.5 : isNeighbor ? 5.2 : 6.5) * dpr;
+            const halfStrokePx = (isSelected ? 1.35 : isNeighbor ? 0.95 : 1.05) * dpr;
             const outerQuadPx = ringRadiusPx + halfStrokePx + 4.0 * dpr;
+            const styleKind = isSelected ? 1.0 : isNeighbor ? 2.0 : 0.0;
 
             const base = count * FLOATS_PER_MARKER;
             this.stagingF32[base + 0] = bx;
@@ -386,7 +624,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             this.stagingF32[base + 4] = outerQuadPx;
             this.stagingF32[base + 5] = ringRadiusPx;
             this.stagingF32[base + 6] = halfStrokePx;
-            this.stagingF32[base + 7] = isSelected ? 1.0 : 0.0;
+            this.stagingF32[base + 7] = styleKind;
             count++;
         }
 
@@ -419,6 +657,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     public clear(): void {
         this.hoverMarker = null;
         this.selectedMarkers = [];
+        this.neighborMarkers = [];
     }
 
     public getLiveGpuBytes(): number {

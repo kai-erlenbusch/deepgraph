@@ -32,6 +32,7 @@ src/
 ├── PMTilesClient.ts         # HTTP Range / File / CustomRangeSource PMTiles v3 client & worker pool
 ├── pmtiles.worker.ts        # Off-main-thread Zstd WASM (`@bokuweb/zstd-wasm`) + `@uwdata/flechette` worker
 ├── workerCodec.ts           # Pure Arrow IPC column/row extraction, 1D RTO & Zstd frame-header guard
+├── edgeBinaryCodec.ts       # 8B-aligned `DGE1` binary static-edge codec (`widget_entry.ts`, `0 B` in `dist/index.js`)
 ├── core/
 │   ├── Renderer.ts          # Plain-WebGPU adapter/device/swapchain, Camera2D & pointer/wheel input
 │   ├── TileGpuStore.ts      # Bounded LRU GPU storage-buffer slots + Float64 RTC coordinate uniforms
@@ -59,7 +60,7 @@ python/
 ```
 
 ### Mandatory Library Boundaries
-1. **Zero Demo Leakage in Library Code:** Files under `src/index.ts`, `src/lib/*`, `src/core/*`, `src/PMTilesClient.ts`, `src/pmtiles.worker.ts`, and `src/workerCodec.ts` **MUST NOT** import `lil-gui` or `src/demo/*`, read `window.location`, mutate DOM elements outside the host `container` passed to `Deepgraph.create(...)`, or monkey-patch WebGPU prototypes (`window.__gpuStats`).
+1. **Zero Demo Leakage in Library Code:** Files under `src/index.ts`, `src/lib/*`, `src/core/*`, `src/PMTilesClient.ts`, `src/pmtiles.worker.ts`, `src/workerCodec.ts`, and `src/edgeBinaryCodec.ts` **MUST NOT** import `lil-gui` or `src/demo/*`, read `window.location`, mutate DOM elements outside the host `container` passed to `Deepgraph.create(...)`, or monkey-patch WebGPU prototypes (`window.__gpuStats`).
 2. **Zero Three.js / WebGL:** All rendering runs through plain WebGPU (`ComputeRasterizer` + `HighlightOverlay`). Do not introduce Three.js or WebGL dependencies.
 3. **No Main-Thread $O(N)$ Data Loops:** Tile decompression, Arrow IPC column extraction, and per-row pick decoding happen inside `pmtiles.worker.ts` or WGSL compute shaders.
 

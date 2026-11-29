@@ -1,5 +1,7 @@
+import { decodeDge1ColumnarEdgeBatch } from '../edgeBinaryCodec.ts';
 import {
     Deepgraph,
+    type ColumnarEdgeBatch,
     type CustomRangeSource,
     type DeepgraphEncoding,
     type DeepgraphFilter,
@@ -50,10 +52,21 @@ interface PendingBinaryRowFilter {
     totalBytes: number;
     totalParts: number;
     receivedParts: number;
+    seenParts: Uint8Array;
+    assembled: Uint8Array;
+}
+
+interface PendingBinaryStaticEdges {
+    edgeSeq: number;
+    totalBytes: number;
+    totalParts: number;
+    receivedParts: number;
+    seenParts: Uint8Array;
     assembled: Uint8Array;
 }
 
 const MAX_SAFE_BIGINT = 9007199254740991n;
+const MAX_DGE1_BYTES = 32 * 1024 * 1024;
 
 function toArrayBufferSlice(viewOrBuf: ArrayBuffer | ArrayBufferView | string): ArrayBuffer {
     if (typeof viewOrBuf === 'string') {
@@ -119,6 +132,12 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     let pendingRowFilter: PendingBinaryRowFilter | null = null;
     let deferredRowFilter: Uint32Array | BigUint64Array | 'clear' | null = null;
     let latestFilterSeq = 0;
+    let completedFilterSeq = 0;
+    let pendingStaticEdges: PendingBinaryStaticEdges | null = null;
+    let deferredStaticEdges: ColumnarEdgeBatch | 'clear' | null = null;
+    let hasActiveBinaryEdges = false;
+    let latestEdgeSeq = 0;
+    let completedEdgeSeq = 0;
     let pinnedHit: PointHitEvent | null = null;
 
     const applyRowIdFilter = (val: Uint32Array | BigUint64Array | 'clear') => {
@@ -128,6 +147,21 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         }
         deferredRowFilter = null;
         void plot.setFilteredRowIds(val === 'clear' ? null : val);
+    };
+
+    const applyBinaryStaticEdges = (val: ColumnarEdgeBatch | 'clear') => {
+        hasActiveBinaryEdges = val !== 'clear';
+        if (!plot) {
+            deferredStaticEdges = val;
+            return;
+        }
+        deferredStaticEdges = null;
+        if (val === 'clear') {
+            plot.setEdges([]);
+            return;
+        }
+        const style = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
+        plot.setEdges(val, style && Object.keys(style).length > 0 ? style : undefined);
     };
 
     // Host wrapper strictly inside `el` (`AGENTS.md` §3.1)
@@ -365,6 +399,9 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
                 entry.assembled = new Uint8Array(totalLen);
             }
             const dstOff = Number(msg.byteOffset ?? partIdx * 524288);
+            if (!Number.isInteger(dstOff) || dstOff < 0 || dstOff > entry.assembled.byteLength) {
+                return;
+            }
             const srcU8 = new Uint8Array(rawChunk);
             const copyLen = Math.max(0, Math.min(srcU8.byteLength, entry.assembled.byteLength - dstOff));
             if (copyLen > 0) {
@@ -395,8 +432,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         if (msg.type === 'rowid_filter_bin') {
             const msgSeq = Number(msg.filterSeq ?? 0);
             if (msgSeq > 0) {
-                if (msgSeq < latestFilterSeq) {
-                    return; // Stale chunk from an older superseded filter call
+                if (msgSeq < latestFilterSeq || msgSeq <= completedFilterSeq) {
+                    return; // Stale or already-completed replay chunk
                 }
                 if (msgSeq > latestFilterSeq) {
                     latestFilterSeq = msgSeq;
@@ -404,21 +441,26 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
                 }
             }
             if (msg.dtype === 'clear') {
+                if (msgSeq > 0) completedFilterSeq = msgSeq;
                 pendingRowFilter = null;
                 applyRowIdFilter('clear');
                 return;
             }
             const dtype: 'u32' | 'u64' = msg.dtype === 'u64' ? 'u64' : 'u32';
-            const totalParts = Math.max(1, Number(msg.totalParts || 1));
-            const totalBytes = Math.max(0, Number(msg.totalBytes || 0));
-            if (totalBytes > 160 * 1024 * 1024) {
+            const totalParts = Math.max(1, Math.trunc(Number(msg.totalParts || 1)));
+            const totalBytes = Math.max(0, Math.trunc(Number(msg.totalBytes || 0)));
+            if (totalBytes > 160 * 1024 * 1024 || totalParts > 4096) {
                 pendingRowFilter = null;
                 return;
             }
-            const partIdx = Math.max(0, Number(msg.partIndex || 0));
+            const partIdx = Number(msg.partIndex ?? 0);
+            if (!Number.isInteger(partIdx) || partIdx < 0 || partIdx >= totalParts) {
+                return;
+            }
             const chunkBuf = buffers && buffers[0] ? toArrayBufferSlice(buffers[0]) : new ArrayBuffer(0);
 
             if (totalParts === 1) {
+                if (msgSeq > 0) completedFilterSeq = msgSeq;
                 pendingRowFilter = null;
                 const typed =
                     dtype === 'u64'
@@ -435,10 +477,17 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
                     totalBytes,
                     totalParts,
                     receivedParts: 0,
+                    seenParts: new Uint8Array(totalParts),
                     assembled: new Uint8Array(totalBytes),
                 };
             }
+            if (pendingRowFilter.seenParts[partIdx] !== 0) {
+                return; // Duplicate replay chunk for an already-received part
+            }
             const dstOff = Number(msg.byteOffset ?? partIdx * 524288);
+            if (!Number.isInteger(dstOff) || dstOff < 0 || dstOff > pendingRowFilter.assembled.byteLength) {
+                return;
+            }
             const srcU8 = new Uint8Array(chunkBuf);
             const copyLen = Math.max(
                 0,
@@ -447,8 +496,10 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
             if (copyLen > 0) {
                 pendingRowFilter.assembled.set(srcU8.subarray(0, copyLen), dstOff);
             }
+            pendingRowFilter.seenParts[partIdx] = 1;
             pendingRowFilter.receivedParts++;
             if (pendingRowFilter.receivedParts >= pendingRowFilter.totalParts) {
+                if (msgSeq > 0) completedFilterSeq = msgSeq;
                 const fullBuf = pendingRowFilter.assembled.buffer as ArrayBuffer;
                 const finalDtype = pendingRowFilter.dtype;
                 pendingRowFilter = null;
@@ -457,6 +508,96 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
                         ? new BigUint64Array(fullBuf, 0, Math.floor(fullBuf.byteLength / 8))
                         : new Uint32Array(fullBuf, 0, Math.floor(fullBuf.byteLength / 4));
                 applyRowIdFilter(typed);
+            }
+            return;
+        }
+
+        if (msg.type === 'static_edges_bin') {
+            const msgSeq = Number(msg.edgeSeq ?? 0);
+            if (msgSeq > 0) {
+                if (msgSeq < latestEdgeSeq || msgSeq <= completedEdgeSeq) {
+                    return; // Stale or already-completed replay chunk
+                }
+                if (msgSeq > latestEdgeSeq) {
+                    latestEdgeSeq = msgSeq;
+                    pendingStaticEdges = null;
+                }
+            }
+            if (msg.dtype === 'supersede_json') {
+                if (msgSeq > 0) completedEdgeSeq = msgSeq;
+                pendingStaticEdges = null;
+                deferredStaticEdges = null;
+                hasActiveBinaryEdges = false;
+                return;
+            }
+            if (msg.dtype === 'clear') {
+                if (msgSeq > 0) completedEdgeSeq = msgSeq;
+                pendingStaticEdges = null;
+                applyBinaryStaticEdges('clear');
+                return;
+            }
+            const totalParts = Math.max(1, Math.trunc(Number(msg.totalParts || 1)));
+            const totalBytes = Math.max(0, Math.trunc(Number(msg.totalBytes || 0)));
+            if (totalBytes < 32 || totalBytes > MAX_DGE1_BYTES || totalParts > 1024) {
+                pendingStaticEdges = null;
+                return;
+            }
+            const partIdx = Number(msg.partIndex ?? 0);
+            if (!Number.isInteger(partIdx) || partIdx < 0 || partIdx >= totalParts) {
+                return;
+            }
+            const chunkBuf =
+                buffers && buffers[0] ? toArrayBufferSlice(buffers[0]) : new ArrayBuffer(0);
+
+            if (totalParts === 1) {
+                if (msgSeq > 0) completedEdgeSeq = msgSeq;
+                pendingStaticEdges = null;
+                try {
+                    const batch = decodeDge1ColumnarEdgeBatch(chunkBuf);
+                    applyBinaryStaticEdges(batch);
+                } catch (err) {
+                    console.error('[pydeepgraph] Failed to decode DGE1 static edges:', err);
+                }
+                return;
+            }
+
+            if (!pendingStaticEdges || pendingStaticEdges.edgeSeq !== msgSeq) {
+                pendingStaticEdges = {
+                    edgeSeq: msgSeq,
+                    totalBytes,
+                    totalParts,
+                    receivedParts: 0,
+                    seenParts: new Uint8Array(totalParts),
+                    assembled: new Uint8Array(totalBytes),
+                };
+            }
+            if (pendingStaticEdges.seenParts[partIdx] !== 0) {
+                return; // Duplicate replay chunk for an already-received part
+            }
+            const dstOff = Number(msg.byteOffset ?? partIdx * 524288);
+            if (!Number.isInteger(dstOff) || dstOff < 0 || dstOff > pendingStaticEdges.assembled.byteLength) {
+                return;
+            }
+            const srcU8 = new Uint8Array(chunkBuf);
+            const copyLen = Math.max(
+                0,
+                Math.min(srcU8.byteLength, pendingStaticEdges.assembled.byteLength - dstOff)
+            );
+            if (copyLen > 0) {
+                pendingStaticEdges.assembled.set(srcU8.subarray(0, copyLen), dstOff);
+            }
+            pendingStaticEdges.seenParts[partIdx] = 1;
+            pendingStaticEdges.receivedParts++;
+            if (pendingStaticEdges.receivedParts >= pendingStaticEdges.totalParts) {
+                if (msgSeq > 0) completedEdgeSeq = msgSeq;
+                const fullBuf = pendingStaticEdges.assembled.buffer as ArrayBuffer;
+                pendingStaticEdges = null;
+                try {
+                    const batch = decodeDge1ColumnarEdgeBatch(fullBuf);
+                    applyBinaryStaticEdges(batch);
+                } catch (err) {
+                    console.error('[pydeepgraph] Failed to decode chunked DGE1 static edges:', err);
+                }
             }
             return;
         }
@@ -523,6 +664,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     const initFilter = (model.get('filter_spec') as DeepgraphFilter | null | undefined) ?? null;
     const initEdges = (model.get('static_edges') as EdgeSpec[] | undefined) || undefined;
     const initEdgeStyle = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
+    const initPinnedEdgeStyle =
+        (model.get('pinned_edge_style') as EdgeStyleOptions | undefined) || undefined;
     const powerPref: 'high-performance' | 'low-power' =
         model.get('power_preference') === 'low-power' ? 'low-power' : 'high-performance';
 
@@ -546,6 +689,9 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
             ...(initEdges && initEdges.length > 0 ? { edges: initEdges } : {}),
             ...(initEdgeStyle && Object.keys(initEdgeStyle).length > 0
                 ? { edgeStyle: initEdgeStyle }
+                : {}),
+            ...(initPinnedEdgeStyle && Object.keys(initPinnedEdgeStyle).length > 0
+                ? { pinnedEdgeStyle: initPinnedEdgeStyle }
                 : {}),
             resolveEdgesOnHover: model.get('resolve_edges_on_hover') !== false,
             resolveRowAttributes: async (rowId, retained, rowIdBigInt, signal) => {
@@ -600,6 +746,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
                         trigger,
                         dataX: hit.dataX,
                         dataY: hit.dataY,
+                        spatialX: hit.spatialX,
+                        spatialY: hit.spatialY,
                     },
                     signal
                 );
@@ -636,6 +784,16 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         const pending = deferredRowFilter;
         deferredRowFilter = null;
         void plot.setFilteredRowIds(pending === 'clear' ? null : pending);
+    }
+    if (deferredStaticEdges !== null) {
+        const pendingEdges = deferredStaticEdges;
+        deferredStaticEdges = null;
+        if (pendingEdges === 'clear') {
+            plot.setEdges([]);
+        } else {
+            const st = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
+            plot.setEdges(pendingEdges, st && Object.keys(st).length > 0 ? st : undefined);
+        }
     }
 
     // Expose diagnostic reference on rootWrap ONLY for local E2E verification (`0` window globals!)
@@ -686,6 +844,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
                 rowId: formatSafeRowId(p.rowId, p.rowIdBigInt),
                 dataX: p.dataX,
                 dataY: p.dataY,
+                spatialX: p.spatialX,
+                spatialY: p.spatialY,
                 attributes: p.attributes,
             });
         } else {
@@ -724,6 +884,10 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     const onStaticEdgesChange = () => {
         if (!plot) return;
         const edges = (model.get('static_edges') as EdgeSpec[] | undefined) || [];
+        if (edges.length === 0 && hasActiveBinaryEdges) {
+            return;
+        }
+        hasActiveBinaryEdges = false;
         const style = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
         plot.setEdges(edges, style);
     };
@@ -731,6 +895,11 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         if (!plot) return;
         const style = model.get('edge_style') as EdgeStyleOptions | undefined;
         if (style) plot.setEdgeStyle(style);
+    };
+    const onPinnedEdgeStyleChange = () => {
+        if (!plot) return;
+        const style = model.get('pinned_edge_style') as EdgeStyleOptions | undefined;
+        if (style) plot.setPinnedEdgeStyle(style);
     };
     let archiveChangeSeq = 0;
     const onArchiveChange = async () => {
@@ -768,12 +937,17 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     model.on('change:filter_spec', onFilterSpecChange);
     model.on('change:static_edges', onStaticEdgesChange);
     model.on('change:edge_style', onEdgeStyleChange);
+    model.on('change:pinned_edge_style', onPinnedEdgeStyleChange);
     model.on('change:archive_key', onArchiveChange);
     model.on('change:height', onHeightChange);
     model.on('change:show_toolbar', onToolbarVisChange);
 
     return () => {
         disposed = true;
+        pendingRowFilter = null;
+        deferredRowFilter = null;
+        pendingStaticEdges = null;
+        deferredStaticEdges = null;
         model.off('msg:custom', onCustomMessage);
         model.off('change:encoding', onEncodingChange);
         model.off('change:view_options', onViewOptionsChange);
@@ -781,6 +955,7 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         model.off('change:filter_spec', onFilterSpecChange);
         model.off('change:static_edges', onStaticEdgesChange);
         model.off('change:edge_style', onEdgeStyleChange);
+        model.off('change:pinned_edge_style', onPinnedEdgeStyleChange);
         model.off('change:archive_key', onArchiveChange);
         model.off('change:height', onHeightChange);
         model.off('change:show_toolbar', onToolbarVisChange);

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pydeepgraph"
 version = "0.1.0"
-description = "WebGPU billion-point and graph visualization widget for Jupyter, Marimo, and DuckDB (.arrowtiles)"
+description = "WebGPU billion-point spatial pyramid, embedding, and ego-network widget for Jupyter, Marimo, and DuckDB (.arrowtiles)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "CC-BY-NC-4.0"

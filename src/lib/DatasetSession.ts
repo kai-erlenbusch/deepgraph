@@ -513,6 +513,10 @@ export class DatasetSession {
         return this.tileClient.setRowIdFilter(ids, probeRowIds);
     }
 
+    public probeRowIdsInFilter(probeRowIds: BigUint64Array): Promise<Uint8Array | null> {
+        return this.tileClient.probeRowIdsInActiveFilter(probeRowIds);
+    }
+
     public queryLoadedSpatialSelection(
         spec: {
             rect?: { minX: number; maxX: number; minY: number; maxY: number } | null;

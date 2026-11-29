@@ -205,7 +205,9 @@ export class RenderLoop {
                             targetView,
                             cam,
                             this.tileStore,
-                            this.isMarkerVisible
+                            this.isMarkerVisible,
+                            projContexts.current,
+                            projContexts.previous
                         );
                     },
                     projContexts.current
@@ -248,9 +250,13 @@ export class RenderLoop {
                         this.computeRasterizer.getLiveGpuBytes() +
                         this.getExtraGpuBytes();
                     const cpuStats = session.getCpuMemoryStats();
+                    const edgeGpuBytes = this.edgeOverlay.getLiveGpuBytes();
+                    const edgeCpuBytes = this.edgeOverlay.getRetainedCpuBytes();
                     const estimatedVramMB = tileBytes / (1024 * 1024);
                     const totalGpuMB = ownTotalBytes / (1024 * 1024);
-                    const cpuPoolMB = cpuStats.totalRetainedCpuBytes / (1024 * 1024);
+                    const edgeGpuMB = edgeGpuBytes / (1024 * 1024);
+                    const cpuPoolMB =
+                        (cpuStats.totalRetainedCpuBytes + edgeCpuBytes) / (1024 * 1024);
 
                     let netLatencyMs = 0;
                     let workerLatencyMs = 0;
@@ -282,6 +288,10 @@ export class RenderLoop {
                         cpuPoolMB,
                         activePoints,
                         loadedPoints,
+                        activeStaticEdges: this.edgeOverlay.activeStaticEdges,
+                        activeEgoEdges: this.edgeOverlay.activeEgoEdges,
+                        edgeGpuMB,
+                        edgesTruncated: this.edgeOverlay.edgesTruncated,
                         netLatencyMs,
                         workerLatencyMs,
                         coldBootMs,

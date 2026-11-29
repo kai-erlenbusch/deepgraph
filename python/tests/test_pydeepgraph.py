@@ -25,6 +25,7 @@ from pydeepgraph import (
     COMM_CHUNK_BYTES,
     DeepgraphWidget,
     LocalRangeDaemon,
+    build_canonical_edges_parquet,
     build_lasso_sql,
     plot,
     resolve_dataset_input,
@@ -477,7 +478,7 @@ def test_exact_inscribed_ball_spatial_knn_matches_bruteforce_100_percent(tmp_pat
         x="x",
         y="y",
         sidecar=nodes_tbl,
-        edges="spatial_knn",
+        edges="2d_euclidean_knn",
         max_ego_neighbors=10,
         transport="comm",
     )
@@ -621,7 +622,7 @@ def test_mixed_uint64_neighbors_arrow_frontend_ready_replay_and_edge_guards(tmp_
         x="x",
         y="y",
         sidecar=nodes_tbl,
-        edges="spatial_knn",
+        edges="2d_euclidean_knn",
         max_ego_neighbors=5,
         transport="comm",
     ) as w:
@@ -738,7 +739,7 @@ def test_goldfish_hugeint_hash_untrusted_bounds_and_signed_rowids(tmp_path: Path
             "tag": ["neg42", "neg1", "pos7"],
         }
     )
-    with plot(sample, x="x", y="y", sidecar=neg_nodes, edges="spatial_knn", transport="comm") as w:
+    with plot(sample, x="x", y="y", sidecar=neg_nodes, edges="2d_euclidean_knn", transport="comm") as w:
         sends = _capture_sends(w)
 
         # Negative `int64` `filter_by_sql` and `set_filtered_row_ids(pa.array(...))` succeed via two's-complement u64
@@ -797,3 +798,568 @@ def test_built_wheel_and_sdist_contain_widget_js_license_and_notice() -> None:
         assert any(n.endswith("pydeepgraph/py.typed") for n in tnames)
         assert any(n.endswith("/LICENSE") for n in tnames)
         assert any(n.endswith("/NOTICE") for n in tnames)
+
+
+def test_canonical_csr_parquet_multi_rg_seam_cold_enrichment_and_fallbacks(
+    tmp_path: Path,
+) -> None:
+    """Verifies Horizon 1 Phase 2:
+    1. `build_canonical_edges_parquet` co-sorts `(src_id ASC, weight DESC, dst_id ASC)` with `KV_METADATA`,
+       inlines hot scalar/categorical columns while excluding free-text `prompt`, and sanitizes `NaN` weights.
+    2. Multi-row-group `ParquetFile.read_row_groups([lo_rg .. hi_rg])` never drops neighbors when a hub
+       straddles a row-group seam (`row_group_size=512`, `900` hub edges).
+    3. Click-time `query_neighbors_arrow` enriches cold `prompt` via explicit `OR` predicates.
+    4. Unidirectional CSR + `bidirectional=True` and statistics-stripped CSR fall back cleanly.
+    5. `edges='spatial_knn'` emits `DeprecationWarning` pointing to `'2d_euclidean_knn'`.
+    """
+    sample = _find_lmsys_sample(tmp_path)
+    n_nodes = 1_100
+    hi_u64 = (1 << 63) + 501
+    node_ids = [hi_u64 if i == 500 else i for i in range(n_nodes)]
+    nodes_tbl = pa.table(
+        {
+            "row_id": pa.array(node_ids, type=pa.uint64()),
+            "x": [float(i) * 0.25 for i in range(n_nodes)],
+            "y": [float(i) * -0.125 for i in range(n_nodes)],
+            "x_ncvis": [float(i) * 1.5 for i in range(n_nodes)],
+            "model": [f"m_{i % 3}" for i in range(n_nodes)],
+            "prompt": [f"Cold long prompt text for node {i}: " + ("tok " * 30) for i in range(n_nodes)],
+        }
+    )
+    nodes_pq = tmp_path / "nodes_sorted.parquet"
+    pq.write_table(nodes_tbl, nodes_pq, row_group_size=512)
+
+    # Hub `src_id = 10` has 900 outgoing edges + padded preceding edges so `src_id = 10` straddles RG 0 and RG 1!
+    src_list: list[int] = []
+    dst_list: list[int] = []
+    w_list: list[float] = []
+    dir_list: list[bool] = []
+    col_list: list[int | None] = []
+
+    for p in range(1, 10):
+        for k in range(30):
+            src_list.append(p)
+            dst_list.append(100 + k)
+            w_list.append(0.5)
+            dir_list.append(True)
+            col_list.append(None)
+
+    for k in range(900):
+        src_list.append(10)
+        target_id = hi_u64 if k == 0 else node_ids[50 + k]
+        dst_list.append(target_id)
+        # k=0 lies at the top weight (0.9999), k=899 lies in RG 1; include a NaN weight at k=5
+        w_list.append(float("nan") if k == 5 else round(0.9999 - k * 0.0005, 6))
+        dir_list.append(k % 2 == 0)
+        col_list.append(0x38BDF8 if k == 0 else None)
+
+    raw_edges = pa.table(
+        {
+            "source_row_id": pa.array(src_list, type=pa.uint64()),
+            "target_row_id": pa.array(dst_list, type=pa.uint64()),
+            "weight": pa.array(w_list, type=pa.float64()),
+            "directed": pa.array(dir_list, type=pa.bool_()),
+            "color_hex": pa.array(col_list, type=pa.uint32()),
+        }
+    )
+
+    csr_path = build_canonical_edges_parquet(
+        raw_edges,
+        tmp_path / "edges_csr.parquet",
+        nodes=nodes_pq,
+        x_column="x",
+        y_column="y",
+        directed_col="directed",
+        color_col="color_hex",
+        bidirectional=False,
+        row_group_size=512,
+    )
+    pf = pq.ParquetFile(csr_path)
+    assert pf.num_row_groups >= 2
+    assert "src_x_ncvis" in pf.schema_arrow.names
+    assert "src_model" in pf.schema_arrow.names
+    assert "src_prompt" not in pf.schema_arrow.names  # Cold free-text excluded from CSR!
+
+    # Also verify DuckDB native COPY path (`row_group_size=2048` >= STANDARD_VECTOR_SIZE) produces >= 2 RGs
+    big_hub_edges = pa.table(
+        {
+            "source_row_id": pa.array([10] * 2_600, type=pa.uint64()),
+            "target_row_id": pa.array([node_ids[i % n_nodes] for i in range(2_600)], type=pa.uint64()),
+            "weight": np.linspace(1.0, 0.1, 2_600),
+        }
+    )
+    csr_2k_path = build_canonical_edges_parquet(
+        big_hub_edges,
+        tmp_path / "edges_csr_2k.parquet",
+        nodes=nodes_pq,
+        x_column="x",
+        y_column="y",
+        row_group_size=2_048,
+    )
+    pf_2k = pq.ParquetFile(csr_2k_path)
+    assert pf_2k.num_row_groups >= 2
+    res_2k = dg.DuckDbEdgeResolver(csr_2k_path, max_neighbors=2_600)
+    try:
+        assert len(res_2k.resolve_ego_specs(10)) == 2_600
+    finally:
+        res_2k.close()
+
+    with plot(
+        sample,
+        x="x",
+        y="y",
+        sidecar=nodes_pq,
+        edges=csr_path,
+        max_ego_neighbors=900,
+        transport="comm",
+    ) as w:
+        assert w._duck_edge_resolver is not None
+        assert w._duck_edge_resolver._csr_pq_file is not None
+        # Verify open CSR parquet is protected from `_prune_cache_dir`!
+        from pydeepgraph._ingest import _prune_cache_dir
+
+        tmp_marker = tmp_path / "inflight.tmp.parquet"
+        tmp_marker.write_bytes(b"in-progress")
+        _prune_cache_dir(tmp_path, max_bytes=1)
+        assert csr_path.is_file()
+        assert nodes_pq.is_file()
+        assert tmp_marker.is_file()  # `.tmp.parquet` never deleted mid-write!
+
+        specs = w._duck_edge_resolver.resolve_ego_specs(10)
+        # All 900 seam-straddling neighbors must be returned (`NaN` weight became `1.0` -> sorted first!)
+        assert len(specs) == 900
+        assert specs[0]["weight"] == pytest.approx(1.0)
+        assert any(s["targetRowId"] == str(hi_u64) and s.get("colorHex") == 0x38BDF8 for s in specs)
+        assert "x_ncvis" in specs[0]["targetAttributes"]
+        assert "prompt" not in specs[0]["targetAttributes"]
+
+        # Click-time `query_clicked_neighbors` uses `spatialX`/`spatialY` and enriches cold `prompt`!
+        w.clicked_row = {"rowId": 10, "dataX": 999.0, "dataY": 999.0, "spatialX": 2.5, "spatialY": -1.25}
+        nbr_arrow = w.query_clicked_neighbors()
+        assert nbr_arrow is not None
+        assert nbr_arrow.num_rows == 900
+        assert "prompt" in nbr_arrow.column_names
+        assert all(str(p).startswith("Cold long prompt text") for p in nbr_arrow["prompt"].to_pylist()[:5])
+
+    # Unidirectional CSR opened with `bidirectional=True` falls back to DuckDB so reverse edge `hi_u64 -> 10` resolves!
+    sc_store = dg.SidecarStore(nodes_pq)
+    try:
+        rev_res = dg.DuckDbEdgeResolver(
+            csr_path,
+            nodes_sidecar=sc_store,
+            x_column="x",
+            y_column="y",
+            bidirectional=True,
+            max_neighbors=10,
+        )
+        try:
+            assert rev_res._csr_pq_file is None
+            rev_specs = rev_res.resolve_ego_specs(hi_u64)
+            rev_hit = next((s for s in rev_specs if s["targetRowId"] == 10), None)
+            assert rev_hit is not None
+            assert rev_hit.get("colorHex") == 0x38BDF8
+            assert "x_ncvis" in rev_hit.get("sourceAttributes", {})
+            assert "x_ncvis" in rev_hit.get("targetAttributes", {})
+            rev_tbl = rev_res.query_neighbors_arrow(hi_u64)
+            assert rev_tbl.num_rows >= 1
+            assert "x_ncvis" in rev_tbl.column_names
+            assert "prompt" in rev_tbl.column_names
+        finally:
+            rev_res.close()
+
+        # Also verify raw inline-XY edges (`sx, sy, tx, ty`) alongside `nodes_sidecar` enrich both specs & Arrow table
+        raw_inline_tbl = pa.table(
+            {
+                "source_row_id": pa.array([10], type=pa.uint64()),
+                "target_row_id": pa.array([hi_u64], type=pa.uint64()),
+                "sx": [1.0],
+                "sy": [2.0],
+                "tx": [3.0],
+                "ty": [4.0],
+                "weight": [0.85],
+            }
+        )
+        in_res = dg.DuckDbEdgeResolver(
+            raw_inline_tbl,
+            nodes_sidecar=sc_store,
+            x_column="x",
+            y_column="y",
+            max_neighbors=10,
+        )
+        try:
+            in_specs = in_res.resolve_ego_specs(10)
+            assert len(in_specs) == 1
+            assert "model" in in_specs[0].get("targetAttributes", {})
+            in_arrow = in_res.query_neighbors_arrow(10)
+            assert "model" in in_arrow.column_names
+            assert "prompt" in in_arrow.column_names
+        finally:
+            in_res.close()
+    finally:
+        sc_store.close()
+
+    # Statistics-stripped CSR Parquet falls back cleanly to `_csr_duck_fallback_expr`
+    no_stats_path = tmp_path / "edges_csr_nostats.parquet"
+    pq.write_table(pq.read_table(csr_path), no_stats_path, write_statistics=False)
+    fb_res = dg.DuckDbEdgeResolver(no_stats_path, max_neighbors=25)
+    try:
+        assert fb_res._csr_pq_file is None
+        assert fb_res._csr_duck_fallback_expr is not None
+        assert len(fb_res.resolve_ego_specs(10)) == 25
+    finally:
+        fb_res.close()
+
+    # Deprecated `edges='spatial_knn'` emits DeprecationWarning
+    sc2 = dg.SidecarStore(nodes_pq)
+    try:
+        with pytest.warns(DeprecationWarning, match="2d_euclidean_knn"):
+            dep_res = dg.DuckDbEdgeResolver("spatial_knn", nodes_sidecar=sc2, x_column="x", y_column="y")
+            dep_res.close()
+    finally:
+        sc2.close()
+
+
+def test_dge1_binary_static_edges_chunking_truncation_and_js_decode_parity(
+    tmp_path: Path,
+) -> None:
+    """Verifies Python `_encode_dge1_static_edges` -> chunked `<= 512 KiB` WebSocket frames
+    -> Node.js `decodeDge1ColumnarEdgeBatch` byte-for-byte parity, `100,001` truncation, and `clear`."""
+    sample = _find_lmsys_sample(tmp_path)
+    n_edges = 12_503  # Odd count > 8,500 so payload > 512 KiB (exercises multi-chunk + 8B alignment!)
+    hi_id = (1 << 63) + 99
+    edges_tbl = pa.table(
+        {
+            "src_id": pa.array([hi_id if i == 0 else i for i in range(n_edges)], type=pa.uint64()),
+            "dst_id": pa.array([i + 1 for i in range(n_edges)], type=pa.uint64()),
+            "sx": np.linspace(-20.0, 20.0, n_edges),
+            "sy": np.linspace(-10.0, 10.0, n_edges),
+            "tx": np.linspace(15.0, -15.0, n_edges),
+            "ty": np.linspace(8.0, -8.0, n_edges),
+            "weight": np.linspace(0.1, 1.0, n_edges),
+            "edge_color_hex": pa.array([0xFFAA00 if i % 2 == 0 else None for i in range(n_edges)], type=pa.uint32()),
+            "edge_directed": pa.array([i % 3 == 0 for i in range(n_edges)], type=pa.bool_()),
+            "src_x_ncvis": np.linspace(-5.0, 5.0, n_edges),
+            "dst_x_ncvis": np.linspace(5.0, -5.0, n_edges),
+        }
+    )
+
+    with plot(
+        sample,
+        static_edges=edges_tbl,
+        pinned_edge_style={"colorHex": 0xFBBF24, "opacity": 0.9},
+        transport="comm",
+    ) as w:
+        assert w.pinned_edge_style["colorHex"] == 0xFBBF24
+        sends = _capture_sends(w)
+        # Replay pre-mount static edges on `frontend_ready`
+        _dispatch_custom_msg(w, {"type": "frontend_ready"})
+        edge_msgs = [(m, b) for (m, b) in sends if m.get("type") == "static_edges_bin"]
+        assert len(edge_msgs) >= 2  # > 512 KiB -> multi-part chunked!
+
+        total_bytes = edge_msgs[0][0]["totalBytes"]
+        assembled = bytearray(total_bytes)
+        for meta, bufs in edge_msgs:
+            assert len(bufs[0]) <= COMM_CHUNK_BYTES
+            off = meta["byteOffset"]
+            assembled[off : off + len(bufs[0])] = bufs[0]
+
+        dge1_file = tmp_path / "payload.dge1"
+        dge1_file.write_bytes(bytes(assembled))
+
+        node_check = (
+            "import fs from 'node:fs';"
+            "import { decodeDge1ColumnarEdgeBatch } from './src/edgeBinaryCodec.ts';"
+            f"const raw = fs.readFileSync({json.dumps(str(dge1_file))});"
+            "const b = decodeDge1ColumnarEdgeBatch(raw);"
+            "process.stdout.write(JSON.stringify({"
+            "  count: b.count,"
+            "  truncated: b.truncated,"
+            "  id0: b.sourceRowIds[0].toString(),"
+            "  sx0: b.sourceXY[0],"
+            "  tyLast: b.targetXY[b.count * 2 - 1],"
+            "  c0: b.colorHexes[0],"
+            "  srcNcvis0: b.sourceAttributes.x_ncvis[0]"
+            "}));"
+        )
+        proc = subprocess.run(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", node_check],
+            cwd=str(REPO_ROOT),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        parsed = json.loads(proc.stdout)
+        assert parsed["count"] == n_edges
+        assert parsed["truncated"] is False
+        assert parsed["id0"] == str(hi_id)
+        assert parsed["sx0"] == pytest.approx(-20.0)
+        assert parsed["tyLast"] == pytest.approx(-8.0)
+        assert parsed["c0"] == 0xFFAA00
+        assert parsed["srcNcvis0"] == pytest.approx(-5.0)
+
+        # Verify > 100,000 rows sets `truncated: true` and caps at 100,000
+        sends.clear()
+        over_n = 100_005
+        over_tbl = pa.table(
+            {
+                "sx": np.zeros(over_n, dtype=np.float32),
+                "sy": np.zeros(over_n, dtype=np.float32),
+                "tx": np.ones(over_n, dtype=np.float32),
+                "ty": np.ones(over_n, dtype=np.float32),
+            }
+        )
+        w.set_edges(over_tbl)
+        hdr_bytes = sends[0][1][0][:32]
+        import struct
+
+        _, _, hdr_cnt, hdr_flags, *_ = struct.unpack("<8I", hdr_bytes)
+        assert hdr_cnt == 100_000
+        assert (hdr_flags & 1) == 1  # DGE1_HEADER_FLAG_TRUNCATED
+
+        # Verify `set_edges([])` sends `dtype == 'clear'` and clears replay buffer
+        sends.clear()
+        w.set_edges([])
+        assert sends[-1][0]["type"] == "static_edges_bin"
+        assert sends[-1][0]["dtype"] == "clear"
+        sends.clear()
+        _dispatch_custom_msg(w, {"type": "frontend_ready"})
+        assert sends == []
+
+
+def test_goldfish_v013_signed_dge1_bool_attrs_csr_collisions_and_deep_or(
+    tmp_path: Path,
+) -> None:
+    """Verifies Round-3 Goldfish fixes: signed negative `int64` + `bool` + `'id'` columns in `DGE1`
+    and `build_canonical_edges_parquet` (`color_col='color'` without `directed_col`), `UBIGINT >= 2^63`
+    `src_id` CSR lookups, `> 1,050`-neighbor balanced-tree `OR` enrichment, Windows `ParquetFile` handle
+    release (`unlink`), and categorical `VARCHAR` `selection_clause` guard."""
+    sample = _find_lmsys_sample(tmp_path)
+    hi_u64 = (1 << 63) + 777
+
+    # 1. Signed negative `int64` `row_id`s + `pa.bool_()` + `"id"` + `"color"` node columns
+    neg_nodes_pq = tmp_path / "neg_nodes.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "row_id": pa.array([-500, -100, 0, 42], type=pa.int64()),
+                "id": ["ext_0", "ext_1", "ext_2", "ext_3"],
+                "x": [-2.0, -1.0, 1.0, 2.0],
+                "y": [3.0, 1.5, -1.5, -3.0],
+                "flagged": pa.array([True, False, True, None], type=pa.bool_()),
+                "color": pa.array([0x112233, 0x445566, 0x778899, 0xAABBCC], type=pa.uint32()),
+                "model": ["vicuna", "gpt-4", "claude", "mixtral"],
+            }
+        ),
+        neg_nodes_pq,
+    )
+    neg_edges = pa.table(
+        {
+            "source_row_id": pa.array([-500, -100], type=pa.int64()),
+            "target_row_id": pa.array([-100, 42], type=pa.int64()),
+            "weight": [0.9, 0.7],
+            "color": pa.array([0x38BDF8, 0xFBBF24], type=pa.uint32()),
+        }
+    )
+
+    # `build_canonical_edges_parquet` with `directed_col=None` & `color_col="color"` + `"id"` on `nodes`
+    neg_csr_pq = build_canonical_edges_parquet(
+        neg_edges,
+        tmp_path / "neg_csr.parquet",
+        nodes=neg_nodes_pq,
+        x_column="x",
+        y_column="y",
+        color_col="color",
+        directed_col=None,
+    )
+    neg_res = dg.DuckDbEdgeResolver(neg_csr_pq, max_neighbors=10)
+    assert neg_res.resolve_ego_specs(-500)[0]["targetRowId"] == -100
+    neg_res.close()
+    # Windows `ParquetFile` handle MUST be closed cleanly so immediate `unlink()` succeeds!
+    neg_csr_pq.unlink()
+
+    # `_encode_dge1_static_edges` on negative `int64` + `bool` + `"id"` sidecar AND mixed-magnitude `list[dict]`
+    with plot(
+        sample,
+        x="x",
+        y="y",
+        sidecar=neg_nodes_pq,
+        static_edges=neg_edges,
+        transport="comm",
+    ) as w:
+        sends = _capture_sends(w)
+        _dispatch_custom_msg(w, {"type": "frontend_ready"})
+        assert sends and sends[0][0]["type"] == "static_edges_bin"
+
+        # Mixed `< 2^63`, `>= 2^63`, and negative `int64` in `> 256` `EdgeSpec` `list[dict]`
+        mixed_specs = [
+            {
+                "sourceRowId": -500 if i == 0 else (hi_u64 if i == 1 else i),
+                "targetRowId": -100 if i == 0 else i + 1,
+                "source": {"x": 0.0, "y": 0.0},
+                "target": {"x": 1.0, "y": 1.0},
+                "weight": 0.8,
+            }
+            for i in range(260)
+        ]
+        sends.clear()
+        w.set_edges(mixed_specs)
+        assert sends and sends[0][0]["type"] == "static_edges_bin"
+
+        # Small `<= 256` JSON `EdgeSpec` list emits `dtype == 'supersede_json'`
+        sends.clear()
+        w.set_edges(mixed_specs[:2])
+        assert any(m.get("dtype") == "supersede_json" for m, _ in sends)
+
+        # Categorical `VARCHAR` chart brush (`xField: "model"`) yields `selection_sql == ""` (no DuckDB crash)
+        w.selection_clause = {
+            "kind": "rect",
+            "xField": "model",
+            "yField": "y",
+            "rect": {"minX": 0.0, "maxX": 2.0, "minY": -5.0, "maxY": 5.0},
+        }
+        assert w.selection_sql == ""
+        assert w.query_selected().num_rows == 0
+
+        # Numeric `UBIGINT >= 2^63` clicked_row formats `::UBIGINT`
+        w.clicked_row = {"rowId": str(hi_u64), "dataX": 0.0, "dataY": 0.0, "attributes": {}}
+        assert f"{hi_u64}::UBIGINT" in w.selection_sql
+
+    # 2. `UBIGINT >= 2^63` as `src_id` in CSR + `1,100`-neighbor balanced `OR` cold enrichment
+    n_big = 1_120
+    u_ids = [hi_u64] + [i + 1 for i in range(n_big)]
+    u_nodes_pq = tmp_path / "u_nodes.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "row_id": pa.array(sorted(u_ids), type=pa.uint64()),
+                "x": np.linspace(0.0, 50.0, len(u_ids)),
+                "y": np.linspace(-25.0, 25.0, len(u_ids)),
+                "cold_bio": [f"Long cold biography text exceeding ninety six bytes for row {i} " * 3 for i in range(len(u_ids))],
+                "embedding_vec": pa.array([[0.1, 0.2, 0.3] for _ in range(len(u_ids))], type=pa.list_(pa.float32())),
+            }
+        ),
+        u_nodes_pq,
+    )
+    u_edges = pa.table(
+        {
+            "source_row_id": pa.array([hi_u64] * n_big, type=pa.uint64()),
+            "target_row_id": pa.array([i + 1 for i in range(n_big)], type=pa.uint64()),
+            "weight": np.linspace(1.0, 0.2, n_big),
+        }
+    )
+    u_csr_pq = build_canonical_edges_parquet(
+        u_edges,
+        tmp_path / "u_csr.parquet",
+        nodes=u_nodes_pq,
+        x_column="x",
+        y_column="y",
+        row_group_size=512,
+    )
+    u_sc = dg.SidecarStore(u_nodes_pq)
+    u_res = dg.DuckDbEdgeResolver(u_csr_pq, nodes_sidecar=u_sc, max_neighbors=n_big)
+    try:
+        assert len(u_res.resolve_ego_specs(hi_u64)) == n_big
+        enriched = u_res.query_neighbors_arrow(hi_u64)
+        assert enriched.num_rows == n_big
+        assert "cold_bio" in enriched.column_names
+        assert "embedding_vec" not in enriched.column_names  # Array/embedding skipped cleanly!
+    finally:
+        u_res.close()
+        u_sc.close()
+    u_csr_pq.unlink()
+
+    # 3. `row_id`-less Parquet sidecar (`0 B` `:memory:` materialization via `file_row_number=true`),
+    #    `OverflowError` guards (`float("inf")`), and 1:1 `None`-preserving cold Arrow enrichment
+    no_rid_pq = tmp_path / "nodes_no_rid.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "x": [1.0, 2.0, 3.0],
+                "y": [4.0, 5.0, 6.0],
+                "label": ["n0", "n1", "n2"],
+                "cold_note": [
+                    "Cold text description exceeding ninety six bytes for synthesized row " + ("x" * 90) + f" #{k}"
+                    for k in range(3)
+                ],
+            }
+        ),
+        no_rid_pq,
+    )
+    sc_no_rid = dg.SidecarStore(no_rid_pq)
+    try:
+        # Verify zero in-memory `_dg_sidecar_mat` table was created!
+        mat_tables = sc_no_rid._con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = '_dg_sidecar_mat'"
+        ).fetchall()
+        assert mat_tables == []
+        scan_expr = sc_no_rid.parquet_scan_sql()
+        assert scan_expr is not None and "file_row_number=true" in scan_expr
+        assert sc_no_rid.columns == ["row_id", "x", "y", "label", "cold_note"]
+        assert sc_no_rid.lookup_row(1)["label"] == "n1"
+        assert "file_row_number" not in sc_no_rid.lookup_row(1)
+        assert sc_no_rid.lookup_row(float("inf")) == {}  # type: ignore[arg-type]
+
+        edges_for_no_rid = pa.table(
+            {
+                "source_row_id": ["0", "0", "bad_str"],
+                "target_row_id": ["1", "2", "1"],
+                "weight": [0.9, 0.7, 0.5],
+            }
+        )
+        csr_no_rid_pq = build_canonical_edges_parquet(
+            edges_for_no_rid,
+            tmp_path / "csr_no_rid.parquet",
+            nodes=sc_no_rid,
+            x_column="x",
+            y_column="y",
+        )
+        res_no_rid = dg.DuckDbEdgeResolver(csr_no_rid_pq, nodes_sidecar=sc_no_rid, max_neighbors=10)
+        try:
+            assert len(res_no_rid.resolve_ego_specs(0)) == 2
+            assert res_no_rid.resolve_ego_specs(float("inf")) == []  # type: ignore[arg-type]
+
+            # Direct check: `dst_id` containing `None` preserves exact 1:1 Arrow column length!
+            csr_with_null_dst = pa.table(
+                {
+                    "src_id": pa.array([0, 0, 0], type=pa.uint64()),
+                    "dst_id": pa.array([1, None, 2], type=pa.uint64()),
+                    "weight": pa.array([0.9, 0.8, 0.7], type=pa.float64()),
+                    "sx": pa.array([1.0, 1.0, 1.0], type=pa.float64()),
+                    "sy": pa.array([4.0, 4.0, 4.0], type=pa.float64()),
+                    "tx": pa.array([2.0, 0.0, 3.0], type=pa.float64()),
+                    "ty": pa.array([5.0, 0.0, 6.0], type=pa.float64()),
+                    "src_label": ["n0", "n0", "n0"],
+                    "dst_label": ["n1", None, "n2"],
+                }
+            )
+            enriched_null = res_no_rid._enrich_csr_neighbors_arrow(csr_with_null_dst)
+            assert enriched_null.num_rows == 3
+            assert enriched_null["cold_note"].to_pylist()[1] is None
+            assert str(enriched_null["cold_note"].to_pylist()[0]).endswith("#1")
+            assert str(enriched_null["cold_note"].to_pylist()[2]).endswith("#2")
+        finally:
+            res_no_rid.close()
+
+        knn_no_rid = dg.DuckDbEdgeResolver(
+            "2d_euclidean_knn", nodes_sidecar=sc_no_rid, x_column="x", y_column="y", max_neighbors=2
+        )
+        try:
+            assert len(knn_no_rid.resolve_ego_specs(0)) == 2
+        finally:
+            knn_no_rid.close()
+
+        with plot(
+            sample,
+            x="x",
+            y="y",
+            sidecar=no_rid_pq,
+            edges=csr_no_rid_pq,
+            static_edges=edges_for_no_rid,
+            transport="comm",
+        ) as w_nr:
+            assert w_nr._latest_static_edges is not None
+            w_nr.clicked_row = {"rowId": float("inf"), "dataX": 0.0, "dataY": 0.0, "attributes": {}}
+            assert w_nr.selection_sql == ""
+            assert w_nr.query_clicked_neighbors() is None
+    finally:
+        sc_no_rid.close()
