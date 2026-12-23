@@ -5,7 +5,7 @@ import type {
     ExperimentalOptions,
     TileSource,
     ViewOptionsPatch,
-} from '../index.ts';
+} from '../../src/index.ts';
 
 export const GAIA_FALLBACK_STATS: Record<string, { min: number; max: number }> = {
     phot_g_mean_mag: { min: 0.0, max: 21.0 },

@@ -142,7 +142,7 @@ test.describe('Phase 8b — Optical RGB Restoration, Deep-Zoom Rescue & SPEC v0.
     const initialState = await page.evaluate(async (pref) => {
       const { Deepgraph } = await import('/src/index.ts');
       const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-      const { resolveDemoPreset } = await import('/src/demo/gaiaPreset.ts');
+      const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
       const stage = document.getElementById('stage')!;
       const plot = await Deepgraph.create(stage, {
         url: '/samples/gaia_sample.arrowtiles',

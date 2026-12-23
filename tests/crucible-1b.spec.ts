@@ -165,7 +165,7 @@ test.describe('Step 2 — 1.35B Real Gaia DR3 v0.1.1 Hardware Crucible (TTFF, WA
 
     // 0. Verify hardware GPU adapter & coexistence rule
     const adapterInfo = await page.evaluate(async (pref) => {
-      const { installGpuStatsInstrumentation } = await import('/src/demo/gpuStats.ts');
+      const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
       installGpuStatsInstrumentation();
       (window as any).__wgpuUncaptured = [];
       const origReq = GPUAdapter.prototype.requestDevice;
@@ -216,7 +216,7 @@ test.describe('Step 2 — 1.35B Real Gaia DR3 v0.1.1 Hardware Crucible (TTFF, WA
     const coldLoopback = await page.evaluate(
       async ({ gaiaFile, pref }) => {
         const { Deepgraph } = await import('/dist/standalone.js');
-        const { resolveDemoPreset } = await import('/src/demo/gaiaPreset.ts');
+        const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
         const stage = document.getElementById('stage')!;
 
         const t0 = performance.now();
@@ -302,7 +302,7 @@ test.describe('Step 2 — 1.35B Real Gaia DR3 v0.1.1 Hardware Crucible (TTFF, WA
       wanCold = await page.evaluate(
         async ({ gaiaFile, pref }) => {
           const { Deepgraph } = await import('/dist/standalone.js');
-          const { resolveDemoPreset } = await import('/src/demo/gaiaPreset.ts');
+          const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
           const stage = document.getElementById('stage')!;
 
           let latestPoints = 0;
@@ -365,7 +365,7 @@ test.describe('Step 2 — 1.35B Real Gaia DR3 v0.1.1 Hardware Crucible (TTFF, WA
       async ({ gaiaFile, pref }) => {
         const { Deepgraph } = await import('/src/index.ts');
         const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-        const { resolveDemoPreset } = await import('/src/demo/gaiaPreset.ts');
+        const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
         const stage = document.getElementById('stage')!;
         const plot = await Deepgraph.create(stage, {
           url: gaiaFile,
@@ -592,7 +592,7 @@ test.describe('Step 2 — 1.35B Real Gaia DR3 v0.1.1 Hardware Crucible (TTFF, WA
     // 6. DETERMINISTIC ZERO-LEAK GPU TEARDOWN
     // =========================================================================
     const teardown = await page.evaluate(async () => {
-      const { getGpuStats } = await import('/src/demo/gpuStats.ts');
+      const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
       const { plot } = (window as any).__crucible;
       plot.destroy();
       return {

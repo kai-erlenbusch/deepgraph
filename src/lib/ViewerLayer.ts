@@ -360,9 +360,15 @@ export class ViewerLayer implements DeepgraphPlot {
         const computeRasterizer = new ComputeRasterizer(
             rendererWrapper,
             maxSlots,
-            filterResources
+            filterResources,
+            options.shaderExtension
         );
-        const pickingLayer = new PickingLayer(rendererWrapper, maxSlots, filterResources);
+        const pickingLayer = new PickingLayer(
+            rendererWrapper,
+            maxSlots,
+            filterResources,
+            options.shaderExtension
+        );
         const edgeOverlay = new EdgeOverlay(
             rendererWrapper,
             filterResources,

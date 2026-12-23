@@ -49,10 +49,9 @@ src/
 │   ├── RenderLoop.ts        # rAF frame loop & library-owned GPU/CPU byte telemetry
 │   ├── diagnostics.ts       # `@internal` symbol hook for Playwright tests (stripped from `.d.ts`)
 │   └── types.ts             # Public TypeScript interfaces
-├── widget/
-│   └── widget_entry.ts      # Self-contained `anywidget` ESM entry bundled into `pydeepgraph/_static/widget.js`
-├── demo/                    # Demo-only UI (`ControlsPanel.ts`, `gaiaPreset.ts`, `gpuStats.ts`)
-└── main.ts                  # Demo app entry (`index.html`), uses ONLY public `src/index.ts` API
+└── widget/
+    └── widget_entry.ts      # Self-contained `anywidget` ESM entry bundled into `pydeepgraph/_static/widget.js`
+apps/gaia/                   # Gaia app (`index.html`): `main.ts`, `ControlsPanel.ts`, `gaiaPreset.ts`, `gaiaShaders.ts` (WGSL passed in as `shaderExtension`)
 python/
 ├── pydeepgraph/             # `pydeepgraph` Python package (`widget.py`, `_http_range.py`, `_ingest.py`, `_edges.py`)
 ├── examples/                # Reactive Marimo showcases (`marimo_lmsys_mosaic.py`, `marimo_gaia_1_35b.py`)
@@ -60,7 +59,7 @@ python/
 ```
 
 ### Mandatory Library Boundaries
-1. **Zero Demo Leakage in Library Code:** Files under `src/index.ts`, `src/lib/*`, `src/core/*`, `src/PMTilesClient.ts`, `src/pmtiles.worker.ts`, `src/workerCodec.ts`, and `src/edgeBinaryCodec.ts` **MUST NOT** import `lil-gui` or `src/demo/*`, read `window.location`, mutate DOM elements outside the host `container` passed to `Deepgraph.create(...)`, or monkey-patch WebGPU prototypes (`window.__gpuStats`).
+1. **Zero Demo Leakage in Library Code:** Files under `src/index.ts`, `src/lib/*`, `src/core/*`, `src/PMTilesClient.ts`, `src/pmtiles.worker.ts`, `src/workerCodec.ts`, and `src/edgeBinaryCodec.ts` **MUST NOT** import `lil-gui`, `apps/*` or `tests/*`, read `window.location`, mutate DOM elements outside the host `container` passed to `Deepgraph.create(...)`, or monkey-patch WebGPU prototypes (`window.__gpuStats`).
 2. **Zero Three.js / WebGL:** All rendering runs through plain WebGPU (`ComputeRasterizer` + `HighlightOverlay`). Do not introduce Three.js or WebGL dependencies.
 3. **No Main-Thread $O(N)$ Data Loops:** Tile decompression, Arrow IPC column extraction, and per-row pick decoding happen inside `pmtiles.worker.ts` or WGSL compute shaders.
 

@@ -136,7 +136,7 @@ async function main() {
         // =========================================================================
         await page.goto(`${baseUrl}/__embed_5b.html`, { waitUntil: 'domcontentloaded' });
         const check12 = await page.evaluate(async () => {
-            const { installGpuStatsInstrumentation } = await import('/src/demo/gpuStats.ts');
+            const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
             installGpuStatsInstrumentation();
             const pkg = await import('/src/index.ts');
             const exportedKeys = Object.keys(pkg);

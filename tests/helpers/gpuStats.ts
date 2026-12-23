@@ -1,7 +1,7 @@
 /**
  * Demo & Test-Harness Real-GPU `GPUDevice` and `GPUBuffer` Lifecycle Instrumentation (`__gpuStats`).
  *
- * Lives strictly under `src/demo/` (never imported by `src/lib/` or `src/core/`) so the
+ * Lives under `tests/helpers/` (never imported by `src/lib/` or `src/core/`) so the
  * embeddable `Deepgraph` library never monkey-patches browser WebGPU prototypes or mutates
  * `globalThis.__gpuStats` on host pages.
  */

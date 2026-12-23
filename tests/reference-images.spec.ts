@@ -26,10 +26,12 @@ test('every Gaia view matches its reference image', async ({ page }) => {
     const views = await page.evaluate(async () => {
         const { Deepgraph } = await import('/src/index.ts');
         const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-        const gaia = await import('/src/demo/gaiaPreset.ts');
+        const gaia = await import('/apps/gaia/gaiaPreset.ts');
+        const { GAIA_SHADERS } = await import('/apps/gaia/gaiaShaders.ts');
         const plot = await Deepgraph.create(document.getElementById('stage')!, {
             url: '/samples/gaia_sample.arrowtiles',
             preset: gaia.resolveDemoPreset,
+            shaderExtension: GAIA_SHADERS,
             powerPreference: 'low-power',
         });
         (window as any).__ref = { plot, gaia, diag: (plot as any)[INTERNAL_DIAGNOSTICS]() };

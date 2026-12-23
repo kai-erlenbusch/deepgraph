@@ -293,11 +293,11 @@ test.describe('Phase 6 — Real-GPU WebGPU VRAM, GPUDevice & CPU Buffer Lifecycl
     // GATE 2: Deterministic deep-zoom panning trajectory exceeding maxTileCache (40)
     // =========================================================================
     const gate2 = await page.evaluate(async ({ gaiaFile, powerPref }) => {
-      const { installGpuStatsInstrumentation, getGpuStats } = await import('/src/demo/gpuStats.ts');
+      const { installGpuStatsInstrumentation, getGpuStats } = await import('/tests/helpers/gpuStats.ts');
       installGpuStatsInstrumentation();
       const { Deepgraph } = await import('/src/index.ts');
       const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-      const { resolveDemoPreset } = await import('/src/demo/gaiaPreset.ts');
+      const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
 
       const stage = document.getElementById('stage')!;
       const maxTileCache = 40;
@@ -401,10 +401,10 @@ test.describe('Phase 6 — Real-GPU WebGPU VRAM, GPUDevice & CPU Buffer Lifecycl
     // GATE 3: Superseded load() AbortError + 5x Full Dataset Swaps Back to Baseline
     // =========================================================================
     const gate3 = await page.evaluate(async (powerPref) => {
-      const { getGpuStats } = await import('/src/demo/gpuStats.ts');
+      const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
       const { Deepgraph } = await import('/src/index.ts');
       const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-      const { resolveDemoPreset } = await import('/src/demo/gaiaPreset.ts');
+      const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
 
       const stage = document.getElementById('stage')!;
       const plot = await Deepgraph.create(stage, { maxTileCache: 80, powerPreference: powerPref });
@@ -530,10 +530,10 @@ test.describe('Phase 6 — Real-GPU WebGPU VRAM, GPUDevice & CPU Buffer Lifecycl
     // GATE 5: Mandatory Negative-Control Check (Deliberate Eviction Leak Caught!)
     // =========================================================================
     const gate5 = await page.evaluate(async ({ gaiaFile, powerPref }) => {
-      const { getGpuStats } = await import('/src/demo/gpuStats.ts');
+      const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
       const { Deepgraph } = await import('/src/index.ts');
       const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-      const { resolveDemoPreset } = await import('/src/demo/gaiaPreset.ts');
+      const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
 
       const stage = document.getElementById('stage')!;
       const plot = await Deepgraph.create(stage, {

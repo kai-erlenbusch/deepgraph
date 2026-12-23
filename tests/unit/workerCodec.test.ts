@@ -24,7 +24,7 @@ import {
     safeZstdDecompress,
     validateZstdFrameHeader,
 } from '../../src/workerCodec.ts';
-import { isGaiaSourceHint } from '../../src/demo/gaiaPreset.ts';
+import { isGaiaSourceHint } from '../../apps/gaia/gaiaPreset.ts';
 
 // Canonical 3-row PyArrow IPC stream with Utf8View (`pa.string_view()`):
 // row_id=[0,1,2], x_u16=[100,200,300], y_u16=[400,500,600], z=[0,0,0],

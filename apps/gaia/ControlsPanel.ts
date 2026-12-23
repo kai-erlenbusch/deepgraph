@@ -6,7 +6,7 @@ import type {
     PointHitEvent,
     TelemetrySnapshot,
     ViewOptionsPatch,
-} from '../index.ts';
+} from '../../src/index.ts';
 import {
     buildScienceLensPatch,
     GAIA_SCIENCE_LENS_NAMES,

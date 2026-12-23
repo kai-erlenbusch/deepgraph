@@ -1,7 +1,8 @@
-import { Deepgraph, type DeepgraphPlot, type TileSource } from './index.ts';
-import { ControlsPanel, TelemetryHud } from './demo/ControlsPanel.ts';
-import { resolveDemoPreset } from './demo/gaiaPreset.ts';
-import { installGpuStatsInstrumentation } from './demo/gpuStats.ts';
+import { Deepgraph, type DeepgraphPlot, type TileSource } from '../../src/index.ts';
+import { ControlsPanel, TelemetryHud } from './ControlsPanel.ts';
+import { resolveDemoPreset } from './gaiaPreset.ts';
+import { GAIA_SHADERS } from './gaiaShaders.ts';
+import { installGpuStatsInstrumentation } from '../../tests/helpers/gpuStats.ts';
 
 function resolveSafeInitialUrl(search: string): string {
     const params = new URLSearchParams(search);
@@ -37,7 +38,10 @@ async function initDemoApp() {
 
     let plot: DeepgraphPlot;
     try {
-        plot = await Deepgraph.create(container, { powerPreference });
+        plot = await Deepgraph.create(container, {
+            powerPreference,
+            shaderExtension: GAIA_SHADERS,
+        });
     } catch (err) {
         hud.setStatus(
             err instanceof Error ? err.message : 'WebGPU is not supported by your browser.'

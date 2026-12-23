@@ -121,7 +121,7 @@ test.describe('Step 3A — Baseline-Safe GPU Cross-Filtering, 2D Brush/Spotlight
         expect(igpuGuard.isFallbackAdapter).toBe(false);
 
         await page.evaluate(async () => {
-            const { installGpuStatsInstrumentation } = await import('/src/demo/gpuStats.ts');
+            const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
             installGpuStatsInstrumentation();
             (window as any).__wgpuUncaptured = [];
             const origReq = GPUAdapter.prototype.requestDevice;
@@ -613,7 +613,7 @@ test.describe('Step 3A — Baseline-Safe GPU Cross-Filtering, 2D Brush/Spotlight
         const gaiaAndTeardown = await page.evaluate(async (pref) => {
             const { Deepgraph } = await import('/src/index.ts');
             const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-            const { getGpuStats } = await import('/src/demo/gpuStats.ts');
+            const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
             const stage = document.getElementById('stage')!;
             const gaia = await Deepgraph.create(stage, {
                 url: '/samples/gaia_sample.arrowtiles',
@@ -647,7 +647,7 @@ test.describe('Step 3A — Baseline-Safe GPU Cross-Filtering, 2D Brush/Spotlight
         expect(gaiaShimmer.changedPixels).toBe(0);
 
         const finalTeardown = await page.evaluate(async () => {
-            const { getGpuStats } = await import('/src/demo/gpuStats.ts');
+            const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
             (window as any).__gaiaPlot.destroy();
             return {
                 gs: getGpuStats(),

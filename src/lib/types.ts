@@ -450,6 +450,24 @@ export type RowAttributeResolver = (
     signal?: AbortSignal
 ) => Promise<Record<string, unknown>> | Record<string, unknown>;
 
+/**
+ * App-supplied WGSL compiled into the engine when the plot is created.
+ * Lets an app add its own averaged-map calculations without changing the engine.
+ * Select one at runtime with `experimental.metricType` (`1..15`; `0` averages the colour column).
+ */
+export interface ShaderExtension {
+    name: string;
+    /**
+     * `if (metricType == N) { ... }` chain. Each branch sets `val` (and optionally `weightScale`), or
+     * returns to skip the point. Can read `colorBuf`, `xBuf`, `yBuf`, `auxBuf` at `i`, plus `globalX`/`globalY`.
+     */
+    meanField?: string;
+    /** Statements run per pixel before the averaged map is coloured. May return a final colour. */
+    resolve?: string;
+    /** `if (metricType == N) { ... }` chain that returns when a point must not be pickable. */
+    pick?: string;
+}
+
 export interface DeepgraphOptions {
     /** Initial `.arrowtiles` URL, local `File`, or `CustomRangeSource` to load immediately on creation. */
     url?: TileSource;
@@ -457,6 +475,8 @@ export interface DeepgraphOptions {
     encoding?: DeepgraphEncoding;
     /** Dataset preset object or `(rawMetadata, source) => DeepgraphPreset | undefined` resolver. */
     preset?: DeepgraphPresetInput;
+    /** App-supplied WGSL. Fixed for the life of the plot. */
+    shaderExtension?: ShaderExtension;
     /** Initial Z-level overfetch offset relative to `floor(log2(zoom))` (default `2`). */
     detailOffset?: number;
     /** Maximum decoded tiles retained in the client LRU cache (default `250`, minimum `32`). */

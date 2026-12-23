@@ -1,3 +1,4 @@
+import type { ShaderExtension } from '../lib/types.ts';
 import {
     buildSharedFilterWGSL,
     FilterGpuResources,
@@ -82,11 +83,15 @@ export class PickingLayer {
     private disposed = false;
     private activePickPromise: Promise<GpuPickWinner | null> | null = null;
 
+    private shaderExtension: ShaderExtension | null;
+
     constructor(
         rendererWrapper: Renderer,
         maxSlots = 264,
-        filterResources?: FilterGpuResources
+        filterResources?: FilterGpuResources,
+        shaderExtension?: ShaderExtension
     ) {
+        this.shaderExtension = shaderExtension ?? null;
         this.rendererWrapper = rendererWrapper;
         this.maxSlots = Math.max(64, maxSlots);
         this.filterResources = filterResources ?? null;
@@ -341,15 +346,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (u.mode == 2u) {
         let metricType = (u.extraFlags >> 8u) & 15u;
-        if (metricType == 0u || metricType == 5u || metricType == 6u) {
+        if (${this.shaderExtension?.meanField ? 'metricType == 0u' : 'true'}) {
             if (!hasColorBuf) {
                 return;
             }
             let cv = colorBuf[i];
-            if (!(cv == cv) || (metricType == 6u && cv <= 0.0)) {
+            if (!(cv == cv)) {
                 return;
             }
-        }
+        }${this.shaderExtension?.pick ? ` else ${this.shaderExtension.pick.trim()}` : ''}
     }
 
     // Exact pcg_hash jitter + Float64 RTC / custom chart axis parity

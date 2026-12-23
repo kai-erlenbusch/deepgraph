@@ -97,7 +97,7 @@ test.describe('Step 3A — Curved Quadratic Bézier Graph & Ego-Network Arcs (In
         expect(igpuGuard.isFallbackAdapter).toBe(false);
 
         await page.evaluate(async () => {
-            const { installGpuStatsInstrumentation } = await import('/src/demo/gpuStats.ts');
+            const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
             installGpuStatsInstrumentation();
             (window as any).__wgpuUncaptured = [];
             const origReq = GPUAdapter.prototype.requestDevice;
@@ -792,7 +792,7 @@ test.describe('Step 3A — Curved Quadratic Bézier Graph & Ego-Network Arcs (In
         // 3. DETERMINISTIC ZERO-LEAK GPU TEARDOWN
         // =========================================================================
         const finalTeardown = await page.evaluate(async () => {
-            const { getGpuStats } = await import('/src/demo/gpuStats.ts');
+            const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
             (window as any).__edgesCtx.plot.destroy();
             return {
                 gs: getGpuStats(),

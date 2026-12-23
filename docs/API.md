@@ -267,6 +267,17 @@ const client = new DeepgraphMosaicClient({
 
 ## 6. Domain Presets & Experimental Extensions (`DeepgraphPreset`)
 
+App-specific averaged-map calculations are passed in as WGSL with `shaderExtension` when the plot is created, and selected with `experimental.metricType`. Without an extension, every `metricType` averages the colour column. Before this change, metrics `1`-`6` were built into the engine; they now live in `apps/gaia/gaiaShaders.ts`.
+
+```ts
+const plot = await Deepgraph.create(container, {
+  shaderExtension: {
+    name: 'my-app',
+    meanField: `if (metricType == 1u) { if (!hasColorBuf) { return; } val = colorBuf[i] * 2.0; }`,
+  },
+});
+```
+
 Domain-specific pipelines (such as astronomical Hammer sky projections, custom `esa_*` colormaps, or 6D proper-motion star trails/streamlines) are configured via `DeepgraphPreset` + `experimental` so core types stay clean:
 
 ```ts
@@ -313,7 +324,7 @@ const skySurveyPreset: DeepgraphPreset = {
 
 ### Bundled vs. Externalized Dependencies & Zero-Config Worker / WASM Loading
 
-- **Zero Demo Dependencies in `dist/`:** `lil-gui` (`MIT`) is a `devDependency` used exclusively by `src/demo/` (`0 B` in `dist/`).
+- **Zero Demo Dependencies in `dist/`:** `lil-gui` (`MIT`) is a `devDependency` used exclusively by `apps/gaia/` (`0 B` in `dist/`).
 - **Clean Bundler Deduplication (`dist/index.js`) + Single-File Standalone (`dist/standalone.js`):** Downstream bundlers consume `dist/index.js` (`pmtiles` `BSD-3-Clause`, `p-queue` `MIT`, `fflate` `MIT`, `@uwdata/flechette` `BSD-3-Clause`, `@bokuweb/zstd-wasm` `MIT`) with zero main-thread Arrow parser weight, while zero-build HTML pages, CDNs, and `anywidget` notebooks import `dist/standalone.js`.
 - **Self-Contained Worker + Inlined `zstd.wasm`:**
   1. `dist/index.js` instantiates its Web Worker pool via `new Worker(new URL("assets/pmtiles.worker-*.js", import.meta.url), { type: "module" })` (`0` bare specifiers, inlined `data:application/wasm;base64,...` `zstd.wasm`), while `dist/standalone.js` inlines that worker directly as a cached `Blob` URL (`0` secondary network asset fetches).

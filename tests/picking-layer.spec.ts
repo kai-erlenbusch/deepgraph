@@ -127,7 +127,7 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
 
     // Now explicitly install the demo/test harness gpuStats tracker for leak verification at teardown!
     await page.evaluate(async () => {
-      const { installGpuStatsInstrumentation } = await import('/src/demo/gpuStats.ts');
+      const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
       installGpuStatsInstrumentation();
       (window as any).__wgpuUncaptured = [];
       const origReq = GPUAdapter.prototype.requestDevice;
@@ -327,7 +327,7 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
 
     const gaiaSpatialHit = await page.evaluate(async (t) => {
       const { plot, diag } = (window as any).__p7;
-      const { resolveDemoPreset } = await import('/src/demo/gaiaPreset.ts');
+      const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
       await plot.load('/samples/gaia_sample.arrowtiles', { preset: resolveDemoPreset });
       plot.setViewport({ x: t.x_decoded, y: t.y_decoded, zoom: 128 });
       const deadline = performance.now() + 8000;
@@ -416,7 +416,7 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
     const tieAndOversizeAndTeardown = await page.evaluate(async (ipcArr: number[]) => {
       const { Deepgraph } = await import('/src/index.ts');
       const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-      const { getGpuStats } = await import('/src/demo/gpuStats.ts');
+      const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
 
       // Destroy first plot first
       (window as any).__p7.plot.destroy();
@@ -889,7 +889,7 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
     const errorGuardSummary = await page.evaluate(async () => {
       const { Deepgraph } = await import('/src/index.ts');
       const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-      const { getGpuStats } = await import('/src/demo/gpuStats.ts');
+      const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
       const stage = document.getElementById('stage')!;
 
       const waitTilesReady = async (p: any) => {
@@ -1095,7 +1095,7 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
     const v011Probes = await page.evaluate(async (pref) => {
       const { Deepgraph } = await import('/src/index.ts');
       const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
-      const { getGpuStats } = await import('/src/demo/gpuStats.ts');
+      const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
       const stage = document.getElementById('stage')!;
 
       const plot = await Deepgraph.create(stage, {

@@ -40,6 +40,7 @@ export type {
     RenderPipelineMode,
     RowAttributeResolver,
     SelectionGeometryClause,
+    ShaderExtension,
     SizeChannelEncoding,
     TelemetrySnapshot,
     TileSource,
