@@ -249,7 +249,7 @@ test.describe('Step 3B — pydeepgraph AnyWidget + Marimo Reactive DuckDB kNN & 
             await expect(
                 page.getByRole('heading', {
                     name: new RegExp(
-                        `Ground-Truth 1-Hop (Ego|kNN) Neighbors for row_id=${targetHit!.rowId}`
+                        `(Conversation Thread|Ground-Truth 1-Hop (Ego|kNN) Neighbors) for row_id=${targetHit!.rowId}`
                     ),
                 })
             ).toBeVisible({ timeout: 15000 });
@@ -264,8 +264,10 @@ test.describe('Step 3B — pydeepgraph AnyWidget + Marimo Reactive DuckDB kNN & 
                 )
                 .toBeGreaterThan(0);
 
-            // 3. Click "Zoom to Clicked Ego-Neighborhood" (`B2` #1) -> adaptive camera zoom >= 8x!
-            await page.getByRole('button', { name: 'Zoom to Clicked Ego-Neighborhood' }).click();
+            // 3. Click "Zoom to Conversation / Neighbors" (`B2` #1) -> adaptive camera zoom >= 8x!
+            await page
+                .getByRole('button', { name: /Zoom to (Conversation|Clicked)/ })
+                .click();
             await expect
                 .poll(
                     async () =>
@@ -317,8 +319,8 @@ test.describe('Step 3B — pydeepgraph AnyWidget + Marimo Reactive DuckDB kNN & 
                 timeout: 15000,
             });
 
-            // 6. Parameterized DuckDB search (`filter_by_sql` -> binary `u32` `row_id` bitmask -> WebGPU)
-            const searchInput = page.locator('input[placeholder*="mixtral"]').first();
+            // 6. Parameterized DuckDB search (`filter_by_sql` -> binary `u32` `row_id` bitmask -> WebGPU + 7% ghost dim)
+            const searchInput = page.locator('input[placeholder*="gpt-4"]').first();
             await searchInput.fill('mixtral');
             await searchInput.press('Enter');
             await searchInput.blur();
@@ -326,7 +328,26 @@ test.describe('Step 3B — pydeepgraph AnyWidget + Marimo Reactive DuckDB kNN & 
             await expect(page.getByText(/Active DuckDB .* Bitmask Filter:/).first()).toBeVisible({
                 timeout: 15000,
             });
-            await expect(page.getByText(/matching nodes for/).first()).toBeVisible({
+            await expect(page.getByText(/matching (nodes|prompts) for/).first()).toBeVisible({
+                timeout: 15000,
+            });
+            await expect
+                .poll(
+                    async () =>
+                        await widgetRoot.evaluate(
+                            (el: any) =>
+                                Boolean(el.__dgPlot?.filterResources?.hasSlotBitmask) &&
+                                (el.__dgPlot?.filterResources?.lastUnselectedOpacity ?? 0) > 0.05
+                        ),
+                    { timeout: 10000 }
+                )
+                .toBe(true);
+
+            // 6b. 0-match query clears bitmask so canvas never blacks out
+            await searchInput.fill('nonexistent_query_zzz_999');
+            await searchInput.press('Enter');
+            await searchInput.blur();
+            await expect(page.getByText(/0 prompts matched/).first()).toBeVisible({
                 timeout: 15000,
             });
             await expect
@@ -337,7 +358,7 @@ test.describe('Step 3B — pydeepgraph AnyWidget + Marimo Reactive DuckDB kNN & 
                         ),
                     { timeout: 10000 }
                 )
-                .toBe(true);
+                .toBe(false);
 
             // 7. Toggle layout to `Tokens × Spatial Y Chart` on `lmsys_sample.arrowtiles` -> keeps points visible (`> 0` lit!)
             await searchInput.fill('');

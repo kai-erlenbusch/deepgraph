@@ -238,7 +238,7 @@ def build_canonical_edges_parquet(
                 node_cols = list(con.sql(f"SELECT * FROM {nodes_expr} LIMIT 0").columns)
                 if row_id_column not in node_cols:
                     q_nrid_syn = quote_sql_ident(row_id_column)
-                    if "file_row_number" not in node_cols:
+                    if all(c.lower() != "file_row_number" for c in node_cols):
                         nodes_expr = (
                             f"(SELECT CAST(file_row_number AS UBIGINT) AS {q_nrid_syn}, "
                             f"* EXCLUDE (file_row_number) "
@@ -280,11 +280,20 @@ def build_canonical_edges_parquet(
         if src_t.startswith("U") and dst_t.startswith("U"):
             id_sql_type = "UBIGINT"
         else:
-            min_rows = con.execute(
-                f"SELECT least(min(TRY_CAST({q_src} AS BIGINT)), min(TRY_CAST({q_dst} AS BIGINT))) "
+            probe_rows = con.execute(
+                f"SELECT "
+                f"least(min(TRY_CAST({q_src} AS BIGINT)), min(TRY_CAST({q_dst} AS BIGINT))), "
+                f"greatest(max(TRY_CAST({q_src} AS UBIGINT)), max(TRY_CAST({q_dst} AS UBIGINT))) "
                 f"FROM {raw_edges_expr}"
             ).fetchall()
-            has_neg = bool(min_rows and min_rows[0][0] is not None and int(min_rows[0][0]) < 0)
+            min_signed = probe_rows[0][0] if probe_rows else None
+            max_unsigned = probe_rows[0][1] if probe_rows else None
+            has_neg = min_signed is not None and int(min_signed) < 0
+            has_hi_u64 = max_unsigned is not None and int(max_unsigned) >= (1 << 63)
+            if has_neg and has_hi_u64:
+                raise ValueError(
+                    "Cannot mix negative signed int64 IDs and unsigned uint64 IDs >= 2^63 in a single sorted CSR edge table."
+                )
             id_sql_type = "BIGINT" if has_neg else "UBIGINT"
 
         chosen_inline_cols: list[str] = []
@@ -719,10 +728,18 @@ class DuckDbEdgeResolver:
             if str(rid_type_row).upper().startswith("U"):
                 self._id_sql_type = "UBIGINT"
             else:
-                min_rows = self._con.execute(
-                    f"SELECT min(TRY_CAST({q_rid} AS BIGINT)) FROM {nodes_src_expr}"
+                probe_rows = self._con.execute(
+                    f"SELECT min(TRY_CAST({q_rid} AS BIGINT)), max(TRY_CAST({q_rid} AS UBIGINT)) "
+                    f"FROM {nodes_src_expr}"
                 ).fetchall()
-                has_neg = bool(min_rows and min_rows[0][0] is not None and int(min_rows[0][0]) < 0)
+                min_signed = probe_rows[0][0] if probe_rows else None
+                max_unsigned = probe_rows[0][1] if probe_rows else None
+                has_neg = min_signed is not None and int(min_signed) < 0
+                has_hi_u64 = max_unsigned is not None and int(max_unsigned) >= (1 << 63)
+                if has_neg and has_hi_u64:
+                    raise ValueError(
+                        "Cannot mix negative signed int64 IDs and unsigned uint64 IDs >= 2^63 in node sidecar."
+                    )
                 self._id_sql_type = "BIGINT" if has_neg else "UBIGINT"
 
             extra_sel = (
@@ -843,13 +860,20 @@ class DuckDbEdgeResolver:
                 if src_t.startswith("U") and dst_t.startswith("U"):
                     self._id_sql_type = "UBIGINT"
                 else:
-                    min_rows = self._con.execute(
-                        f"SELECT least(min(TRY_CAST({q_src} AS BIGINT)), min(TRY_CAST({q_dst} AS BIGINT))) "
+                    probe_rows = self._con.execute(
+                        f"SELECT "
+                        f"least(min(TRY_CAST({q_src} AS BIGINT)), min(TRY_CAST({q_dst} AS BIGINT))), "
+                        f"greatest(max(TRY_CAST({q_src} AS UBIGINT)), max(TRY_CAST({q_dst} AS UBIGINT))) "
                         f"FROM {raw_edges_expr}"
                     ).fetchall()
-                    has_neg = bool(
-                        min_rows and min_rows[0][0] is not None and int(min_rows[0][0]) < 0
-                    )
+                    min_signed = probe_rows[0][0] if probe_rows else None
+                    max_unsigned = probe_rows[0][1] if probe_rows else None
+                    has_neg = min_signed is not None and int(min_signed) < 0
+                    has_hi_u64 = max_unsigned is not None and int(max_unsigned) >= (1 << 63)
+                    if has_neg and has_hi_u64:
+                        raise ValueError(
+                            "Cannot mix negative signed int64 IDs and unsigned uint64 IDs >= 2^63 in a single edge table."
+                        )
                     self._id_sql_type = "BIGINT" if has_neg else "UBIGINT"
 
             self._inline_attr_cols = inline_attr_cols

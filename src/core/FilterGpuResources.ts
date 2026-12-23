@@ -560,6 +560,7 @@ export interface PackFilterUniformParams {
     /** Active storage channel names `[colorCol, sizeCol, xOrExtra1Col, yOrExtra2Col]`. */
     boundChannelCols: [string, string, string, string];
     categories: Record<string, string[]>;
+    fallbackUnselectedOpacity?: number;
 }
 
 /**
@@ -583,10 +584,14 @@ export function packGlobalFilterUniforms(
     let catChannels = 0;
     let simplifiedLasso: [number, number][] | null = null;
 
-    const unselectedOpacity =
+    const rawUnselected =
         filter?.unselectedOpacity !== undefined && Number.isFinite(filter.unselectedOpacity)
-            ? Math.max(0.0, Math.min(1.0, filter.unselectedOpacity))
-            : 0.0;
+            ? filter.unselectedOpacity
+            : params.fallbackUnselectedOpacity !== undefined &&
+                Number.isFinite(params.fallbackUnselectedOpacity)
+              ? params.fallbackUnselectedOpacity
+              : 0.0;
+    const unselectedOpacity = Math.max(0.0, Math.min(1.0, rawUnselected));
 
     if (filter) {
         // 1. 2D Rectangle Brush in active data coordinates -> target camera-relative world bounds
@@ -1165,6 +1170,7 @@ export class FilterGpuResources {
     private nextExtraSliceIdx = 0;
 
     public currentFilter: DeepgraphFilter | null = null;
+    public baseUnselectedOpacity = 0.0;
     public hasSlotBitmask = false;
     public lastActiveFlags = 0;
     public lastUnselectedOpacity = 0.0;
@@ -1414,6 +1420,7 @@ export class FilterGpuResources {
             projCtx,
             boundChannelCols,
             categories: tileStore.categoricalDictionaries,
+            fallbackUnselectedOpacity: this.baseUnselectedOpacity,
         });
 
         this.lastActiveFlags = packed.activeFlags;

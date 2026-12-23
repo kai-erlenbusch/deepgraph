@@ -198,7 +198,17 @@ export class ViewerLayer implements DeepgraphPlot {
         this.syncCanvasCursor();
 
         if (options.filter) {
-            this.filterResources.currentFilter = cloneFilter(options.filter);
+            const cloned = cloneFilter(options.filter);
+            if (
+                cloned?.unselectedOpacity !== undefined &&
+                Number.isFinite(cloned.unselectedOpacity)
+            ) {
+                this.filterResources.baseUnselectedOpacity = Math.max(
+                    0,
+                    Math.min(1, cloned.unselectedOpacity)
+                );
+            }
+            this.filterResources.currentFilter = hasAnyFilterClause(cloned) ? cloned : null;
             this.filterResources.bumpNonGeoFilterRevision();
         }
         if (options.pinnedEdgeStyle) {
@@ -1936,8 +1946,22 @@ export class ViewerLayer implements DeepgraphPlot {
 
     public setFilter(filter: DeepgraphFilter | null): void {
         if (this.destroyed) return;
-        const cloned = cloneFilter(filter);
-        this.filterResources.currentFilter = hasAnyFilterClause(cloned) ? cloned : null;
+        if (filter === null) {
+            this.filterResources.baseUnselectedOpacity = 0;
+            this.filterResources.currentFilter = null;
+        } else {
+            const cloned = cloneFilter(filter);
+            if (
+                cloned?.unselectedOpacity !== undefined &&
+                Number.isFinite(cloned.unselectedOpacity)
+            ) {
+                this.filterResources.baseUnselectedOpacity = Math.max(
+                    0,
+                    Math.min(1, cloned.unselectedOpacity)
+                );
+            }
+            this.filterResources.currentFilter = hasAnyFilterClause(cloned) ? cloned : null;
+        }
         this.filterResources.bumpNonGeoFilterRevision();
         this.syncFilterExtraColumns();
         this.renderLoop.markDirty();

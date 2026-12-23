@@ -178,6 +178,7 @@ class SidecarStore:
         self._col_types: dict[str, str] = {}
         self._rid_is_unsigned: bool = False
         self.parquet_path: Path | None = None
+        self._parquet_registered: bool = False
         self._closed: bool = False
         try:
             self._register_source(source)
@@ -186,6 +187,7 @@ class SidecarStore:
             raise
         if self.parquet_path is not None:
             _register_open_parquet_path(self.parquet_path)
+            self._parquet_registered = True
 
     def _register_source(self, source: Any) -> None:
         if isinstance(source, (str, os.PathLike)):
@@ -215,7 +217,7 @@ class SidecarStore:
             q_rid = quote_sql_ident(self.row_id_column)
             if self.parquet_path is not None:
                 p = str(self.parquet_path).replace("'", "''")
-                if "file_row_number" not in self._columns:
+                if all(c.lower() != "file_row_number" for c in self._columns):
                     self._table_expr = (
                         f"(SELECT CAST(file_row_number AS UBIGINT) AS {q_rid}, "
                         f"* EXCLUDE (file_row_number) "
@@ -358,7 +360,8 @@ class SidecarStore:
             if self._closed:
                 return
             self._closed = True
-            pq_path = self.parquet_path
+            pq_path = self.parquet_path if self._parquet_registered else None
+            self._parquet_registered = False
             try:
                 self._con.close()
             except Exception:

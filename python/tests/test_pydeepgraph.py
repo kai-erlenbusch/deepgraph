@@ -1204,6 +1204,23 @@ def test_goldfish_v013_signed_dge1_bool_attrs_csr_collisions_and_deep_or(
         sends.clear()
         w.set_edges(mixed_specs)
         assert sends and sends[0][0]["type"] == "static_edges_bin"
+        # Verify mixed `-500` (`i==0`) AND `(1<<63)+777` (`i==1`) BOTH survive two's-complement `UBIGINT` DGE1 encoding!
+        import struct
+
+        dge1_mixed = b"".join(bytes(bufs[0]) for m, bufs in sends if m.get("dtype") == "dge1" and bufs)
+        assert struct.unpack_from("<Q", dge1_mixed, 32)[0] == ((-500) & 0xFFFFFFFFFFFFFFFF)
+        assert struct.unpack_from("<Q", dge1_mixed, 40)[0] == hi_u64
+
+        # Nullable `pa.Array` in `set_filtered_row_ids` drops nulls cleanly without float64 precision loss,
+        # and oversize `10**400` in `selection_clause` catches `OverflowError`
+        w.set_filtered_row_ids(pa.array([hi_u64, None], type=pa.uint64()))
+        w.selection_clause = {
+            "kind": "rect",
+            "xField": "x",
+            "yField": "y",
+            "rect": {"minX": 10**400, "maxX": 1.0, "minY": 0.0, "maxY": 1.0},
+        }
+        assert w.selection_sql == ""
 
         # Small `<= 256` JSON `EdgeSpec` list emits `dtype == 'supersede_json'`
         sends.clear()

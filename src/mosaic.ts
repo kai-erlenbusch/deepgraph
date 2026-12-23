@@ -542,7 +542,7 @@ class DeepgraphMosaicClientImpl
                         : {}),
                 };
             }
-            return null;
+            return this.unselectedOpacity > 0 ? { unselectedOpacity: this.unselectedOpacity } : null;
         }
 
         const merged: DeepgraphFilter = {

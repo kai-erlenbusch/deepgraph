@@ -297,16 +297,13 @@ def _encode_dge1_static_edges(
 
         lim_n = MAX_STATIC_EDGES + 1
 
-        id_sql_type = "UBIGINT"
-        if src_id_col and dst_id_col:
-            q_s_chk = quote_sql_ident(src_id_col)
-            q_d_chk = quote_sql_ident(dst_id_col)
-            min_rows = con.execute(
-                f"SELECT least(min(TRY_CAST({q_s_chk} AS BIGINT)), min(TRY_CAST({q_d_chk} AS BIGINT))) "
-                f"FROM (SELECT * FROM {raw_expr} LIMIT {lim_n}) _dg_chk"
-            ).fetchall()
-            if min_rows and min_rows[0][0] is not None and int(min_rows[0][0]) < 0:
-                id_sql_type = "BIGINT"
+        def _sql_twos_comp_u64(col_expr: str) -> str:
+            return (
+                f"COALESCE("
+                f"TRY_CAST({col_expr} AS UBIGINT), "
+                f"TRY_CAST(CAST(TRY_CAST({col_expr} AS BIGINT) AS HUGEINT) + 18446744073709551616::HUGEINT AS UBIGINT)"
+                f")"
+            )
 
         if not has_xy:
             if sidecar is None or src_id_col is None or dst_id_col is None:
@@ -368,18 +365,23 @@ def _encode_dge1_static_edges(
                 inline_parts.append(f"t.{qhc} AS {quote_sql_ident('dst_' + hc)}")
             inline_sql = (", " + ", ".join(inline_parts)) if inline_parts else ""
 
+            e_src_u64 = _sql_twos_comp_u64(f"e.{q_s}")
+            e_dst_u64 = _sql_twos_comp_u64(f"e.{q_d}")
+            s_rid_u64 = _sql_twos_comp_u64(f"s.{q_nrid}")
+            t_rid_u64 = _sql_twos_comp_u64(f"t.{q_nrid}")
+
             sql = (
                 f"SELECT "
-                f"TRY_CAST(e.{q_s} AS {id_sql_type}) AS _dg_src_id, "
-                f"TRY_CAST(e.{q_d} AS {id_sql_type}) AS _dg_dst_id, "
+                f"{e_src_u64} AS _dg_src_id, "
+                f"{e_dst_u64} AS _dg_dst_id, "
                 f"CAST(s.{qx} AS DOUBLE) AS _dg_sx, "
                 f"CAST(s.{qy} AS DOUBLE) AS _dg_sy, "
                 f"CAST(t.{qx} AS DOUBLE) AS _dg_tx, "
                 f"CAST(t.{qy} AS DOUBLE) AS _dg_ty, "
                 f"{w_sel}, {curv_sel}, {color_sel}, {dir_sel}{inline_sql} "
                 f"FROM (SELECT * FROM {raw_expr} LIMIT {lim_n}) e "
-                f"JOIN {nodes_expr} s ON TRY_CAST(s.{q_nrid} AS {id_sql_type}) = TRY_CAST(e.{q_s} AS {id_sql_type}) "
-                f"JOIN {nodes_expr} t ON TRY_CAST(t.{q_nrid} AS {id_sql_type}) = TRY_CAST(e.{q_d} AS {id_sql_type})"
+                f"JOIN {nodes_expr} s ON {s_rid_u64} = {e_src_u64} "
+                f"JOIN {nodes_expr} t ON {t_rid_u64} = {e_dst_u64}"
             )
             tbl = _to_arrow_table(con.sql(sql))
         else:
@@ -388,14 +390,14 @@ def _encode_dge1_static_edges(
             tx_c = "tx" if use_short_xy else "target_x"
             ty_c = "ty" if use_short_xy else "target_y"
             s_id_sel = (
-                f"TRY_CAST({quote_sql_ident(src_id_col)} AS {id_sql_type}) AS _dg_src_id"
+                f"{_sql_twos_comp_u64(quote_sql_ident(src_id_col))} AS _dg_src_id"
                 if src_id_col
-                else f"NULL::{id_sql_type} AS _dg_src_id"
+                else "NULL::UBIGINT AS _dg_src_id"
             )
             d_id_sel = (
-                f"TRY_CAST({quote_sql_ident(dst_id_col)} AS {id_sql_type}) AS _dg_dst_id"
+                f"{_sql_twos_comp_u64(quote_sql_ident(dst_id_col))} AS _dg_dst_id"
                 if dst_id_col
-                else f"NULL::{id_sql_type} AS _dg_dst_id"
+                else "NULL::UBIGINT AS _dg_dst_id"
             )
             w_sel = (
                 f"TRY_CAST({quote_sql_ident('weight')} AS DOUBLE) AS weight"
@@ -894,7 +896,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
                 x1 = float(rect["maxX"])
                 y0 = float(rect["minY"])
                 y1 = float(rect["maxY"])
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 return ""
             if not all(math.isfinite(v) for v in (x0, x1, y0, y1)):
                 return ""
@@ -911,7 +913,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
                 return ""
             try:
                 sql = build_lasso_sql(x_col, y_col, pts, 64)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return ""
             return "" if sql == "FALSE" else sql
 
@@ -1250,7 +1252,13 @@ class DeepgraphWidget(anywidget.AnyWidget):
         unselected_opacity: float = 0.0,
     ) -> None:
         """Applies a zero-SQL GPU uniform cross-filter (`Path A`). Pass all `None` to clear."""
-        if rect is None and lasso is None and not ranges and not categories:
+        if (
+            rect is None
+            and lasso is None
+            and not ranges
+            and not categories
+            and unselected_opacity <= 0.0
+        ):
             self.filter_spec = None
             return
         spec: dict[str, Any] = {}
@@ -1268,11 +1276,10 @@ class DeepgraphWidget(anywidget.AnyWidget):
 
     def set_filtered_row_ids(self, ids: Any | None) -> None:
         """Streams a binary `u32`/`u64` `row_id` visibility filter (`<= 512 KiB` chunks) to WebGPU."""
-        self._filter_seq += 1
-        seq = self._filter_seq
         if ids is None:
+            self._filter_seq += 1
             self._latest_row_filter = None
-            self.send({"type": "rowid_filter_bin", "filterSeq": seq, "dtype": "clear"})
+            self.send({"type": "rowid_filter_bin", "filterSeq": self._filter_seq, "dtype": "clear"})
             return
 
         if isinstance(ids, np.ndarray):
@@ -1281,17 +1288,25 @@ class DeepgraphWidget(anywidget.AnyWidget):
             else:
                 arr_u64 = np.asarray(ids, dtype=np.uint64)
         elif isinstance(ids, (pa.Array, pa.ChunkedArray)):
-            if pa.types.is_signed_integer(ids.type):
+            clean_ids = ids.drop_null()
+            if pa.types.is_signed_integer(clean_ids.type):
                 arr_u64 = np.asarray(
-                    ids.to_numpy(zero_copy_only=False), dtype=np.int64
+                    clean_ids.to_numpy(zero_copy_only=False), dtype=np.int64
                 ).view(np.uint64)
             else:
                 arr_u64 = np.asarray(
-                    pa.compute.cast(ids, pa.uint64()).to_numpy(zero_copy_only=False),
+                    pa.compute.cast(clean_ids, pa.uint64()).to_numpy(zero_copy_only=False),
                     dtype=np.uint64,
                 )
         else:
-            items = [int(v) & 0xFFFFFFFFFFFFFFFF for v in ids]
+            items: list[int] = []
+            for v in ids:
+                if v is None or isinstance(v, bool):
+                    continue
+                iv = int(v)
+                if iv < -(1 << 63) or iv >= (1 << 64):
+                    raise ValueError(f"row_id out of 64-bit bounds: {iv}")
+                items.append(iv & 0xFFFFFFFFFFFFFFFF)
             arr_u64 = np.array(items, dtype=np.uint64)
 
         if self.max_filtered_row_ids > 0 and arr_u64.size > self.max_filtered_row_ids:
@@ -1299,6 +1314,9 @@ class DeepgraphWidget(anywidget.AnyWidget):
                 f"set_filtered_row_ids count ({arr_u64.size:,}) exceeds max_filtered_row_ids "
                 f"({self.max_filtered_row_ids:,}); narrow the filter or use set_filter() GPU Path A."
             )
+
+        self._filter_seq += 1
+        seq = self._filter_seq
 
         if arr_u64.size == 0:
             self._latest_row_filter = (seq, "u32", b"")

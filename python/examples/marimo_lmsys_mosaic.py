@@ -165,7 +165,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
 
     def _load_or_build_lmsys_graph_assets(
         archive_path: Path,
-    ) -> tuple[Path, Path, Path | None, int, float, float, bool, bool]:
+    ) -> tuple[Path, Path, Path | None, int, float, float, bool, bool, bool, bool]:
         st = archive_path.stat()
         with arrowtiles.ArrowTilesReader(archive_path) as reader:
             meta = reader.metadata()
@@ -186,6 +186,8 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
             tile_cols = set(sample_tile.schema.names) if sample_tile is not None else set()
             has_ncvis_tiles = {"x_ncvis", "y_ncvis"}.issubset(tile_cols)
             has_turn_tiles = "turn" in tile_cols
+            has_clusters_28 = "clusters_28" in tile_cols
+            has_role_tiles = "role" in tile_cols
             validated_pq = _discover_validated_lmsys_parquet(total_rows, sample_tile)
 
             pq_sig = "tiles_only"
@@ -193,18 +195,20 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                 pst = validated_pq.stat()
                 pq_sig = f"{validated_pq.name}:{pst.st_size}:{pst.st_mtime_ns}"
 
-            _lmsys_graph_cache_tag = "horizon1_csr_v3"
-            cache_key = hashlib.sha256(
-                f"{archive_path.name}:{st.st_size}:{st.st_mtime_ns}:{pq_sig}:{_lmsys_graph_cache_tag}".encode()
+            nodes_cache_key = hashlib.sha256(
+                f"{archive_path.name}:{st.st_size}:{st.st_mtime_ns}:{pq_sig}:horizon1_csr_v3".encode()
+            ).hexdigest()[:20]
+            edges_cache_key = hashlib.sha256(
+                f"{archive_path.name}:{st.st_size}:{st.st_mtime_ns}:{pq_sig}:horizon1_conv_v4".encode()
             ).hexdigest()[:20]
             cdir = get_cache_dir()
-            nodes_pq = cdir / f"lmsys_nodes_{cache_key}.parquet"
-            edges_pq = cdir / f"lmsys_edges_{cache_key}.parquet"
-            tears_pq = cdir / f"lmsys_tears_{cache_key}.parquet"
+            nodes_pq = cdir / f"lmsys_nodes_{nodes_cache_key}.parquet"
+            edges_pq = cdir / f"lmsys_edges_{edges_cache_key}.parquet"
+            tears_pq = cdir / f"lmsys_tears_{nodes_cache_key}.parquet"
 
             if not nodes_pq.is_file():
-                tmp_nodes = cdir / f"lmsys_nodes_{cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
-                raw_tmp = cdir / f"lmsys_raw_{cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
+                tmp_nodes = cdir / f"lmsys_nodes_{nodes_cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
+                raw_tmp = cdir / f"lmsys_raw_{nodes_cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
                 writer: pq.ParquetWriter | None = None
                 try:
                     if validated_pq is not None:
@@ -380,12 +384,25 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
         node_schema = set(pq.read_schema(nodes_pq).names)
         has_ncvis = has_ncvis_tiles and {"x_ncvis", "y_ncvis"}.issubset(node_schema)
         has_turn = has_turn_tiles and "turn" in node_schema
+        has_conv_flag = False
+        if "conversation_id" in node_schema:
+            con_chk = duckdb.connect(":memory:")
+            try:
+                n_esc_chk = str(nodes_pq).replace("'", "''")
+                c_rows = con_chk.execute(
+                    f"SELECT count(conversation_id) FROM (SELECT conversation_id FROM read_parquet('{n_esc_chk}') LIMIT 256)"
+                ).fetchall()
+                has_conv_flag = bool(c_rows and int(c_rows[0][0] or 0) > 0)
+            finally:
+                con_chk.close()
 
-        # Build out-of-core Parquet CSR (`lmsys_edges_<key>.parquet`) + static manifold-tear bridges
-        if not edges_pq.is_file() or (has_ncvis and not tears_pq.is_file()):
-            raw_edges_tmp = cdir / f"lmsys_raw_edges_{cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
-            tmp_edges = cdir / f"lmsys_edges_{cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
-            tmp_tears = cdir / f"lmsys_tears_{cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
+        # Build out-of-core Parquet CSR (`lmsys_edges_<key>.parquet`) + optional manifold-tear diagnostic bridges
+        need_edges = not edges_pq.is_file()
+        need_tears = has_ncvis and not tears_pq.is_file()
+        if need_edges or need_tears:
+            raw_edges_tmp = cdir / f"lmsys_raw_edges_{edges_cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
+            tmp_edges = cdir / f"lmsys_edges_{edges_cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
+            tmp_tears = cdir / f"lmsys_tears_{nodes_cache_key}_{uuid.uuid4().hex[:8]}.tmp.parquet"
             n_esc = str(nodes_pq).replace("'", "''")
             re_esc = str(raw_edges_tmp).replace("'", "''")
             tt_esc = str(tmp_tears).replace("'", "''")
@@ -394,13 +411,12 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                 try:
                     con.execute("SET parquet_metadata_cache = true;")
                     con.execute(_MORTON_MACROS_SQL)
-                    if has_ncvis:
+                    if need_tears:
                         b_rows = con.execute(
                             f"""
                             SELECT
                                 min(x), max(x), min(y), max(y),
-                                min(x_ncvis), max(x_ncvis), min(y_ncvis), max(y_ncvis),
-                                count(conversation_id)
+                                min(x_ncvis), max(x_ncvis), min(y_ncvis), max(y_ncvis)
                             FROM read_parquet('{n_esc}')
                             """
                         ).fetchall()
@@ -417,7 +433,6 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                             float(b_row[6]),
                             float(b_row[7]),
                         )
-                        has_conv = int(b_row[8] or 0) > 0
                         sx_s = max(1e-6, max_x - min_x)
                         sy_s = max(1e-6, max_y - min_y)
                         nx_s = max(1e-6, max_nx - min_nx)
@@ -428,8 +443,6 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                             CREATE TEMP TABLE _dg_coords AS
                             SELECT
                                 row_id,
-                                conversation_id,
-                                turn,
                                 (x - {min_x}) / {sx_s} AS ux,
                                 (y - {min_y}) / {sy_s} AS uy,
                                 (x_ncvis - {min_nx}) / {nx_s} AS nx,
@@ -542,9 +555,6 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                             """
                         )
 
-                        # Symmetric 50/50 split (1,750 NCVis-local / UMAP-distant + 1,750 UMAP-local / NCVis-distant)
-                        # so long cross-cluster bridges are immediately visible on default UMAP 1x view AND morph
-                        # symmetrically during the 2-second NCVis transition!
                         con.execute(
                             f"""
                             COPY (
@@ -591,162 +601,138 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                         )
                         tmp_tears.replace(tears_pq)
 
-                        conv_union = (
-                            f"""
-                            SELECT
-                                row_id AS source_row_id,
-                                LEAD(row_id) OVER (PARTITION BY conversation_id ORDER BY turn ASC, row_id ASC) AS target_row_id,
-                                1.0::DOUBLE AS weight,
-                                TRUE AS directed,
-                                {int(0x38BDF8)}::UINTEGER AS color_hex
-                            FROM _dg_coords
-                            WHERE conversation_id IS NOT NULL
-                            UNION ALL
-                            SELECT
-                                row_id AS source_row_id,
-                                LAG(row_id) OVER (PARTITION BY conversation_id ORDER BY turn ASC, row_id ASC) AS target_row_id,
-                                0.95::DOUBLE AS weight,
-                                TRUE AS directed,
-                                {int(0xFBBF24)}::UINTEGER AS color_hex
-                            FROM _dg_coords
-                            WHERE conversation_id IS NOT NULL
-                            UNION ALL
-                            """
-                            if has_conv
-                            else ""
-                        )
+                    if need_edges:
+                        if has_conv_flag:
+                            # Genuine multi-turn dialogue links within each `conversation_id` (zero dummy Z-order dots!)
+                            con.execute(
+                                f"""
+                                COPY (
+                                    WITH conv_steps AS (
+                                        SELECT
+                                            row_id,
+                                            conversation_id,
+                                            row_number() OVER (PARTITION BY conversation_id ORDER BY row_id ASC) AS msg_idx
+                                        FROM read_parquet('{n_esc}')
+                                        WHERE conversation_id IS NOT NULL
+                                    ),
+                                    capped AS (
+                                        SELECT row_id, conversation_id, msg_idx
+                                        FROM conv_steps
+                                        WHERE msg_idx <= 24
+                                    )
+                                    SELECT
+                                        a.row_id AS source_row_id,
+                                        b.row_id AS target_row_id,
+                                        greatest(0.5, 1.0 - 0.03 * abs(CAST(b.msg_idx AS DOUBLE) - CAST(a.msg_idx AS DOUBLE))) AS weight,
+                                        TRUE AS directed,
+                                        CASE WHEN b.msg_idx > a.msg_idx
+                                             THEN {int(0x38BDF8)}::UINTEGER
+                                             ELSE {int(0xFBBF24)}::UINTEGER
+                                        END AS color_hex
+                                    FROM capped a
+                                    JOIN capped b
+                                      ON a.conversation_id = b.conversation_id
+                                     AND a.row_id <> b.row_id
+                                ) TO '{re_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)
+                                """
+                            )
+                        else:
+                            b_rows = con.execute(
+                                f"SELECT min(x), max(x), min(y), max(y) FROM read_parquet('{n_esc}')"
+                            ).fetchall()
+                            b_row = b_rows[0]
+                            min_x, max_x, min_y, max_y = (
+                                float(b_row[0]),
+                                float(b_row[1]),
+                                float(b_row[2]),
+                                float(b_row[3]),
+                            )
+                            sx_s = max(1e-6, max_x - min_x)
+                            sy_s = max(1e-6, max_y - min_y)
 
-                        con.execute(
-                            f"""
-                            COPY (
-                                WITH local_m AS (
+                            con.execute(
+                                f"""
+                                COPY (
+                                    WITH mc AS (
+                                        SELECT
+                                            row_id,
+                                            _dg_morton2d(
+                                                65535.0 * (x - {min_x}) / {sx_s},
+                                                65535.0 * (y - {min_y}) / {sy_s}
+                                            ) AS m1,
+                                            _dg_morton2d(
+                                                128.0 + 65279.0 * (x - {min_x}) / {sx_s},
+                                                128.0 + 65279.0 * (y - {min_y}) / {sy_s}
+                                            ) AS m2
+                                        FROM read_parquet('{n_esc}')
+                                    ),
+                                    w AS (
+                                        SELECT
+                                            row_id AS u,
+                                            LEAD(row_id, 1) OVER (ORDER BY m1 ASC, row_id ASC) AS a1,
+                                            LEAD(row_id, 2) OVER (ORDER BY m1 ASC, row_id ASC) AS a2,
+                                            LAG(row_id, 1) OVER (ORDER BY m1 ASC, row_id ASC) AS a3,
+                                            LAG(row_id, 2) OVER (ORDER BY m1 ASC, row_id ASC) AS a4,
+                                            LEAD(row_id, 1) OVER (ORDER BY m2 ASC, row_id ASC) AS b1,
+                                            LAG(row_id, 1) OVER (ORDER BY m2 ASC, row_id ASC) AS b2
+                                        FROM mc
+                                    ),
+                                    u_all AS (
+                                        SELECT u AS source_row_id, a1 AS target_row_id, 0.94::DOUBLE AS weight, TRUE AS directed, {int(0x38BDF8)}::UINTEGER AS color_hex FROM w WHERE a1 IS NOT NULL
+                                        UNION ALL
+                                        SELECT u AS source_row_id, a3 AS target_row_id, 0.91::DOUBLE AS weight, TRUE AS directed, {int(0x38BDF8)}::UINTEGER AS color_hex FROM w WHERE a3 IS NOT NULL
+                                        UNION ALL
+                                        SELECT u AS source_row_id, b1 AS target_row_id, 0.88::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE b1 IS NOT NULL
+                                        UNION ALL
+                                        SELECT u AS source_row_id, b2 AS target_row_id, 0.85::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE b2 IS NOT NULL
+                                        UNION ALL
+                                        SELECT u AS source_row_id, a2 AS target_row_id, 0.80::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE a2 IS NOT NULL
+                                        UNION ALL
+                                        SELECT u AS source_row_id, a4 AS target_row_id, 0.77::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE a4 IS NOT NULL
+                                    )
                                     SELECT
-                                        row_id AS u,
-                                        LEAD(row_id, 1) OVER (ORDER BY um1 ASC, row_id ASC) AS v1,
-                                        LAG(row_id, 1) OVER (ORDER BY um1 ASC, row_id ASC) AS p1
-                                    FROM _dg_coords
-                                ),
-                                all_e AS (
-                                    {conv_union}
-                                    SELECT u AS source_row_id, v AS target_row_id, least(0.93, score) AS weight, FALSE AS directed, {int(0xF472B6)}::UINTEGER AS color_hex FROM _dg_tears_ncvis_local
-                                    UNION ALL
-                                    SELECT v AS source_row_id, u AS target_row_id, least(0.93, score) AS weight, FALSE AS directed, {int(0xF472B6)}::UINTEGER AS color_hex FROM _dg_tears_ncvis_local
-                                    UNION ALL
-                                    SELECT u AS source_row_id, v AS target_row_id, least(0.92, score) AS weight, FALSE AS directed, {int(0xC084FC)}::UINTEGER AS color_hex FROM _dg_tears_umap_local
-                                    UNION ALL
-                                    SELECT v AS source_row_id, u AS target_row_id, least(0.92, score) AS weight, FALSE AS directed, {int(0xC084FC)}::UINTEGER AS color_hex FROM _dg_tears_umap_local
-                                    UNION ALL
-                                    SELECT u AS source_row_id, v1 AS target_row_id, 0.78::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM local_m WHERE v1 IS NOT NULL
-                                    UNION ALL
-                                    SELECT u AS source_row_id, p1 AS target_row_id, 0.76::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM local_m WHERE p1 IS NOT NULL
-                                )
-                                SELECT
-                                    source_row_id,
-                                    target_row_id,
-                                    max(weight) AS weight,
-                                    bool_or(directed) AS directed,
-                                    arg_max(color_hex, weight) AS color_hex
-                                FROM all_e
-                                WHERE target_row_id IS NOT NULL AND source_row_id <> target_row_id
-                                GROUP BY source_row_id, target_row_id
-                            ) TO '{re_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)
-                            """
-                        )
-                    else:
-                        b_rows = con.execute(
-                            f"SELECT min(x), max(x), min(y), max(y) FROM read_parquet('{n_esc}')"
-                        ).fetchall()
-                        b_row = b_rows[0]
-                        min_x, max_x, min_y, max_y = (
-                            float(b_row[0]),
-                            float(b_row[1]),
-                            float(b_row[2]),
-                            float(b_row[3]),
-                        )
-                        sx_s = max(1e-6, max_x - min_x)
-                        sy_s = max(1e-6, max_y - min_y)
-
-                        con.execute(
-                            f"""
-                            COPY (
-                                WITH mc AS (
-                                    SELECT
-                                        row_id,
-                                        _dg_morton2d(
-                                            65535.0 * (x - {min_x}) / {sx_s},
-                                            65535.0 * (y - {min_y}) / {sy_s}
-                                        ) AS m1,
-                                        _dg_morton2d(
-                                            128.0 + 65279.0 * (x - {min_x}) / {sx_s},
-                                            128.0 + 65279.0 * (y - {min_y}) / {sy_s}
-                                        ) AS m2
-                                    FROM read_parquet('{n_esc}')
-                                ),
-                                w AS (
-                                    SELECT
-                                        row_id AS u,
-                                        LEAD(row_id, 1) OVER (ORDER BY m1 ASC, row_id ASC) AS a1,
-                                        LEAD(row_id, 2) OVER (ORDER BY m1 ASC, row_id ASC) AS a2,
-                                        LAG(row_id, 1) OVER (ORDER BY m1 ASC, row_id ASC) AS a3,
-                                        LAG(row_id, 2) OVER (ORDER BY m1 ASC, row_id ASC) AS a4,
-                                        LEAD(row_id, 1) OVER (ORDER BY m2 ASC, row_id ASC) AS b1,
-                                        LAG(row_id, 1) OVER (ORDER BY m2 ASC, row_id ASC) AS b2
-                                    FROM mc
-                                ),
-                                u_all AS (
-                                    SELECT u AS source_row_id, a1 AS target_row_id, 0.94::DOUBLE AS weight, TRUE AS directed, {int(0x38BDF8)}::UINTEGER AS color_hex FROM w WHERE a1 IS NOT NULL
-                                    UNION ALL
-                                    SELECT u AS source_row_id, a3 AS target_row_id, 0.91::DOUBLE AS weight, TRUE AS directed, {int(0x38BDF8)}::UINTEGER AS color_hex FROM w WHERE a3 IS NOT NULL
-                                    UNION ALL
-                                    SELECT u AS source_row_id, b1 AS target_row_id, 0.88::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE b1 IS NOT NULL
-                                    UNION ALL
-                                    SELECT u AS source_row_id, b2 AS target_row_id, 0.85::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE b2 IS NOT NULL
-                                    UNION ALL
-                                    SELECT u AS source_row_id, a2 AS target_row_id, 0.80::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE a2 IS NOT NULL
-                                    UNION ALL
-                                    SELECT u AS source_row_id, a4 AS target_row_id, 0.77::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE a4 IS NOT NULL
-                                )
-                                SELECT
-                                    source_row_id,
-                                    target_row_id,
-                                    max(weight) AS weight,
-                                    bool_or(directed) AS directed,
-                                    arg_max(color_hex, weight) AS color_hex
-                                FROM u_all
-                                WHERE target_row_id IS NOT NULL AND source_row_id <> target_row_id
-                                GROUP BY source_row_id, target_row_id
-                            ) TO '{re_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)
-                            """
-                        )
+                                        source_row_id,
+                                        target_row_id,
+                                        max(weight) AS weight,
+                                        bool_or(directed) AS directed,
+                                        arg_max(color_hex, weight) AS color_hex
+                                    FROM u_all
+                                    WHERE target_row_id IS NOT NULL AND source_row_id <> target_row_id
+                                    GROUP BY source_row_id, target_row_id
+                                ) TO '{re_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)
+                                """
+                            )
                 finally:
                     con.close()
 
-                inline_cols = [
-                    c
-                    for c in (
-                        "x_ncvis",
-                        "y_ncvis",
-                        "model",
-                        "num_of_tokens",
-                        "turn",
-                        "language",
-                        "role",
+                if need_edges:
+                    inline_cols = [
+                        c
+                        for c in (
+                            "x_ncvis",
+                            "y_ncvis",
+                            "model",
+                            "num_of_tokens",
+                            "turn",
+                            "language",
+                            "role",
+                            "topic_cluster",
+                        )
+                        if c in node_schema
+                    ]
+                    dg.build_canonical_edges_parquet(
+                        raw_edges_tmp,
+                        tmp_edges,
+                        nodes=nodes_pq,
+                        x_column="x",
+                        y_column="y",
+                        row_id_column="row_id",
+                        directed_col="directed",
+                        color_col="color_hex",
+                        inline_node_cols=inline_cols,
+                        row_group_size=8_192,
                     )
-                    if c in node_schema
-                ]
-                dg.build_canonical_edges_parquet(
-                    raw_edges_tmp,
-                    tmp_edges,
-                    nodes=nodes_pq,
-                    x_column="x",
-                    y_column="y",
-                    row_id_column="row_id",
-                    directed_col="directed",
-                    color_col="color_hex",
-                    inline_node_cols=inline_cols,
-                    row_group_size=8_192,
-                )
-                tmp_edges.replace(edges_pq)
+                    tmp_edges.replace(edges_pq)
             finally:
                 raw_edges_tmp.unlink(missing_ok=True)
                 tmp_edges.unlink(missing_ok=True)
@@ -776,6 +762,8 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
             ncvis_span,
             has_ncvis,
             has_turn,
+            has_clusters_28,
+            has_conv_flag,
         )
 
     lmsys_archive = _discover_lmsys_archive()
@@ -788,11 +776,15 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
         ncvis_span,
         has_ncvis,
         has_turn,
+        has_clusters_28,
+        has_conv,
     ) = _load_or_build_lmsys_graph_assets(lmsys_archive)
     transport_pref = os.environ.get("PYDEEPGRAPH_TRANSPORT", "auto")
     power_pref = os.environ.get("PYDEEPGRAPH_POWER_PREFERENCE", "high-performance")
     return (
         archive_span,
+        has_clusters_28,
+        has_conv,
         has_ncvis,
         has_turn,
         indexed_nodes,
@@ -810,6 +802,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
 def _(
     archive_span,
     dg,
+    has_clusters_28,
     has_ncvis,
     has_turn,
     lmsys_archive,
@@ -821,48 +814,63 @@ def _(
     power_pref,
     transport_pref,
 ):
-    scatter = mo.ui.anywidget(
-        dg.plot(
-            lmsys_archive,
-            x="x",
-            y="y",
-            color={"field": "model", "scale": "viridis"},
-            size={"field": "num_of_tokens"},
-            sidecar=lmsys_nodes_pq,
-            edges=lmsys_edges_pq,
-            static_edges=lmsys_tears_pq,
-            edge_style={
-                "width": [1.0, 2.5],
-                "curvature": 0.22,
-                "opacity": 0.55 if lmsys_tears_pq is not None else 0.88,
-                "animatePulse": True,
-            },
-            pinned_edge_style={
-                "width": [1.5, 3.2],
-                "curvature": 0.22,
-                "colorHex": 0xFBBF24,
-                "opacity": 0.94,
-                "animatePulse": True,
-            },
-            resolve_edges_on_hover=True,
-            max_ego_neighbors=10,
-            transport=transport_pref,
-            power_preference=power_pref,
-            height=560,
-        )
+    _color_specs = (
+        {
+            "clusters": {"field": "clusters_28", "scale": "turbo"},
+            "model": {"field": "model", "scale": "viridis"},
+            "role": {"field": "role", "scale": "viridis"},
+            "tokens": {"field": "num_of_tokens", "scale": "magma"},
+        }
+        if has_clusters_28
+        else {
+            "model": {"field": "model", "scale": "viridis"},
+            "tokens": {"field": "num_of_tokens", "scale": "magma"},
+        }
     )
+    _default_color_key = "clusters" if has_clusters_28 else "model"
+    _active_state = {"mode": "umap", "color": _default_color_key}
 
-    _active_layout = {"mode": "umap"}
+    _plot_widget = dg.plot(
+        lmsys_archive,
+        x="x",
+        y="y",
+        color=_color_specs[_default_color_key],
+        size={"field": "num_of_tokens"},
+        sidecar=lmsys_nodes_pq,
+        edges=lmsys_edges_pq,
+        static_edges=None,
+        edge_style={
+            "width": [1.0, 2.4],
+            "curvature": 0.22,
+            "opacity": 0.85,
+            "animatePulse": True,
+        },
+        pinned_edge_style={
+            "width": [1.5, 3.2],
+            "curvature": 0.22,
+            "colorHex": 0xFBBF24,
+            "opacity": 0.94,
+            "animatePulse": True,
+        },
+        resolve_edges_on_hover=True,
+        max_ego_neighbors=24,
+        transport=transport_pref,
+        power_preference=power_pref,
+        height=580,
+    )
+    # Keep non-matching background visible as a subtle 7% ghost map during search / brush / lasso
+    _plot_widget.set_filter(unselected_opacity=0.07)
+    scatter = mo.ui.anywidget(_plot_widget)
 
-    def _on_layout_change(mode: str) -> None:
-        _active_layout["mode"] = mode
-        scatter.widget.clear_selection()
+    def _apply_active_encoding(reset_camera: bool) -> None:
+        mode = _active_state["mode"]
+        col_cfg = _color_specs[_active_state["color"]]
         if mode == "ncvis":
             scatter.widget.set_encoding(
                 {
                     "x": {"field": "x_ncvis", "transform": "linear"},
                     "y": {"field": "y_ncvis", "transform": "linear"},
-                    "color": {"field": "model", "scale": "viridis"},
+                    "color": col_cfg,
                     "size": {"field": "num_of_tokens"},
                 }
             )
@@ -871,7 +879,7 @@ def _(
                 {
                     "x": {"field": "num_of_tokens", "transform": "linear"},
                     "y": {"field": "turn", "transform": "linear"} if has_turn else None,
-                    "color": {"field": "model", "scale": "viridis"},
+                    "color": col_cfg,
                     "size": {"field": "num_of_tokens"},
                 }
             )
@@ -880,16 +888,31 @@ def _(
                 {
                     "x": None,
                     "y": None,
-                    "color": {"field": "model", "scale": "viridis"},
+                    "color": col_cfg,
                     "size": {"field": "num_of_tokens"},
                 }
             )
-        scatter.widget.fit_view()
+        if reset_camera:
+            scatter.widget.fit_view()
+
+    def _on_layout_change(mode: str) -> None:
+        _active_state["mode"] = mode
+        scatter.widget.clear_selection()
+        _apply_active_encoding(reset_camera=True)
+
+    def _on_color_change(ckey: str) -> None:
+        _active_state["color"] = ckey
+        _apply_active_encoding(reset_camera=False)
 
     def _on_tears_toggle(enabled: bool) -> None:
         if lmsys_tears_pq is None:
             return
-        scatter.widget.set_edges(lmsys_tears_pq if enabled else [])
+        scatter.widget.set_edges(
+            lmsys_tears_pq if enabled else [],
+            style={"width": [0.8, 1.8], "curvature": 0.22, "opacity": 0.35, "animatePulse": False}
+            if enabled
+            else None,
+        )
 
     layout_options = (
         {
@@ -906,14 +929,36 @@ def _(
     layout_radio = mo.ui.radio(
         options=layout_options,
         value=next(iter(layout_options.keys())),
-        label="Embedding / Axis Layout:",
+        label="Layout:",
         inline=True,
         on_change=_on_layout_change,
     )
+
+    color_options = (
+        {
+            "28 Topic Clusters": "clusters",
+            "Model (25 LLMs)": "model",
+            "Role (User / Assistant)": "role",
+            "Token Length": "tokens",
+        }
+        if has_clusters_28
+        else {
+            "Model": "model",
+            "Token Length": "tokens",
+        }
+    )
+    color_radio = mo.ui.radio(
+        options=color_options,
+        value=next(iter(color_options.keys())),
+        label="Color By:",
+        inline=True,
+        on_change=_on_color_change,
+    )
+
     tears_checkbox = (
         mo.ui.checkbox(
-            value=True,
-            label="Show 3,500 UMAP↔NCVis Manifold-Tear Bridges (`DGE1` Static Layer)",
+            value=False,
+            label="Overlay UMAP↔NCVis Projection Tears (Diagnostic)",
             on_change=_on_tears_toggle,
         )
         if lmsys_tears_pq is not None
@@ -924,7 +969,7 @@ def _(
         clicked = scatter.widget.clicked_row
         if not clicked:
             return
-        mode = _active_layout["mode"]
+        mode = _active_state["mode"]
         cx = float(clicked.get("dataX", 0.0))
         cy = float(clicked.get("dataY", 0.0))
         nbrs = scatter.widget.query_clicked_neighbors()
@@ -960,14 +1005,19 @@ def _(
     def _on_reset_view(_: object) -> None:
         scatter.widget.fit_view()
 
+    _search_placeholder = (
+        "e.g. vicuna, claude, gpt-4, llama-2, koala, python, sql..."
+        if has_ncvis
+        else "e.g. gpt-4, claude, llama-3, mixtral..."
+    )
     sql_search = mo.ui.text(
         value="",
-        placeholder="e.g. mixtral, llama, english, tokens=4...",
-        label="DuckDB Sidecar Filter (`record_summary ILIKE`):",
+        placeholder=_search_placeholder,
+        label="Search Prompts & Models (`record_summary ILIKE`):",
         full_width=True,
     )
     zoom_ego_btn = mo.ui.button(
-        label="Zoom to Clicked Ego-Neighborhood",
+        label="Zoom to Conversation / Neighbors",
         kind="neutral",
         on_click=_on_zoom_ego,
     )
@@ -977,6 +1027,7 @@ def _(
         on_click=_on_reset_view,
     )
     return (
+        color_radio,
         layout_radio,
         reset_view_btn,
         scatter,
@@ -987,26 +1038,53 @@ def _(
 
 
 @app.cell
-def _(mo, scatter, sql_search):
+def _(has_ncvis, mo, scatter, sql_search):
     _q = sql_search.value.strip()
     if _q:
-        _matched = scatter.widget.filter_by_sql(
-            "record_summary ILIKE ?",
-            [f"%{_q}%"],
+        _sc = scatter.widget._sidecar_store
+        _has_any = (
+            _sc is not None
+            and _sc.query_where(
+                "record_summary ILIKE ?",
+                params=[f"%{_q}%"],
+                columns=["row_id"],
+                limit=1,
+            ).num_rows
+            > 0
         )
-        sql_filter_badge = mo.md(
-            f"**Active DuckDB `row_id` Bitmask Filter:** `{_matched:,}` matching nodes for `{_q}`"
-        )
+        if _has_any:
+            _matched = scatter.widget.filter_by_sql(
+                "record_summary ILIKE ?",
+                [f"%{_q}%"],
+            )
+            sql_filter_badge = mo.md(
+                f"**Active DuckDB `row_id` Bitmask Filter:** `{_matched:,}` matching prompts for `{_q}` *(background dimmed to 7%)*"
+            )
+        else:
+            scatter.widget.filter_by_sql(None)
+            _hint = (
+                "`vicuna`, `claude`, `gpt-4`, `llama-2`, `koala`, `python`, `sql`"
+                if has_ncvis
+                else "`gpt-4`, `claude-3`, `llama-3`, `mixtral`"
+            )
+            sql_filter_badge = mo.callout(
+                mo.md(
+                    f"**0 prompts matched `{_q}`** in this dataset — keeping full map visible. *(Try: {_hint})*"
+                ),
+                kind="warn",
+            )
     else:
         scatter.widget.filter_by_sql(None)
         sql_filter_badge = mo.md(
-            "*Type in the search box above to push a binary `u32` DuckDB `row_id` bitmask filter across all pyramid levels and edges.*"
+            "*Search any model or topic keyword above to highlight matching prompts across all pyramid levels while keeping a dimmed background map.*"
         )
     return (sql_filter_badge,)
 
 
 @app.cell
 def _(
+    color_radio,
+    has_conv,
     has_ncvis,
     indexed_nodes,
     layout_radio,
@@ -1024,22 +1102,85 @@ def _(
     _clicked = _state.get("clicked_row")
 
     if _clicked:
-        _nbr_arrow = scatter.widget.query_clicked_neighbors()
-        _nbr_rows = _nbr_arrow.to_pylist() if _nbr_arrow is not None else []
-        ego_panel = mo.vstack(
-            [
-                mo.md(
-                    f"### Ground-Truth 1-Hop Ego Neighbors for `row_id={_clicked.get('rowId')}`\n"
-                    f"**Hub Coordinates:** `({float(_clicked.get('dataX', 0.0)):.3f}, {float(_clicked.get('dataY', 0.0)):.3f})` · "
-                    f"**Summary:** `{_clicked.get('attributes', {}).get('record_summary', 'n/a')}`"
-                ),
-                mo.ui.table(_nbr_rows, pagination=True, page_size=10),
-            ]
-        )
+        _rid_raw = _clicked.get("rowId")
+        _sc_panel = scatter.widget._sidecar_store
+        _thread_rows: list[dict[str, object]] = []
+        _hub_info: dict[str, object] = {}
+        if has_conv and _sc_panel is not None and _rid_raw is not None:
+            try:
+                _rid_int = int(_rid_raw)
+                _hub_info = _sc_panel.lookup_row(_rid_int)
+                _cid = _hub_info.get("conversation_id")
+                if _cid:
+                    _lo = max(0, _rid_int - 60)
+                    _hi = _rid_int + 60
+                    _conv_tbl = _sc_panel.query_where(
+                        "row_id BETWEEN CAST(? AS UBIGINT) AND CAST(? AS UBIGINT) AND conversation_id = ?",
+                        params=[str(_lo), str(_hi), str(_cid)],
+                        columns=[
+                            "row_id",
+                            "role",
+                            "model",
+                            "language",
+                            "num_of_tokens",
+                            "topic_cluster",
+                            "x",
+                            "y",
+                            "record_summary",
+                        ],
+                        limit=48,
+                    )
+                    _raw_conv = sorted(_conv_tbl.to_pylist(), key=lambda r: int(r["row_id"]))
+                    for _idx, _r in enumerate(_raw_conv):
+                        _r_id = int(_r["row_id"])
+                        _parts = str(_r.get("record_summary") or "").split(" | ", 4)
+                        _msg_txt = _parts[4] if len(_parts) >= 5 else str(_r.get("record_summary") or "")
+                        _thread_rows.append(
+                            {
+                                "step": f"▶ #{_idx + 1}" if _r_id == _rid_int else f"#{_idx + 1}",
+                                "role": _r.get("role", ""),
+                                "tokens": int(round(float(_r.get("num_of_tokens") or 0))),
+                                "message": _msg_txt,
+                                "row_id": _r_id,
+                                "umap": f"({float(_r.get('x') or 0.0):.2f}, {float(_r.get('y') or 0.0):.2f})",
+                            }
+                        )
+            except Exception:
+                _thread_rows = []
+
+        if _thread_rows:
+            _mod_lbl = _hub_info.get("model", _clicked.get("attributes", {}).get("model", "n/a"))
+            _cls_lbl = _hub_info.get("topic_cluster", "n/a")
+            ego_panel = mo.vstack(
+                [
+                    mo.md(
+                        f"### Conversation Thread for `row_id={_rid_raw}` (`{len(_thread_rows)}` messages)\n"
+                        f"**Model:** `{_mod_lbl}` · **Topic Cluster:** `{_cls_lbl}` · "
+                        f"**Coordinates:** `({float(_clicked.get('dataX', 0.0)):.2f}, {float(_clicked.get('dataY', 0.0)):.2f})`"
+                    ),
+                    mo.ui.table(_thread_rows, pagination=True, page_size=10),
+                ]
+            )
+        else:
+            _nbr_arrow = scatter.widget.query_clicked_neighbors()
+            _nbr_rows = _nbr_arrow.to_pylist() if _nbr_arrow is not None else []
+            ego_panel = mo.vstack(
+                [
+                    mo.md(
+                        f"### Ground-Truth 1-Hop Ego Neighbors for `row_id={_rid_raw}`\n"
+                        f"**Hub Coordinates:** `({float(_clicked.get('dataX', 0.0)):.3f}, {float(_clicked.get('dataY', 0.0)):.3f})` · "
+                        f"**Summary:** `{_clicked.get('attributes', {}).get('record_summary', 'n/a')}`"
+                    ),
+                    mo.ui.table(_nbr_rows, pagination=True, page_size=10),
+                ]
+            )
     else:
         ego_panel = mo.md(
-            "### Ground-Truth 1-Hop Ego-Graph Verification\n"
-            "*Hover any dot to preview its 1-hop CSR arcs without unpinning a clicked hub; click any dot (or click a highlighted neighbor ring to hop!) to pin its multi-turn conversation trajectory & manifold-tear neighbors.*"
+            "### Conversation & Prompt Inspector\n"
+            "*Click any dot on the map to read its full chronological `User ↔ Assistant` conversation thread and trace where each reply lands in semantic space (or hover to preview conversation arcs).*"
+            if has_conv
+            else "### Prompt & Neighbor Inspector\n"
+            "*Hover any dot to preview its 1-hop arcs; click any dot to inspect its metadata and neighbors.*"
         )
 
     if _sel_sql:
@@ -1059,41 +1200,44 @@ def _(
         )
     else:
         selection_panel = mo.md(
-            "### Committed Selection SQL (`Brush` / `Lasso`)\n"
-            "*Switch toolbar to **Brush** or **Lasso** and drag across any cluster — points and static/ego Bézier edges cross-filter at 180 FPS on WebGPU, while DuckDB queries run once on `pointerup`.*"
+            "### Spatial Brush & Lasso Selection\n"
+            "*Switch the canvas toolbar to **Brush** or **Lasso** and drag over any topic island — points cross-filter at 180 FPS on WebGPU with 7% context dimming, and DuckDB fetches the matching rows on release.*"
         )
 
     _subtitle = (
-        f"Indexed **`{indexed_nodes:,}`** prompts into out-of-core Parquet CSR (`ROW_GROUP_SIZE=8,192`) with multi-turn `conversation_id` trajectories, `UMAP ↔ NCVis` manifold-tear bridges (`DGE1` binary stream), and `< 5 ms` row-group zonemap hover lookups."
+        f"Explore **`{indexed_nodes:,}`** user–assistant messages across 28 semantic topic islands at 180 FPS — with instant DuckDB search, 2-second `UMAP ↔ NCVis` GPU morphing, and click-to-read conversation threads."
         if has_ncvis
-        else f"Indexed **`{indexed_nodes:,}`** UMAP nodes into out-of-core Parquet CSR (`ROW_GROUP_SIZE=8,192`) with `< 5 ms` row-group zonemap 1-hop lookups."
+        else f"Explore **`{indexed_nodes:,}`** LMSYS prompts at 180 FPS with DuckDB search, brush/lasso cross-filtering, and 1-hop inspection."
     )
     header = mo.md(
-        f"## Deepgraph Out-of-Core CSR Ego-Graph & Manifold-Tear Explorer (`{lmsys_archive.name}`)\n"
+        f"## Deepgraph — LMSYS Prompt & Conversation Explorer (`{lmsys_archive.name}`)\n"
         f"{_subtitle}"
     )
-    layout_bar = (
-        mo.hstack([layout_radio, tears_checkbox], justify="space-between", align="center")
-        if tears_checkbox is not None
-        else layout_radio
+    top_selectors = mo.vstack(
+        [
+            mo.hstack([layout_radio, tears_checkbox], justify="space-between", align="center")
+            if tears_checkbox is not None
+            else layout_radio,
+            color_radio,
+        ]
     )
     controls_row = mo.hstack(
         [sql_search, zoom_ego_btn, reset_view_btn],
-        widths=[3, 1.15, 0.85],
+        widths=[3, 1.25, 0.85],
         align="end",
     )
     main_layout = mo.vstack(
         [
             header,
-            layout_bar,
+            top_selectors,
             controls_row,
             sql_filter_badge,
-            mo.hstack([scatter, ego_panel], widths=[1.35, 1.0], align="start"),
+            mo.hstack([scatter, ego_panel], widths=[1.3, 1.05], align="start"),
             selection_panel,
         ]
     )
     main_layout
-    return ego_panel, header, layout_bar, main_layout, selection_panel
+    return ego_panel, header, main_layout, selection_panel, top_selectors
 
 
 if __name__ == "__main__":

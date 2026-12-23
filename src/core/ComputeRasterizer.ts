@@ -1335,15 +1335,27 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     var dynamicOpacity = 0.1;
 
     if (u.mode == 0u || u.mode == 3u) {
+        let opticalPxScale = max(
+            u.dpr,
+            clamp(min(f32(u.screenWidth), f32(u.screenHeight)) / 720.0, 1.0, 8.0)
+        );
         let isTokens = rawSize > 30.0;
+        let overviewT = select(
+            0.0,
+            1.0 - smoothstep(0.72, 1.18, u.logZoom),
+            u.mode == 0u && !isTokens
+        );
         let tokenSize = max(0.5, log2(max(rawSize, 1.0)));
-        let magSize = max(0.05, (21.0 - rawSize) / 10.0);
+        let ovSizeCurve = clamp(0.96 + 0.72 * smoothstep(12.4, 9.2, rawSize), 0.96, 1.68);
+        let magSize = max(0.05, ((21.0 - rawSize) / 10.0) * mix(1.0, ovSizeCurve, overviewT));
         let computedSize = select(magSize, tokenSize, isTokens);
         let instanceSize = mix(1.2, 3.0, clampedZoomT) * computedSize;
-        diameterPx = u.pointSizeScale * targetPixels * instanceSize * extraZoomGrowth * u.dpr;
+        diameterPx = u.pointSizeScale * targetPixels * instanceSize * extraZoomGrowth * opticalPxScale;
 
         let baseOpacity = mix(0.03, 0.055, opacityRamp);
-        let magFade = clamp(u.maxMag - rawSize, 0.0, 1.0);
+        let ovFadeT = smoothstep(13.0, 9.5, rawSize);
+        let ovMagOp = mix(0.10, 1.24, ovFadeT * ovFadeT);
+        let magFade = clamp(u.maxMag - rawSize, 0.0, 1.0) * mix(1.0, ovMagOp, overviewT);
         let autoBaseOp = clamp(select(baseOpacity * magFade, baseOpacity, isTokens), 1.0 / 255.0, 1.0);
         let manualBaseOp = clamp(
             select(u.resolvedPointOpacity * magFade, u.resolvedPointOpacity, isTokens),
@@ -1373,7 +1385,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
 
     // MODE 3: Star Trails (+400 kyr / 1.6 Myr)
     if (u.mode == 3u) {
-        let subPivot3 = 1.35 * u.dpr;
+        let subPivot3 = 1.35;
         if (inScreen) {
             let subWeight = clamp((diameterPx / subPivot3) * (diameterPx / subPivot3), 0.02, 1.0);
             let bgAlpha = select(dynamicOpacity, dynamicOpacity * subWeight, diameterPx <= subPivot3);
@@ -1494,7 +1506,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     }
 
     // MODE 0: Optical Flux Sky Splatting (16-bit R16/G16/B16 at zoom <= 36 + Deep-Zoom Rescue > 36)
-    let subPivot0 = 1.35 * u.dpr;
+    let subPivot0 = 1.35;
     if (diameterPx <= subPivot0) {
         let rawSubW = clamp((diameterPx / subPivot0) * (diameterPx / subPivot0), 0.02, 1.0);
         let deepSubFloor = mix(0.056, 0.036, smoothstep(6.00, 8.50, u.logZoom));
@@ -1502,7 +1514,8 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         let finalAlpha = dynamicOpacity * subPixelWeight;
         let rand255 = pcg_hash(i + 54321u) * 255.0;
         if (finalAlpha >= threshold || rand255 <= finalAlpha * 255.0) {
-            splat_optical_pixel(cpx, cpy, baseColor, finalAlpha * fadeAlpha, exposure);
+            let safeSubAlpha = select(max(finalAlpha, threshold), finalAlpha, deepZoom > 0.0);
+            splat_optical_pixel(cpx, cpy, baseColor, safeSubAlpha * fadeAlpha, exposure);
         }
         return;
     }
@@ -2291,12 +2304,17 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
 
         const pointSizeScale = Math.max(0.1, tileStore.pointSize);
         const zoomBalance = Math.max(0.0, Math.min(1.0, tileStore.zoomBalance));
+        const opticalPxScale = Math.max(
+            dpr,
+            Math.min(8.0, Math.min(this.width, this.height) / 720.0)
+        );
+        const overviewDiamLift = 0.35 * (1.0 - smoothstepCpu(0.72, 1.18, logZoom));
         const maxDiamCss =
             (isOptical
-                ? 2.5 + (6.0 - 2.5) * smoothstepCpu(5.20, 9.0, logZoom)
+                ? 2.5 + overviewDiamLift + (6.0 - 2.5) * smoothstepCpu(5.20, 9.0, logZoom)
                 : 2.25 + (6.5 - 2.25) * smoothstepCpu(2.5, 8.5, logZoom)) *
             Math.max(1.0, pointSizeScale);
-        const maxPointDiameterPx = maxDiamCss * dpr;
+        const maxPointDiameterPx = maxDiamCss * (isOptical ? opticalPxScale : dpr);
         const mode1RefCount =
             1.15 + 94.85 * Math.pow(0.5, Math.pow(logZoom / 1.45, 1.45));
 
