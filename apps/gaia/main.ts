@@ -4,6 +4,8 @@ import { resolveDemoPreset } from './gaiaPreset.ts';
 import { GAIA_SHADERS } from './gaiaShaders.ts';
 import { installGpuStatsInstrumentation } from '../../tests/helpers/gpuStats.ts';
 
+const DEFAULT_FILE = '/gaia_full.arrowtiles';
+
 function resolveSafeInitialUrl(search: string): string {
     const params = new URLSearchParams(search);
     const queryFile = params.get('file');
@@ -17,7 +19,7 @@ function resolveSafeInitialUrl(search: string): string {
     ) {
         return queryFile;
     }
-    return '/gaia_full.arrowtiles';
+    return DEFAULT_FILE;
 }
 
 async function initDemoApp() {
@@ -56,7 +58,10 @@ async function initDemoApp() {
     async function loadDataset(source: TileSource) {
         hud.setStatus('Loading dataset schema...');
         try {
-            const summary = await plot.load(source, { preset: resolveDemoPreset });
+            const summary = await plot.load(source, {
+                preset: resolveDemoPreset,
+                light: source === DEFAULT_FILE ? '/gaia_full.light.pmtiles' : undefined,
+            });
             controls.rebuild(summary, summary.presetName === 'gaia-dr3');
             hud.setStatus('WebGPU is supported!<br/>Streaming Quadtree Tiles...', true);
         } catch (err: any) {

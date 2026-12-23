@@ -514,6 +514,12 @@ export interface DeepgraphOptions {
 }
 
 export interface LoadDatasetOptions {
+    /**
+     * Companion light file for the `'optical'` pipeline (ArrowTiles docs/LIGHT.md). Shows the light of
+     * points that are not loaded yet, so zoomed-out views stay complete. If it cannot be opened or
+     * does not match the dataset, a warning is logged and the sky is drawn without it.
+     */
+    light?: TileSource;
     preset?: DeepgraphPresetInput;
     encoding?: DeepgraphEncoding;
 }

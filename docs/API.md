@@ -194,6 +194,12 @@ interface DeepgraphEncoding {
 
 ---
 
+### Light file (`load(source, { light })`)
+
+For the `'optical'` pipeline. `light` is a companion file built with ArrowTiles `scripts/build_light.py`; it adds the light of points that are not loaded yet, so zoomed-out views stay complete. Brightness is then set automatically from the light on screen: `exposure` and `pointSize` still apply, `pointOpacity` and `zoomBalance` do not. If the file cannot be opened or covers a different number of points, a warning is logged and the sky is drawn without it.
+
+---
+
 ## 4. Instance Methods (`DeepgraphPlot`)
 
 | Method | Signature | Description |

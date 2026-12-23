@@ -14,7 +14,7 @@ function setup() {
             archiveMaxZoom: 2,
             currentMaxZ: 0,
             summary: { pyramidSummary: '' },
-            getVisibleTiles: () => [],
+            getVisibleTiles: (_box: unknown, z: number) => (c.levels.push(z), []),
             getCpuMemoryStats: () => ({ totalRetainedCpuBytes: 0 }),
             getFetchTelemetry: () => null,
         },
@@ -42,6 +42,8 @@ function setup() {
             setAnimationLoop: (cb: (() => void) | null) => (raf = cb),
         },
         edges: { isPulseAnimated: false, getLiveGpuBytes: () => 0, getRetainedCpuBytes: () => 0 },
+        light: null as { isFading: boolean } | null,
+        levels: [] as number[],
         loop: null as unknown as RenderLoop,
         async tick(gpuDone = true) {
             raf?.();
@@ -52,7 +54,11 @@ function setup() {
     c.loop = new RenderLoop({
         rendererWrapper: c.renderer,
         tileStore: c.store,
-        computeRasterizer: { render: () => (c.draws++, true), getLiveGpuBytes: () => 0 },
+        computeRasterizer: {
+            render: () => (c.draws++, true),
+            getLiveGpuBytes: () => 0,
+            getActiveLight: () => c.light,
+        },
         edgeOverlay: c.edges,
         selectionOverlay: {},
         highlightOverlay: {},
@@ -145,6 +151,30 @@ test('RenderLoop reports telemetry while idle and still draws when animation fra
         c.loop.markDirty();
         await new Promise((r) => setTimeout(r, 60));
         assert.equal(c.draws, before + 1, 'the hidden-window timer draws the change once');
+    } finally {
+        c.loop.stop();
+    }
+});
+
+test('RenderLoop drops the extra light level while moving on a slow GPU, and restores it when still', async () => {
+    const c = setup();
+    try {
+        c.light = { isFading: false };
+        await c.tick();
+        assert.equal(c.levels.at(-1), 1, 'one level finer than usual');
+        (c.loop as any).fineFrameMs = 80;
+        c.renderer.camera.position.x = 1;
+        await c.tick();
+        assert.equal(c.levels.at(-1), 0, 'moving');
+        const moving: number = c.draws;
+        await c.tick();
+        assert.equal(c.draws, moving, 'waits until movement has ended');
+        await new Promise((r) => setTimeout(r, 230));
+        await c.tick();
+        assert.equal(c.levels.at(-1), 1, 'still');
+        for (let i = 0; i < 3; i++) await c.tick();
+        assert.equal(c.draws, moving + 1, 'then idles');
+        assert.deepEqual(c.errors, []);
     } finally {
         c.loop.stop();
     }

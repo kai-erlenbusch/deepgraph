@@ -100,7 +100,7 @@ function arrowtilesFastRangePlugin(): Plugin {
           return;
         }
 
-        if (!cleanUrl.endsWith('.arrowtiles')) {
+        if (!cleanUrl.endsWith('.arrowtiles') && !cleanUrl.endsWith('.light.pmtiles')) {
           return next();
         }
 
@@ -223,7 +223,7 @@ export default defineConfig({
       allow: ['.']
     },
     watch: {
-      ignored: ['.logs/**', 'research/**', '**/*.parquet', '**/s3_cache/**', '**/data/**', '**/dist/**', '**/*.arrowtiles', '.gemini/**', '.system_generated/**', '**/.gemini/**', '**/.system_generated/**']
+      ignored: ['.logs/**', 'research/**', '**/*.parquet', '**/s3_cache/**', '**/data/**', '**/dist/**', '**/*.arrowtiles', '**/*.pmtiles', 'public/tmp*/**', '.gemini/**', '.system_generated/**', '**/.gemini/**', '**/.system_generated/**']
     }
   },
   optimizeDeps: {

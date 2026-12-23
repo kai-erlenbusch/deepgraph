@@ -111,6 +111,9 @@ export class TileGpuStore {
 
     public globalTimeSec = 0.0;
     public maxMagCutoff = 14.0;
+    /** Draw every row instead of dropping faint points at low zoom (light drawing). */
+    public keepAllRows = false;
+    private lastKeepAllRows = false;
     public rootBounds: BoundingBox;
 
     public categoricalDictionaries: Record<string, string[]> = {};
@@ -326,7 +329,7 @@ export class TileGpuStore {
             return;
         }
         const isOptical = this.isOpticalPipeline || this.computeMode === 0 || this.computeMode === 3;
-        if (isOptical) {
+        if (isOptical && !this.keepAllRows) {
             const bin = this.getMagBinForCutoff(this.maxMagCutoff);
             slot.activeRows = this.slotMagBins[slotIdx * 16 + bin];
         } else {
@@ -382,7 +385,12 @@ export class TileGpuStore {
 
         const isOptical = this.isOpticalPipeline || this.computeMode === 0 || this.computeMode === 3;
         const magBin = this.getMagBinForCutoff(this.maxMagCutoff);
-        if (magBin !== this.lastMagBin || isOptical !== this.lastIsOpticalMode) {
+        if (
+            magBin !== this.lastMagBin ||
+            isOptical !== this.lastIsOpticalMode ||
+            this.keepAllRows !== this.lastKeepAllRows
+        ) {
+            this.lastKeepAllRows = this.keepAllRows;
             this.lastMagBin = magBin;
             this.lastIsOpticalMode = isOptical;
             this.refreshAllSlotActiveRows();

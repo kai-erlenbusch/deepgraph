@@ -14,6 +14,10 @@ import type { ViewState } from './ViewState.ts';
 const TILE_FADE_SETTLE_SEC = 0.4;
 /** Frames the GPU may have queued. More only adds delay to clicks and hover. */
 const MAX_FRAMES_IN_FLIGHT = 2;
+/** With light drawing, one level finer than usual is shown; slow GPUs drop it while moving. */
+const SLOW_FRAME_MS = 25;
+/** The view counts as still this long after the last camera change. */
+const STILL_AFTER_MS = 200;
 /** Without an animation frame for this long, assume the window is hidden and use the timer. */
 const RAF_STALLED_MS = 250;
 
@@ -51,6 +55,11 @@ export class RenderLoop {
     private lastRafTime = performance.now();
     private drewLastTick = false;
     private framesInFlight = 0;
+    private lastMoveTime = -Infinity;
+    private drewFineLevel = false;
+    /** Recent GPU time per frame at the finer level. */
+    private fineFrameMs = 0;
+    private lastGpuDoneTime = 0;
     private occlusionTimer: ReturnType<typeof setInterval> | null = null;
     private animatedEpochKyr = 400.0;
     private perfAccum = {
@@ -139,6 +148,12 @@ export class RenderLoop {
         ) {
             return true;
         }
+        const light = this.computeRasterizer.getActiveLight(store);
+        if (light) {
+            if (light.isFading) return true;
+            // Movement has ended: draw once more at the finer level
+            if (!this.drewFineLevel) return performance.now() - this.lastMoveTime > STILL_AFTER_MS;
+        }
         const lastDrawSec = this.lastDrawTime * 0.001;
         for (let i = 0; i < store.maxSlots; i++) {
             const slot = store.slots[i];
@@ -153,8 +168,14 @@ export class RenderLoop {
         const queue = this.rendererWrapper.device?.queue;
         if (!queue) return;
         this.framesInFlight++;
+        const submitted = performance.now();
+        const fine = this.drewFineLevel;
         const done = () => {
             this.framesInFlight--;
+            const now = performance.now();
+            const ms = now - Math.max(submitted, this.lastGpuDoneTime);
+            this.lastGpuDoneTime = now;
+            if (fine) this.fineFrameMs += (ms - this.fineFrameMs) * 0.3;
         };
         queue.onSubmittedWorkDone().then(done, done);
     }
@@ -265,7 +286,16 @@ export class RenderLoop {
                 const dtSec = Math.min(0.1, Math.max(0.0, sinceLastDrawMs * 0.001));
                 this.lastDrawTime = t0;
                 this.overlayDirty = false;
-                this.lastViewKey = this.buildViewKey();
+                const viewKey = this.buildViewKey();
+                if (viewKey !== this.lastViewKey) {
+                    if (this.lastViewKey) this.lastMoveTime = t0;
+                    this.lastViewKey = viewKey;
+                }
+                const light = this.computeRasterizer.getActiveLight(this.tileStore);
+                this.tileStore.keepAllRows = light !== null;
+                this.drewFineLevel =
+                    light !== null &&
+                    (this.fineFrameMs < SLOW_FRAME_MS || t0 - this.lastMoveTime > STILL_AFTER_MS);
 
                 if (this.viewState.isFlowAnimated && this.tileStore.computeMode === 3) {
                     this.animatedEpochKyr = this.viewState.advanceFlowEpoch(
@@ -287,7 +317,9 @@ export class RenderLoop {
                     0,
                     Math.min(
                         session.archiveMaxZoom,
-                        Math.floor(currentZoom) + this.viewState.currentDetailOffset
+                        Math.floor(currentZoom) +
+                            this.viewState.currentDetailOffset +
+                            (this.drewFineLevel ? 1 : 0)
                     )
                 );
                 const camHash = `${cam.position.x},${cam.position.y},${cam.zoom},${cam.left},${cam.right},${currentZ},${this.viewState.effectiveFlipY},${this.viewState.isSpatialX},${this.viewState.isSpatialY}`;

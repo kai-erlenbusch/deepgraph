@@ -140,7 +140,11 @@ test.describe('Phase 6 — Real-GPU WebGPU VRAM, GPUDevice & CPU Buffer Lifecycl
         const tm = v?.getTileManager?.();
         const activePts = v?.tileStore?.getActivePointsCount?.() ?? 0;
         const visCount = v?.tileStore?.slots?.filter((s: any) => s && s.visible)?.length ?? 0;
-        return tm && tm.loadingTiles.size === 0 && visCount >= 20 && activePts > 0;
+        // The light file fades glow into points after the tiles have loaded
+        const light = v?.plot?.computeRasterizer?.lightField;
+        const lightSettled =
+          !light || (!light.isLoading && !light.isFading && v.plot.renderLoop.drewFineLevel);
+        return tm && tm.loadingTiles.size === 0 && visCount >= 20 && activePts > 0 && lightSettled;
       },
       null,
       { timeout: 25000 }
@@ -335,7 +339,15 @@ test.describe('Phase 6 — Real-GPU WebGPU VRAM, GPUDevice & CPU Buffer Lifecycl
           const tm: any = diag.getTileManager();
           if (tm && tm.loadingTiles.size === 0) break;
         }
-        await new Promise((r) => setTimeout(r, 60));
+        // Uploads wait for the GPU, so CPU copies are freed shortly after loading; a leak never clears
+        const uploadStart = performance.now();
+        do {
+          await new Promise((r) => setTimeout(r, 60));
+        } while (
+          (diag.getCpuMemoryStats() as any).retainedTileCpuBytes > 0 &&
+          performance.now() - uploadStart < 2000
+        );
+        const releaseMs = Math.round(performance.now() - uploadStart);
 
         const tm: any = diag.getTileManager();
         for (const k of tm.activeTiles.keys()) {
@@ -352,6 +364,7 @@ test.describe('Phase 6 — Real-GPU WebGPU VRAM, GPUDevice & CPU Buffer Lifecycl
           tileLiveMB: Number((gs.tileLiveBytes / (1024 * 1024)).toFixed(2)),
           totalDestroyedBuffers: gs.totalDestroyedBuffers,
           retainedTileCpuBytes: cs.retainedTileCpuBytes,
+          releaseMs,
           pooledCpuMB: Number((cs.totalRetainedCpuBytes / (1024 * 1024)).toFixed(2)),
         });
       }
@@ -377,6 +390,7 @@ test.describe('Phase 6 — Real-GPU WebGPU VRAM, GPUDevice & CPU Buffer Lifecycl
         maxTileCache: gate2.maxTileCache,
         totalUniqueZ3PlusVisited: gate2.totalUniqueZ3PlusVisited,
         midSample: gate2.samples[8],
+        maxReleaseMs: Math.max(...gate2.samples.map((x: any) => x.releaseMs)),
         endSample: gate2.samples[gate2.samples.length - 1],
         totalDestroyedBuffers: gate2.finalGs.totalDestroyedBuffers,
         afterDestroyGs: gate2.afterDestroyGs,

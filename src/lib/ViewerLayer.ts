@@ -20,6 +20,7 @@ import { PickingLayer, type GpuPickWinner } from '../core/PickingLayer.ts';
 import { Renderer } from '../core/Renderer.ts';
 import { SelectionOverlay } from '../core/SelectionOverlay.ts';
 import { TileGpuStore, type InternalAxisConfig } from '../core/TileGpuStore.ts';
+import { LightField } from '../core/LightField.ts';
 import { DatasetSession } from './DatasetSession.ts';
 import {
     INTERNAL_DIAGNOSTICS,
@@ -1242,6 +1243,7 @@ export class ViewerLayer implements DeepgraphPlot {
             this.session = null;
             this.tileStore.clearAllTiles();
         }
+        this.computeRasterizer.setLightField(null);
         this.tileStore.clearDictionaries();
         this.renderLoop.resetViewCache();
 
@@ -1282,7 +1284,22 @@ export class ViewerLayer implements DeepgraphPlot {
             }
         }
 
+        let light: LightField | null = null;
+        if (options.light && this.device) {
+            try {
+                light = await LightField.open(
+                    this.device,
+                    this.rendererWrapper.canvasFormat,
+                    options.light,
+                    session.summary.totalRows
+                );
+            } catch (err) {
+                console.warn('[Deepgraph] Drawing without the light file:', err);
+            }
+        }
+
         if (this.destroyed || gen !== this.loadGeneration) {
+            light?.dispose();
             session.destroy();
             if (this.destroyed) {
                 throw new Error('Deepgraph instance was destroyed during dataset load.');
@@ -1291,6 +1308,8 @@ export class ViewerLayer implements DeepgraphPlot {
         }
 
         this.session = session;
+        if (light) light.onChange = () => this.renderLoop.markDirty();
+        this.computeRasterizer.setLightField(light);
         if (this.enableRowIdIndex) {
             session.setRetainRowIds(true);
         }
