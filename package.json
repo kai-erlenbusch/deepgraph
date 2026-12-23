@@ -57,7 +57,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.unit.json",
     "verify:types": "node scripts/verify_consumer_dts.mjs",
     "test:unit": "node --experimental-strip-types --test \"tests/unit/*.test.ts\"",
-    "test:e2e": "playwright test tests/library-embed.spec.ts tests/phase8b-hdr-density.spec.ts tests/picking-layer.spec.ts tests/brush-mosaic.spec.ts tests/ego-edges.spec.ts tests/marimo-anywidget.spec.ts",
+    "test:e2e": "playwright test tests/library-embed.spec.ts tests/phase8b-hdr-density.spec.ts tests/picking-layer.spec.ts tests/brush-mosaic.spec.ts tests/ego-edges.spec.ts tests/marimo-anywidget.spec.ts tests/idle-redraw.spec.ts",
     "test:e2e:marimo": "playwright test tests/marimo-anywidget.spec.ts",
     "test:e2e:heavy": "playwright test tests/gpu-vram-lifecycle.spec.ts",
     "prepack": "npm run build:lib && npm run verify:types"

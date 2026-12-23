@@ -1259,11 +1259,13 @@ export class ViewerLayer implements DeepgraphPlot {
                     this.filterResources.bumpNonGeoFilterRevision();
                     this.viewState.syncToTileStore(this.tileStore, session, false);
                     this.syncFilterExtraColumns();
+                    this.renderLoop.markDirty();
                     this.emit('load', session.summary);
                 },
                 onTileUnloaded: (tileId) => {
                     if (this.destroyed || this.session !== session) return;
                     this.tileStore.unloadTile(tileId);
+                    this.renderLoop.markDirty();
                 },
             });
         } catch (err) {

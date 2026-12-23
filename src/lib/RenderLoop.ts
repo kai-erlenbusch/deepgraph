@@ -10,6 +10,18 @@ import type { DatasetSession } from './DatasetSession.ts';
 import type { DeepgraphFilter, TelemetrySnapshot } from './types.ts';
 import type { ViewState } from './ViewState.ts';
 
+/** Tiles fade in for 0.3 s; keep drawing until a frame past that has been drawn. */
+const TILE_FADE_SETTLE_SEC = 0.4;
+/** Frames the GPU may have queued. More only adds delay to clicks and hover. */
+const MAX_FRAMES_IN_FLIGHT = 2;
+/** Without an animation frame for this long, assume the window is hidden and use the timer. */
+const RAF_STALLED_MS = 250;
+
+/**
+ * Draws a frame only when something visible changed: camera, canvas size, tiles, view options,
+ * overlays (`markDirty()`), or a running animation. Any code that changes the picture
+ * outside those paths must call `markDirty()`.
+ */
 export class RenderLoop {
     private rendererWrapper: Renderer;
     private tileStore: TileGpuStore;
@@ -34,7 +46,11 @@ export class RenderLoop {
     private overlayDirty = false;
     private lastCamHash = '';
     private currentZDisplay = 0;
-    private lastFrameTime = performance.now();
+    private lastViewKey = '';
+    private lastDrawTime = 0;
+    private lastRafTime = performance.now();
+    private drewLastTick = false;
+    private framesInFlight = 0;
     private occlusionTimer: ReturnType<typeof setInterval> | null = null;
     private animatedEpochKyr = 400.0;
     private perfAccum = {
@@ -44,8 +60,11 @@ export class RenderLoop {
         updateCam: 0,
         render: 0,
         totalFrame: 0,
+        activeMs: 0,
         lastReport: performance.now(),
     };
+    /** Last measured timings, repeated in telemetry while nothing is being drawn. */
+    private lastTimings = { fps: 0, cullMs: 0, uploadMs: 0, renderMs: 0, totalFrameMs: 0 };
 
     constructor(params: {
         rendererWrapper: Renderer;
@@ -92,16 +111,142 @@ export class RenderLoop {
 
     public resetViewCache(): void {
         this.lastCamHash = '';
+        this.lastViewKey = '';
         this.activeVisibleTiles = [];
         this.hasPendingUpdates = false;
         this.overlayDirty = true;
         this.currentZDisplay = 0;
     }
 
+    /** Everything about the camera and canvas that affects the picture. */
+    private buildViewKey(): string {
+        const { camera: cam, canvas, baseZoom } = this.rendererWrapper;
+        const dpr = globalThis.devicePixelRatio || 1;
+        return `${cam.position.x},${cam.position.y},${cam.zoom},${cam.left},${cam.right},${baseZoom},${canvas.width},${canvas.height},${dpr}`;
+    }
+
+    private needsFrame(session: DatasetSession): boolean {
+        const store = this.tileStore;
+        if (
+            this.overlayDirty ||
+            this.hasPendingUpdates ||
+            session.cacheChanged ||
+            store.isTransitioning ||
+            this.edgeOverlay.isPulseAnimated ||
+            (store.computeMode === 3 && this.viewState.isFlowAnimated) ||
+            (store.computeMode === 4 && store.animateFlow) ||
+            this.lastViewKey !== this.buildViewKey()
+        ) {
+            return true;
+        }
+        const lastDrawSec = this.lastDrawTime * 0.001;
+        for (let i = 0; i < store.maxSlots; i++) {
+            const slot = store.slots[i];
+            if (slot && slot.visible && lastDrawSec - slot.spawnTime < TILE_FADE_SETTLE_SEC) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private trackSubmittedFrame(): void {
+        const queue = this.rendererWrapper.device?.queue;
+        if (!queue) return;
+        this.framesInFlight++;
+        const done = () => {
+            this.framesInFlight--;
+        };
+        queue.onSubmittedWorkDone().then(done, done);
+    }
+
+    private reportTelemetry(session: DatasetSession, now: number): void {
+        if (now - this.perfAccum.lastReport < 250) return;
+        const p = this.perfAccum;
+        if (p.frames > 0) {
+            this.lastTimings = {
+                fps: p.activeMs > 0 ? (p.frames * 1000) / p.activeMs : this.lastTimings.fps,
+                cullMs: p.getVisibleTiles / p.frames,
+                uploadMs: p.updateTiles / p.frames,
+                renderMs: p.render / p.frames,
+                totalFrameMs: p.totalFrame / p.frames,
+            };
+        }
+        this.perfAccum = {
+            frames: 0,
+            getVisibleTiles: 0,
+            updateTiles: 0,
+            updateCam: 0,
+            render: 0,
+            totalFrame: 0,
+            activeMs: 0,
+            lastReport: now,
+        };
+
+        let loadedPoints = 0;
+        for (const t of this.activeVisibleTiles) loadedPoints += t.numRows;
+        const activePoints = this.tileStore.getActivePointsCount();
+        const tileBytes = this.tileStore.getLiveTileGpuBytes();
+        const ownTotalBytes =
+            tileBytes +
+            this.computeRasterizer.getLiveGpuBytes() +
+            this.getExtraGpuBytes();
+        const cpuStats = session.getCpuMemoryStats();
+        const edgeGpuBytes = this.edgeOverlay.getLiveGpuBytes();
+        const edgeCpuBytes = this.edgeOverlay.getRetainedCpuBytes();
+        const estimatedVramMB = tileBytes / (1024 * 1024);
+        const totalGpuMB = ownTotalBytes / (1024 * 1024);
+        const edgeGpuMB = edgeGpuBytes / (1024 * 1024);
+        const cpuPoolMB =
+            (cpuStats.totalRetainedCpuBytes + edgeCpuBytes) / (1024 * 1024);
+
+        let netLatencyMs = 0;
+        let workerLatencyMs = 0;
+        let coldBootMs = 0;
+        let sloP95Ms = 0;
+        let sloBudgetMs = 50;
+        let isSloViolated = false;
+
+        const ft = session.getFetchTelemetry();
+        if (ft && ft.net.length > 0) {
+            const sumNet = ft.net.reduce((a, b) => a + b, 0);
+            const sumWorker = ft.worker.reduce((a, b) => a + b, 0);
+            netLatencyMs = sumNet / ft.net.length;
+            workerLatencyMs = sumWorker / Math.max(1, ft.worker.length);
+            coldBootMs = ft.coldBootMs;
+            sloP95Ms = ft.p95;
+            sloBudgetMs = ft.sloBudgetMs;
+            isSloViolated = ft.isSloViolated;
+        }
+
+        this.onTelemetry({
+            ...this.lastTimings,
+            cameraZoom: this.rendererWrapper.camera.zoom,
+            currentZ: this.currentZDisplay ?? 0,
+            pyramidSummary: session.summary.pyramidSummary,
+            activeTiles: this.activeVisibleTiles.length,
+            estimatedVramMB,
+            totalGpuMB,
+            cpuPoolMB,
+            activePoints,
+            loadedPoints,
+            activeStaticEdges: this.edgeOverlay.activeStaticEdges,
+            activeEgoEdges: this.edgeOverlay.activeEgoEdges,
+            edgeGpuMB,
+            edgesTruncated: this.edgeOverlay.edgesTruncated,
+            netLatencyMs,
+            workerLatencyMs,
+            coldBootMs,
+            sloP95Ms,
+            sloBudgetMs,
+            isSloViolated,
+            trailTimeKyr: this.tileStore.trailTimeKyr,
+        });
+    }
+
     public start(): void {
         this.stop();
-        this.lastFrameTime = performance.now();
-        this.perfAccum.lastReport = this.lastFrameTime;
+        this.lastRafTime = performance.now();
+        this.perfAccum.lastReport = this.lastRafTime;
 
         const tickFrame = () => {
             try {
@@ -109,9 +254,18 @@ export class RenderLoop {
                 if (!session) return;
 
                 const t0 = performance.now();
-                const dtSec = Math.min(0.1, Math.max(0.0, (t0 - this.lastFrameTime) * 0.001));
-                this.lastFrameTime = t0;
+                if (this.framesInFlight >= MAX_FRAMES_IN_FLIGHT) return;
+                if (!this.needsFrame(session)) {
+                    this.drewLastTick = false;
+                    this.reportTelemetry(session, t0);
+                    return;
+                }
+                // After an idle spell, animations resume where they stopped instead of jumping
+                const sinceLastDrawMs = this.drewLastTick ? t0 - this.lastDrawTime : 0;
+                const dtSec = Math.min(0.1, Math.max(0.0, sinceLastDrawMs * 0.001));
+                this.lastDrawTime = t0;
                 this.overlayDirty = false;
+                this.lastViewKey = this.buildViewKey();
 
                 if (this.viewState.isFlowAnimated && this.tileStore.computeMode === 3) {
                     this.animatedEpochKyr = this.viewState.advanceFlowEpoch(
@@ -179,7 +333,7 @@ export class RenderLoop {
 
                 // Render order (`Step 3A`):
                 // ComputeRasterizer -> EdgeOverlay -> SelectionOverlay -> HighlightOverlay (rings on top)
-                this.computeRasterizer.render(
+                const drawn = this.computeRasterizer.render(
                     cam,
                     this.tileStore,
                     (encoder, targetView) => {
@@ -213,98 +367,22 @@ export class RenderLoop {
                     projContexts.current
                 );
 
+                if (drawn) this.trackSubmittedFrame();
+                else this.overlayDirty = true;
+
                 const t4 = performance.now();
 
                 this.perfAccum.frames++;
+                // Idle gaps are left out so `fps` is the rate while drawing
+                if (this.drewLastTick) this.perfAccum.activeMs += sinceLastDrawMs;
+                this.drewLastTick = true;
                 this.perfAccum.getVisibleTiles += t1 - t0;
                 this.perfAccum.updateTiles += t2 - t1;
                 this.perfAccum.updateCam += t3 - t2;
                 this.perfAccum.render += t4 - t3;
                 this.perfAccum.totalFrame += t4 - t0;
 
-                if (t4 - this.perfAccum.lastReport >= 250) {
-                    const p = this.perfAccum;
-                    const frames = Math.max(1, p.frames);
-                    const fps = p.frames * (1000 / Math.max(1, t4 - p.lastReport));
-                    const cullMs = p.getVisibleTiles / frames;
-                    const uploadMs = p.updateTiles / frames;
-                    const renderMs = p.render / frames;
-                    const totalFrameMs = p.totalFrame / frames;
-
-                    this.perfAccum = {
-                        frames: 0,
-                        getVisibleTiles: 0,
-                        updateTiles: 0,
-                        updateCam: 0,
-                        render: 0,
-                        totalFrame: 0,
-                        lastReport: t4,
-                    };
-
-                    let loadedPoints = 0;
-                    for (const t of this.activeVisibleTiles) loadedPoints += t.numRows;
-                    const activePoints = this.tileStore.getActivePointsCount();
-                    const tileBytes = this.tileStore.getLiveTileGpuBytes();
-                    const ownTotalBytes =
-                        tileBytes +
-                        this.computeRasterizer.getLiveGpuBytes() +
-                        this.getExtraGpuBytes();
-                    const cpuStats = session.getCpuMemoryStats();
-                    const edgeGpuBytes = this.edgeOverlay.getLiveGpuBytes();
-                    const edgeCpuBytes = this.edgeOverlay.getRetainedCpuBytes();
-                    const estimatedVramMB = tileBytes / (1024 * 1024);
-                    const totalGpuMB = ownTotalBytes / (1024 * 1024);
-                    const edgeGpuMB = edgeGpuBytes / (1024 * 1024);
-                    const cpuPoolMB =
-                        (cpuStats.totalRetainedCpuBytes + edgeCpuBytes) / (1024 * 1024);
-
-                    let netLatencyMs = 0;
-                    let workerLatencyMs = 0;
-                    let coldBootMs = 0;
-                    let sloP95Ms = 0;
-                    let sloBudgetMs = 50;
-                    let isSloViolated = false;
-
-                    const ft = session.getFetchTelemetry();
-                    if (ft && ft.net.length > 0) {
-                        const sumNet = ft.net.reduce((a, b) => a + b, 0);
-                        const sumWorker = ft.worker.reduce((a, b) => a + b, 0);
-                        netLatencyMs = sumNet / ft.net.length;
-                        workerLatencyMs = sumWorker / Math.max(1, ft.worker.length);
-                        coldBootMs = ft.coldBootMs;
-                        sloP95Ms = ft.p95;
-                        sloBudgetMs = ft.sloBudgetMs;
-                        isSloViolated = ft.isSloViolated;
-                    }
-
-                    this.onTelemetry({
-                        fps,
-                        cameraZoom: cam.zoom,
-                        currentZ: this.currentZDisplay ?? 0,
-                        pyramidSummary: session.summary.pyramidSummary,
-                        activeTiles: this.activeVisibleTiles.length,
-                        estimatedVramMB,
-                        totalGpuMB,
-                        cpuPoolMB,
-                        activePoints,
-                        loadedPoints,
-                        activeStaticEdges: this.edgeOverlay.activeStaticEdges,
-                        activeEgoEdges: this.edgeOverlay.activeEgoEdges,
-                        edgeGpuMB,
-                        edgesTruncated: this.edgeOverlay.edgesTruncated,
-                        netLatencyMs,
-                        workerLatencyMs,
-                        coldBootMs,
-                        sloP95Ms,
-                        sloBudgetMs,
-                        isSloViolated,
-                        cullMs,
-                        uploadMs,
-                        renderMs,
-                        totalFrameMs,
-                        trailTimeKyr: this.tileStore.trailTimeKyr,
-                    });
-                }
+                this.reportTelemetry(session, t4);
             } catch (err) {
                 const error = err instanceof Error ? err : new Error(String(err));
                 console.error('Animation loop crash:', error);
@@ -313,42 +391,21 @@ export class RenderLoop {
             }
         };
 
-        this.rendererWrapper.setAnimationLoop(tickFrame);
+        this.rendererWrapper.setAnimationLoop(() => {
+            this.lastRafTime = performance.now();
+            tickFrame();
+        });
 
+        // Browsers pause animation frames in hidden windows; keep loading and drawing there
         this.occlusionTimer = setInterval(() => {
-            const now = performance.now();
-            if (now - this.lastFrameTime < 24) return;
-            const session = this.getSession();
-            if (!session) return;
-            const cam = this.rendererWrapper.camera;
-            const camPrefix = `${cam.position.x},${cam.position.y},${cam.zoom},${cam.left},${cam.right},`;
-            const camMoved = !this.lastCamHash.startsWith(camPrefix);
-            const nowSec = now * 0.001;
-            let anyFading = false;
-            for (let i = 0; i < this.tileStore.maxSlots; i++) {
-                const s = this.tileStore.slots[i];
-                if (s && s.visible && nowSec - s.spawnTime < 0.36) {
-                    anyFading = true;
-                    break;
-                }
-            }
-            if (
-                this.lastCamHash === '' ||
-                camMoved ||
-                session.cacheChanged ||
-                this.hasPendingUpdates ||
-                this.overlayDirty ||
-                this.edgeOverlay.isPulseAnimated ||
-                this.tileStore.isTransitioning ||
-                anyFading
-            ) {
-                tickFrame();
-                let guard = 0;
-                while (this.hasPendingUpdates && guard++ < 8) {
-                    this.hasPendingUpdates = this.tileStore.updateVisibleTiles(
-                        this.activeVisibleTiles
-                    );
-                }
+            if (performance.now() - this.lastRafTime < RAF_STALLED_MS) return;
+            tickFrame();
+            let guard = 0;
+            while (this.hasPendingUpdates && guard++ < 8) {
+                this.hasPendingUpdates = this.tileStore.updateVisibleTiles(
+                    this.activeVisibleTiles
+                );
+                this.overlayDirty = true;
             }
         }, 16);
     }

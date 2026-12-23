@@ -46,7 +46,7 @@ src/
 │   ├── ViewerLayer.ts       # Public `Deepgraph` facade (`create`, `isSupported`, plot lifecycle)
 │   ├── DatasetSession.ts    # SPEC v0.1 validation (`0.x` minor <= 1, `tiling`, `required_features`)
 │   ├── ViewState.ts         # Declarative channel encoding, presets & 2-second axis transitions
-│   ├── RenderLoop.ts        # rAF frame loop & library-owned GPU/CPU byte telemetry
+│   ├── RenderLoop.ts        # rAF frame loop (draws only on change; state changes outside it must call `markDirty()`) & library-owned GPU/CPU byte telemetry
 │   ├── diagnostics.ts       # `@internal` symbol hook for Playwright tests (stripped from `.d.ts`)
 │   └── types.ts             # Public TypeScript interfaces
 └── widget/
