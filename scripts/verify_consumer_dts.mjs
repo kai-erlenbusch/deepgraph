@@ -61,6 +61,8 @@ import {
     type ColumnarEdgeBatch,
     type CustomColorStops,
     type CustomRangeSource,
+    type OpticalToneMapping,
+    type ZoomRevealConfig,
     type TileSource,
     type DeepgraphOptions,
     type DeepgraphPlot,
@@ -99,10 +101,21 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     void sourceUnion;
     const turboScale: ColorScaleName = 'turbo';
     const customStops: CustomColorStops = [0x1122aa, 0xffffff, 0xcc2200];
+    const revealCfg: ZoomRevealConfig = {
+        thresholds: [0.33, -0.05],
+        logZoomStops: [1.2, 2.5, 4.5],
+        midProgress: 0.1875,
+        feather: 0.05,
+    };
+    const toneCfg: OpticalToneMapping = {
+        deepHighlightBoost: { logZoomRange: [5.2, 8.6], minT: 0.1, slope: 4.0 },
+    };
     const enc: DeepgraphEncoding = {
+        pipeline: 'cartesian',
         x: { field: 'x_val', transform: 'literal' },
         color: { field: 'model', scale: turboScale },
-        size: { field: 'score', domain: [21, 0], range: [0.5, 2.5], zoomReveal: [0.33, -0.05] },
+        size: { field: 'score', domain: [21, 0], range: [0.5, 2.5], zoomReveal: revealCfg },
+        opticalTone: toneCfg,
         aggregation: 'points',
         pointSize: 1.1,
         zoomBalance: 0.22,

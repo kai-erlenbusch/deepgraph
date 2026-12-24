@@ -165,7 +165,18 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
       while (performance.now() < deadline) {
         await new Promise((r) => setTimeout(r, 60));
         const tm: any = diag.getTileManager();
-        if (tm && tm.activeTiles.size >= 5 && tm.loadingTiles.size === 0) break;
+        const visSlots = diag.tileStore.slots.filter((s: any) => s?.visible && s.activeRows > 0);
+        if (
+          tm &&
+          tm.activeTiles.size >= 5 &&
+          visSlots.length >= 5 &&
+          visSlots.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.35) &&
+          tm.loadingTiles.size === 0 &&
+          tm.queue.size === 0 &&
+          tm.queue.pending === 0
+        ) {
+          break;
+        }
       }
     });
 
@@ -334,7 +345,15 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
       while (performance.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
         const tm: any = diag.getTileManager();
-        if (tm && tm.activeTiles.size >= 1 && tm.loadingTiles.size === 0) break;
+        if (
+          tm &&
+          tm.activeTiles.size >= 1 &&
+          tm.loadingTiles.size === 0 &&
+          tm.queue.size === 0 &&
+          tm.queue.pending === 0
+        ) {
+          break;
+        }
       }
       await new Promise((r) => setTimeout(r, 100));
       return await plot.pickAt(480, 300);
@@ -382,7 +401,15 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
       while (performance.now() < deadline) {
         await new Promise((r) => setTimeout(r, 80));
         const tm: any = diag.getTileManager();
-        if (tm && tm.loadingTiles.size === 0 && !diag.tileStore.isTransitioning) break;
+        if (
+          tm &&
+          tm.loadingTiles.size === 0 &&
+          tm.queue.size === 0 &&
+          tm.queue.pending === 0 &&
+          !diag.tileStore.isTransitioning
+        ) {
+          break;
+        }
       }
       plot.setViewport({ x: t.bp_rp, y: t.phot_g_mean_mag, zoom: 128 });
       await new Promise((r) => setTimeout(r, 120));
@@ -440,10 +467,27 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
 
       // 5a: Verify resolveRowAttributes enriches real picked hit
       plot2.setViewport({ x: 88.76073587009975, y: 69.12738843695004, zoom: 128 });
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const zoomDeadline = performance.now() + 8000;
+      while (performance.now() < zoomDeadline) {
+        await new Promise((r) => setTimeout(r, 50));
+        const tm: any = diag2.getTileManager();
+        if (
+          tm &&
+          tm.currentMaxZ >= 4 &&
+          tm.loadingTiles.size === 0 &&
+          tm.queue.size === 0 &&
+          tm.queue.pending === 0
+        ) {
+          break;
+        }
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const enrichedHit = await plot2.pickAt(480, 300);
 
       // 5b: Priority tie-break unit probe on PickingLayer ('0/0/0' beats '1/1/1' at exact same pixel)
+      // Pause RenderLoop before injecting synthetic tiles directly into `tileStore` so rAF cannot clobber them mid-mapAsync.
+      (plot2 as any).renderLoop.stop();
       plot2.fitView();
       const store = diag2.tileStore;
       store.clearAllTiles();

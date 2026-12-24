@@ -594,6 +594,101 @@ test.describe('Step 3A — Baseline-Safe GPU Cross-Filtering, 2D Brush/Spotlight
         );
 
         // =========================================================================
+        // 4g. UNMAPPED EXTRA-COLUMN FILTER PERSISTS ACROSS 2s AXIS FLIPS & TRANSITIONS
+        // =========================================================================
+        const filterFlipCheck = await page.evaluate(async () => {
+            const { plot, diag } = (window as any).__s3;
+            const countLit = async () => {
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const c = document.querySelector('#stage canvas') as HTMLCanvasElement;
+                const res = await fetch(c.toDataURL('image/png'));
+                const bmp = await createImageBitmap(await res.blob());
+                const oc = new OffscreenCanvas(bmp.width, bmp.height);
+                const ctx = oc.getContext('2d')!;
+                ctx.drawImage(bmp, 0, 0);
+                const d = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+                let lit = 0;
+                for (let i = 0; i < d.length; i += 4) {
+                    if (
+                        Math.abs(d[i] - 17) > 3 ||
+                        Math.abs(d[i + 1] - 17) > 3 ||
+                        Math.abs(d[i + 2] - 17) > 3
+                    ) {
+                        lit++;
+                    }
+                }
+                return lit;
+            };
+            const waitLoaded = async () => {
+                const deadline = performance.now() + 8000;
+                while (performance.now() < deadline) {
+                    await new Promise((r) => setTimeout(r, 45));
+                    const tm: any = diag.getTileManager();
+                    const vis = diag.tileStore.slots.filter((s: any) => s?.visible && s.activeRows > 0);
+                    if (
+                        !diag.tileStore.isTransitioning &&
+                        vis.length > 0 &&
+                        tm.loadingTiles.size === 0 &&
+                        tm.queue.size === 0 &&
+                        tm.queue.pending === 0
+                    ) {
+                        break;
+                    }
+                }
+            };
+
+            plot.setFilter(null);
+            plot.setEncoding({
+                x: null,
+                y: null,
+                flipY: false,
+                color: { field: 'num_of_tokens', scale: 'viridis', domain: [1, 600] },
+                aggregation: 'points',
+            });
+            plot.fitView();
+            await waitLoaded();
+            const unfilteredLit = await countLit();
+
+            // Filter on `model = 'gpt-4'` while `model` is NOT bound to color, size, or axes!
+            plot.setFilter({ categories: { model: ['gpt-4'] } });
+            await waitLoaded();
+            const filteredLitBeforeFlip = await countLit();
+
+            // Flip Y axis (triggers 2-second WGSL transition) -> filter MUST stay active both mid-transition and after!
+            plot.setEncoding({ flipY: true });
+            await new Promise((r) => setTimeout(r, 250));
+            const midFlipTransitioning = diag.tileStore.isTransitioning;
+            const filteredLitMidFlip = await countLit();
+            await waitLoaded();
+            const filteredLitAfterFlip = await countLit();
+
+            // Restore clean baseline for Section 5
+            plot.setFilter(null);
+            plot.setEncoding({ x: null, y: null, flipY: false, color: { field: 'model' }, aggregation: 'points' });
+            plot.fitView();
+            await waitLoaded();
+
+            return {
+                unfilteredLit,
+                filteredLitBeforeFlip,
+                midFlipTransitioning,
+                filteredLitMidFlip,
+                filteredLitAfterFlip,
+            };
+        });
+        console.log('[4g. Extra-Column Filter Across Axis Flip]', JSON.stringify(filterFlipCheck));
+        expect(filterFlipCheck.midFlipTransitioning).toBe(true);
+        expect(filterFlipCheck.filteredLitBeforeFlip).toBeLessThan(
+            filterFlipCheck.unfilteredLit * 0.65
+        );
+        expect(filterFlipCheck.filteredLitMidFlip).toBeLessThan(
+            filterFlipCheck.unfilteredLit * 0.75
+        );
+        expect(
+            Math.abs(filterFlipCheck.filteredLitAfterFlip - filterFlipCheck.filteredLitBeforeFlip)
+        ).toBeLessThan(filterFlipCheck.filteredLitBeforeFlip * 0.05);
+
+        // =========================================================================
         // 5. WORKER 32 KiB BITMASK (`setFilteredRowIds`) + REAL `@uwdata/mosaic-core` E2E
         // =========================================================================
         const mosaicAndMaskCheck = await page.evaluate(async () => {
@@ -728,25 +823,14 @@ test.describe('Step 3A — Baseline-Safe GPU Cross-Filtering, 2D Brush/Spotlight
         const gaiaAndTeardown = await page.evaluate(async (pref) => {
             const { Deepgraph } = await import('/src/index.ts');
             const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+            const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
             const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
             const stage = document.getElementById('stage')!;
             const gaia = await Deepgraph.create(stage, {
                 url: '/samples/gaia_sample.arrowtiles',
+                preset: resolveDemoPreset,
                 powerPreference: pref,
-                encoding: {
-                    color: {
-                        field: 'bp_rp',
-                        scale: [0x1122aa, 0x55aadd, 0xffffff, 0xff9900, 0xcc2200],
-                        domain: [-5.0, 5.0],
-                    },
-                    size: {
-                        field: 'phot_g_mean_mag',
-                        domain: [21.0, 0.0],
-                        zoomReveal: [7 / 21, -1 / 21],
-                    },
-                },
             });
-            gaia.setViewOptions({ pipeline: 'optical' });
             gaia.fitView();
             const diag = (gaia as any)[INTERNAL_DIAGNOSTICS]();
             const d = performance.now() + 8000;

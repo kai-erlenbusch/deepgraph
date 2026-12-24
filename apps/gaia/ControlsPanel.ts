@@ -11,8 +11,8 @@ import type {
 } from '../../src/index.ts';
 import {
     buildScienceLensPatch,
-    GAIA_AWAITING_DR4_VIEWS,
     GAIA_SCIENCE_LENS_NAMES,
+    GAIA_UNBUILT_ARCHIVE_VIEWS,
 } from './gaiaPreset.ts';
 
 const SPATIAL_X_OPTION = '(Spatial X)';
@@ -294,7 +294,7 @@ export class ControlsPanel {
             aggregationMode:
                 vs.aggregation === 'points'
                     ? 'Log-Density Points'
-                    : 'Mean Field (HEALPix-style)',
+                    : 'Mean Field (Per-Pixel Mean)',
             colorField: vs.colorField,
             colorMin: vs.colorMin,
             colorMax: vs.colorMax,
@@ -308,6 +308,7 @@ export class ControlsPanel {
             sizeMin: vs.sizeMin,
             sizeMax: vs.sizeMax,
             sizeZoomReveal: vs.sizeZoomReveal,
+            opticalTone: vs.opticalTone,
             flipY: vs.flipY,
             pointSize: vs.pointSize,
             zoomBalance: vs.zoomBalance,
@@ -353,7 +354,7 @@ export class ControlsPanel {
             const isOpticalBaseline = state.mode === 'Gaia Baseline';
             const isCat = Boolean(this.plot.getCategories(state.colorField));
             const baseAgg: 'points' | 'mean_field' =
-                !isCat && state.aggregationMode === 'Mean Field (HEALPix-style)'
+                !isCat && state.aggregationMode === 'Mean Field (Per-Pixel Mean)'
                     ? 'mean_field'
                     : 'points';
 
@@ -374,6 +375,7 @@ export class ControlsPanel {
                 sizeMin: state.sizeMin,
                 sizeMax: state.sizeMax,
                 sizeZoomReveal: isOpticalBaseline ? state.sizeZoomReveal : null,
+                opticalTone: isOpticalBaseline ? state.opticalTone : null,
                 flipY: state.flipY,
                 pointSize: state.pointSize,
                 zoomBalance: state.zoomBalance,
@@ -449,6 +451,9 @@ export class ControlsPanel {
             if (app.patch.sizeMax !== undefined) state.sizeMax = app.patch.sizeMax;
             if ('sizeZoomReveal' in app.patch) {
                 state.sizeZoomReveal = app.patch.sizeZoomReveal ?? null;
+            }
+            if ('opticalTone' in app.patch) {
+                state.opticalTone = app.patch.opticalTone ?? null;
             }
             if (app.patch.smoothingKernel !== undefined) {
                 state.smoothingKernel = app.patch.smoothingKernel;
@@ -579,7 +584,7 @@ export class ControlsPanel {
 
         const chartFolder = gui.addFolder('Chart & Field Settings');
         chartFolder
-            .add(state, 'aggregationMode', ['Mean Field (HEALPix-style)', 'Log-Density Points'])
+            .add(state, 'aggregationMode', ['Mean Field (Per-Pixel Mean)', 'Log-Density Points'])
             .name('Field Blending')
             .onChange(pushStateToPlot);
         chartFolder
@@ -748,13 +753,13 @@ export class ControlsPanel {
         selGraphFolder.add(state, 'clearSelection').name('Clear Selection');
 
         if (isGaia) {
-            const dr4Folder = gui.addFolder('Awaiting Gaia DR4 Columns');
-            const dr4Info: Record<string, string> = {};
-            for (const item of GAIA_AWAITING_DR4_VIEWS) {
-                dr4Info[item.label] = item.requiredColumns;
-                dr4Folder.add(dr4Info, item.label).name(item.label).disable();
+            const unbuiltFolder = gui.addFolder('Not in This Archive Yet');
+            const unbuiltInfo: Record<string, string> = {};
+            for (const item of GAIA_UNBUILT_ARCHIVE_VIEWS) {
+                unbuiltInfo[item.label] = item.requiredColumns;
+                unbuiltFolder.add(unbuiltInfo, item.label).name(item.label).disable();
             }
-            dr4Folder.close();
+            unbuiltFolder.close();
         }
 
         this.refreshLegend();

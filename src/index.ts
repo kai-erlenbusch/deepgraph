@@ -33,6 +33,7 @@ export type {
     LassoPolygonClause,
     LoadDatasetOptions,
     NumericColumnStat,
+    OpticalToneMapping,
     PointHitEvent,
     PointSelectEvent,
     RectBrushClause,
@@ -45,4 +46,6 @@ export type {
     ViewOptionsPatch,
     ViewportState,
     ViewStateSnapshot,
+    ZoomRevealConfig,
+    ZoomRevealSpec,
 } from './lib/types.ts';

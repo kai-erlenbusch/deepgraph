@@ -163,7 +163,6 @@ describe('FilterGpuResources — RDP Lasso, Float64 Projection, Idle-Slot Planne
         const baseCtx: GpuFilterCapabilityContext = {
             isXSpatial: true,
             isYSpatial: true,
-            isTransitioning: false,
             xField: 'x_u16',
             yField: 'y_u16',
             colorField: 'model',
@@ -198,12 +197,21 @@ describe('FilterGpuResources — RDP Lasso, Float64 Projection, Idle-Slot Planne
         );
         assert.equal(planTooManyCols.supported, false);
 
-        // During a 2-second axis transition (`isTransitioning: true`), 0 extra slots free -> false
-        const planBusyTransition = planGpuFilterExecution(
+        // On a 1-spatial / 1-chart axis view (`isXSpatial: false`, `xField: 'turn'`), 1 idle slot remains free:
+        // supports 1 unmapped column (`num_of_tokens`) and rejects 2 unmapped columns (`num_of_tokens` + `language`).
+        const planOneFreeSlot = planGpuFilterExecution(
             { ranges: { num_of_tokens: [50, 400] } },
-            { ...baseCtx, isTransitioning: true }
+            { ...baseCtx, isXSpatial: false, xField: 'turn' }
         );
-        assert.equal(planBusyTransition.supported, false);
+        assert.equal(planOneFreeSlot.supported, true);
+        assert.equal(planOneFreeSlot.extraFilterField1, '');
+        assert.equal(planOneFreeSlot.extraFilterField2, 'num_of_tokens');
+
+        const planNoFreeSlots = planGpuFilterExecution(
+            { ranges: { num_of_tokens: [50, 400] } },
+            { ...baseCtx, isXSpatial: false, isYSpatial: false, xField: 'turn', yField: 'language' }
+        );
+        assert.equal(planNoFreeSlots.supported, false);
 
         // Cold column not in archive schema -> false
         const planCold = planGpuFilterExecution(
@@ -529,7 +537,6 @@ describe('deepgraph/mosaic — Division-Free DuckDB Lasso SQL & Real UW Mosaic C
                 planGpuFilterExecution(f, {
                     isXSpatial: true,
                     isYSpatial: true,
-                    isTransitioning: false,
                     xField: 'x_u16',
                     yField: 'y_u16',
                     colorField: 'model',

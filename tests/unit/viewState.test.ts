@@ -144,6 +144,36 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
         assert.equal(snap1.colorScale, 'turbo');
         assert.equal(snap1.colorMin, 0.0);
         assert.equal(snap1.colorMax, 3.0);
+
+        // Round-tripping `setEncoding(getEncoding())` (`applyEncoding(toEncoding())`) stays in 'optical'
+        // and preserves `ZoomRevealConfig` + `OpticalToneMapping` idempotently!
+        vs.applyEncoding(
+            {
+                size: {
+                    field: 'cad_y',
+                    domain: [21.0, 0.0],
+                    zoomReveal: {
+                        thresholds: [1 / 3, -1 / 21],
+                        logZoomStops: [1.2, 2.5, 4.5],
+                        midProgress: 1.5 / 8.0,
+                        feather: 1 / 21,
+                    },
+                },
+                opticalTone: {
+                    deepHighlightBoost: { logZoomRange: [5.2, 8.6], minT: 1.8 / 21, slope: 11.55 },
+                },
+            },
+            session.summary.stats
+        );
+        const exportedEnc = vs.toEncoding();
+        assert.equal(exportedEnc.pipeline, 'optical');
+        assert.equal('aggregation' in exportedEnc, false);
+        vs.applyEncoding(exportedEnc, session.summary.stats, session.summary.categories);
+        const snapRoundTrip = vs.snapshot();
+        assert.equal(snapRoundTrip.pipeline, 'optical');
+        assert.deepEqual(snapRoundTrip.opticalTone, {
+            deepHighlightBoost: { logZoomRange: [5.2, 8.6], minT: 1.8 / 21, slope: 11.55 },
+        });
     });
 
     it('defaults categorical chart axes to [0, K-1] and keeps 1D RTO strictly internal to GPU config', () => {
@@ -174,6 +204,7 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             computeMode: 1,
             categoricalDictionaries: session.summary.categories,
             colOrigins: {} as Record<string, number>,
+            setOpticalTone: () => {},
             updateEncoding: (next: any) => {
                 capturedNext = next;
                 return ['xy_u16', 'model', 'unix_ts'];

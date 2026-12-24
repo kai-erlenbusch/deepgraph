@@ -1,6 +1,6 @@
 {
   "name": "deepgraph",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Pure-WebGPU billion-point spatial pyramid, embedding, and ego-network visualization engine",
   "author": "Kai Erlenbusch <erlenbusch@uchicago.edu>",
   "license": "CC-BY-NC-4.0",

@@ -39,7 +39,6 @@ export interface GpuFilterCapabilityContext {
     yField: string;
     colorField: string;
     sizeField: string;
-    isTransitioning?: boolean;
     schemaFields: ReadonlyArray<string>;
     categories: Record<string, string[]>;
 }
@@ -375,7 +374,7 @@ export function unprojectCssToData64(
 /**
  * Determines whether `filter` can be evaluated 100% on the GPU uniform fast path (`Path A`),
  * and assigns up to 2 unmapped columns into idle `@binding(4)` / `@binding(5)` slots when
- * `isXSpatial && !isTransitioning` / `isYSpatial && !isTransitioning`.
+ * `isXSpatial` / `isYSpatial`.
  */
 export function planGpuFilterExecution(
     filter: DeepgraphFilter | null | undefined,
@@ -518,8 +517,8 @@ export function planGpuFilterExecution(
         }
     }
 
-    const slot1Free = ctx.isXSpatial && !ctx.isTransitioning;
-    const slot2Free = ctx.isYSpatial && !ctx.isTransitioning;
+    const slot1Free = ctx.isXSpatial;
+    const slot2Free = ctx.isYSpatial;
     const freeCount = (slot1Free ? 1 : 0) + (slot2Free ? 1 : 0);
 
     if (neededExtraCols.length > freeCount) {

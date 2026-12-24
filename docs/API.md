@@ -1,6 +1,6 @@
-# Deepgraph Public JavaScript / TypeScript API (`v0.1.3`)
+# Deepgraph Public JavaScript / TypeScript API (`v0.2.0`)
 
-> **Status:** `v0.1.3` (`npm install deepgraph`; license: `CC-BY-NC-4.0` + commercial license via `erlenbusch@uchicago.edu`).
+> **Status:** `v0.2.0` (`npm install deepgraph`; license: `CC-BY-NC-4.0` + commercial license via `erlenbusch@uchicago.edu`).
 
 `Deepgraph` is an embeddable WebGPU compute spatial-pyramid, embedding, and ego-network library for streaming multi-million to billion-point **`.arrowtiles` (`v0.1`)** archives over HTTP Range requests, local `File` handles, or custom byte-range transports (`CustomRangeSource`). Node coordinates come from `.arrowtiles` pyramids, precomputed 2D embeddings (UMAP, NCVis, t-SNE, PCA), or chart axes; browser-resident $O(V + E)$ force-directed layout simulation is intentionally out of scope.
 
@@ -151,6 +151,8 @@ type CustomColorStops = ReadonlyArray<number>;
 type AggregationStrategy = 'points' | 'mean_field';
 
 interface DeepgraphEncoding {
+  /** Rendering pipeline (`'cartesian'` default, or `'optical'` for 16-bit additive RGB splatting). */
+  pipeline?: 'cartesian' | 'optical';
   /** Column name for chart mode, `null` to reset to archive spatial X, or full axis descriptor. */
   x?: string | null | {
     field?: string | null;
@@ -176,9 +178,11 @@ interface DeepgraphEncoding {
     /** Signed `[start, end]` mapped to `[0..1]` (`[max, min]` reverses polarity so smaller values render larger/brighter). */
     domain?: [number, number];
     range?: [number, number];
-    /** Optional `[overviewMinT, deepMinT]` zoom-progressive low-end reveal in `'optical'` mode (`null`/omitted renders 100% of finite rows). */
-    zoomReveal?: [number, number] | null;
+    /** Optional `[overviewMinT, deepMinT]` or `ZoomRevealConfig` zoom-progressive low-end reveal in `'optical'` mode (`null`/omitted renders 100% of finite rows). */
+    zoomReveal?: [number, number] | ZoomRevealConfig | null;
   };
+  /** Optional HDR overview/deep-zoom contrast & exposure curve for `pipeline: 'optical'` (`null`/omitted uses neutral linear sizing and unit exposure). */
+  opticalTone?: OpticalToneMapping | null;
   /** Invert the Y axis (`true` for inverted-magnitude / HR diagrams). */
   flipY?: boolean;
   /** Spatial/pixel aggregation mode (`'points'` log-density or `'mean_field'` per-pixel mean). */

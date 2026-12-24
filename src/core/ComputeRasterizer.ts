@@ -13,7 +13,7 @@ type SplatEntry = 'main' | 'main_unselected' | 'main_selected';
 
 const SLOT_UNIFORM_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment is 256 bytes
 const UNIFORM_BINDING_SIZE = 256; // 64 x 4-byte scalars (16-byte aligned, exact 256-byte slot stride)
-const PALETTE_UNIFORM_BYTES = 84 * 4; // 64 categorical + 16 custom color stops + vec4(stopCount, 0, 0, 0) = 336 B
+const PALETTE_UNIFORM_BYTES = 96 * 4; // 64 categorical + 16 custom color stops + vec4 stopCount + 3xvec4 optical tone = 384 B
 
 function smoothstepCpu(edge0: number, edge1: number, x: number): number {
     const t = Math.max(0.0, Math.min(1.0, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
@@ -145,7 +145,7 @@ export class ComputeRasterizer {
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
 
-        // 84 x u32 = 336-byte uniform palette buffer (64 categorical + 16 custom stops + vec4 stopCount) so storage buffers stay <= 8
+        // 96 x u32 = 384-byte uniform palette & optical-tone buffer so storage buffers stay <= 8
         this.paletteBuffer = this.device.createBuffer({
             label: 'ComputeRasterizer_PaletteUniform',
             size: PALETTE_UNIFORM_BYTES,
@@ -312,8 +312,8 @@ struct SlotUniforms {
     flags: u32,
     dictLen: u32,
 
-    pad0: f32,
-    pad1: f32,
+    overviewContrastT: f32,
+    deepHighlightT: f32,
     kernelRadius: f32,
     extraFlags: u32,
 
@@ -359,6 +359,9 @@ struct PaletteUniforms {
     colors: array<vec4<u32>, 16>,
     customStops: array<vec4<u32>, 4>,
     customMeta: vec4<u32>,
+    optSizeContrast: vec4<f32>,
+    optOpacityContrast: vec4<f32>,
+    optFeatherAndDeep: vec4<f32>,
 };
 `;
 
@@ -604,11 +607,11 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     );
 }
 
-// Modes 0 & 3 (Optical Sky & Star Trails — D10):
+// Mode 0 (Additive Optical RGB Splatting — D10):
 // 16-bit channels in 2 x u32 (word0 = R16 | G16<<16, word1 = B16 | fluxTickets16<<16), scale 1.0 = 1024.0.
 // Reserves ticket = ceil(max(rU, gU, bU) / 16) (1..32) gated at <= 3840u (3840 * 16 = 61,440 < 65,535),
-// allowing up to 3,840 stars/pixel (40x higher than 96-hit cap) with zero R16->G16/B16 carry and 0.0000% shimmer
-// even on 80+ SM discrete GPUs where hundreds of warps hit Galactic-core pixels concurrently.
+// allowing up to 3,840 points/pixel (40x higher than 96-hit cap) with zero R16->G16/B16 carry and 0.0000% shimmer
+// even on 80+ SM discrete GPUs where hundreds of warps hit dense-core pixels concurrently.
 fn splat_optical_pixel(px: i32, py: i32, baseColor: vec3<f32>, safeAlpha: f32, exposure: f32) {
     if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight)) {
         return;
@@ -1037,15 +1040,12 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
             clamp(min(f32(u.screenWidth), f32(u.screenHeight)) / 720.0, 1.0, 8.0)
         );
         let hasZoomReveal = (u.extraFlags & 4u) != 0u;
-        let overviewT = select(
-            0.0,
-            1.0 - smoothstep(0.72, 1.18, u.logZoom),
-            hasZoomReveal
-        );
+        let overviewT = u.overviewContrastT;
+        let sc = palette.optSizeContrast;
         let ovSizeCurve = clamp(
-            0.96 + 0.72 * smoothstep(8.6 / 21.0, 11.8 / 21.0, normIntensity),
-            0.96,
-            1.68
+            sc.z + (sc.w - sc.z) * smoothstep(sc.x, sc.y, normIntensity),
+            min(sc.z, sc.w),
+            max(sc.z, sc.w)
         );
         let computedSize = max(
             0.05,
@@ -1055,16 +1055,19 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         diameterPx = u.pointSizeScale * targetPixels * instanceSize * extraZoomGrowth * opticalPxScale;
 
         let baseOpacity = mix(0.03, 0.055, opacityRamp);
-        let ovFadeT = smoothstep(8.0 / 21.0, 11.5 / 21.0, normIntensity);
-        let ovMagOp = mix(0.10, 1.24, ovFadeT * ovFadeT);
-        let revealFade = select(
+        let oc = palette.optOpacityContrast;
+        let ovFadeT = smoothstep(oc.x, oc.y, normIntensity);
+        let ovMagOp = mix(oc.z, oc.w, ovFadeT * ovFadeT);
+        let fd = palette.optFeatherAndDeep;
+        let cutoffFade = select(
             1.0,
-            clamp((normIntensity - u.bCutoff) * 21.0, 0.0, 1.0) * mix(1.0, ovMagOp, overviewT),
+            clamp((normIntensity - u.bCutoff) * fd.x, 0.0, 1.0),
             hasZoomReveal
         );
+        let revealFade = cutoffFade * mix(1.0, ovMagOp, overviewT);
         let autoBaseOp = clamp(baseOpacity * revealFade, 1.0 / 255.0, 1.0);
         let manualBaseOp = clamp(u.resolvedPointOpacity * revealFade, 1.0 / 255.0, 1.0);
-        let deepBrightBoost = 1.0 + deepReveal * max(0.0, normIntensity - (1.8 / 21.0)) * 11.55;
+        let deepBrightBoost = 1.0 + u.deepHighlightT * max(0.0, normIntensity - fd.y) * fd.z;
         dynamicOpacity = clamp(
             select(autoBaseOp, manualBaseOp, u.resolvedPointOpacity >= 0.0) * deepBrightBoost,
             1.0 / 255.0,
@@ -1123,7 +1126,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         return;
     }
 
-    // MODE 0: Optical Flux Sky Splatting (16-bit R16/G16/B16 at zoom <= 36 + Deep-Zoom Rescue > 36)
+    // MODE 0: Additive Optical RGB Splatting (16-bit R16/G16/B16 commutative accumulation)
     let subPivot0 = 1.35;
     if (diameterPx <= subPivot0) {
         let rawSubW = clamp((diameterPx / subPivot0) * (diameterPx / subPivot0), 0.02, 1.0);
@@ -1790,12 +1793,33 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         if (tileStore.paletteDirty && this.paletteBuffer) {
             const pal = tileStore.categoricalPalette;
             const stops = tileStore.customColorStops;
-            const palArr = new Uint32Array(84);
-            for (let i = 0; i < Math.min(pal.length, 64); i++) palArr[i] = pal[i] >>> 0;
+            const palBuf = new ArrayBuffer(PALETTE_UNIFORM_BYTES);
+            const palU32 = new Uint32Array(palBuf);
+            const palF32 = new Float32Array(palBuf);
+            for (let i = 0; i < Math.min(pal.length, 64); i++) palU32[i] = pal[i] >>> 0;
             const stopLen = Math.min(stops.length, 16);
-            for (let i = 0; i < stopLen; i++) palArr[64 + i] = stops[i] >>> 0;
-            palArr[80] = stopLen >= 2 ? stopLen : 0;
-            this.device.queue.writeBuffer(this.paletteBuffer, 0, palArr);
+            for (let i = 0; i < stopLen; i++) palU32[64 + i] = stops[i] >>> 0;
+            palU32[80] = stopLen >= 2 ? stopLen : 0;
+
+            const ot = tileStore.opticalTone;
+            const ov = ot?.overviewContrast;
+            palF32[84] = ov ? ov.sizeRamp[0] : 0.0;
+            palF32[85] = ov ? ov.sizeRamp[1] : 1.0;
+            palF32[86] = ov ? ov.sizeGain[0] : 1.0;
+            palF32[87] = ov ? ov.sizeGain[1] : 1.0;
+
+            palF32[88] = ov ? ov.opacityRamp[0] : 0.0;
+            palF32[89] = ov ? ov.opacityRamp[1] : 1.0;
+            palF32[90] = ov ? ov.opacityGain[0] : 1.0;
+            palF32[91] = ov ? ov.opacityGain[1] : 1.0;
+
+            palF32[92] = tileStore.opticalInvFeather;
+            const dh = ot?.deepHighlightBoost;
+            palF32[93] = dh ? dh.minT : 0.0;
+            palF32[94] = dh ? dh.slope : 0.0;
+            palF32[95] = 0.0;
+
+            this.device.queue.writeBuffer(this.paletteBuffer, 0, palBuf);
             tileStore.paletteDirty = false;
         }
 
@@ -1877,7 +1901,25 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             dpr,
             Math.min(8.0, Math.min(this.width, this.height) / 720.0)
         );
-        const overviewDiamLift = 0.35 * (1.0 - smoothstepCpu(0.72, 1.18, logZoom));
+        const opticalTone = tileStore.opticalTone;
+        const overviewContrastT =
+            isOptical && opticalTone?.overviewContrast
+                ? 1.0 -
+                  smoothstepCpu(
+                      opticalTone.overviewContrast.logZoomFade[0],
+                      opticalTone.overviewContrast.logZoomFade[1],
+                      logZoom
+                  )
+                : 0.0;
+        const deepHighlightT =
+            isOptical && opticalTone?.deepHighlightBoost
+                ? smoothstepCpu(
+                      opticalTone.deepHighlightBoost.logZoomRange[0],
+                      opticalTone.deepHighlightBoost.logZoomRange[1],
+                      logZoom
+                  )
+                : 0.0;
+        const overviewDiamLift = 0.35 * overviewContrastT;
         const maxDiamCss =
             (isOptical
                 ? 2.5 + overviewDiamLift + (6.0 - 2.5) * smoothstepCpu(5.20, 9.0, logZoom)
@@ -1892,15 +1934,24 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         const resolvedPointOpacity =
             tileStore.pointOpacity === 'auto' ? -1.0 : tileStore.pointOpacity;
 
-        // Baseline optical exposure across zoom <= 36 (1.0 at Z=0..3 incl. zoom=2.17; 0.35 at LMC Z=7 zoom=36),
-        // then smooth deep-zoom lift strictly above logZoom > 5.20 so M31 (zoom=48), M33, and LMC Z=8..10
-        // clear ACES's 0.00325 toe without altering Z=0..7 colors or brightness!
-        const zoomExcess = Math.max(0.0, Math.min(1.0, (zoomT - 0.30) / 0.50));
-        const pre8bExposure = 1.0 + (0.35 - 1.0) * zoomExcess;
-        const deepExposureLift =
-            0.28 * smoothstepCpu(5.20, 5.62, logZoom) +
-            0.72 * Math.pow(smoothstepCpu(6.50, 9.00, logZoom), 1.20);
-        const autoOpticalExposure = pre8bExposure + deepExposureLift;
+        // Default 'auto' exposure is unit 1.0 across both pipelines; presets with multi-decade
+        // dynamic range can supply a declarative `opticalTone.autoExposure` curve.
+        let autoOpticalExposure = 1.0;
+        if (opticalTone?.autoExposure) {
+            const ae = opticalTone.autoExposure;
+            if (ae.midZoomDip) {
+                const [z0, z1] = ae.midZoomDip.logZoomRange;
+                const dipT = Math.max(0.0, Math.min(1.0, (logZoom - z0) / Math.max(1e-6, z1 - z0)));
+                autoOpticalExposure = 1.0 + (ae.midZoomDip.minExposure - 1.0) * dipT;
+            }
+            if (ae.deepLifts) {
+                for (const lift of ae.deepLifts) {
+                    const s = smoothstepCpu(lift.logZoomRange[0], lift.logZoomRange[1], logZoom);
+                    const p = lift.power !== undefined ? Math.pow(s, lift.power) : s;
+                    autoOpticalExposure += lift.gain * p;
+                }
+            }
+        }
         const resolvedExposure = isOptical
             ? tileStore.exposure === 'auto'
                 ? autoOpticalExposure
@@ -1945,8 +1996,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             this.uniformU32[base + 30] = flags;
             this.uniformU32[base + 31] = dictLen;
 
-            this.uniformF32[base + 32] = 0.0;
-            this.uniformF32[base + 33] = 0.0;
+            this.uniformF32[base + 32] = overviewContrastT;
+            this.uniformF32[base + 33] = deepHighlightT;
             this.uniformF32[base + 34] = tileStore.kernelRadius;
             this.uniformU32[base + 35] = extraFlags;
 

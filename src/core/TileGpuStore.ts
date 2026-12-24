@@ -3,11 +3,112 @@ import type {
     BoundingBox,
     ColorScaleName,
     CustomColorStops,
+    OpticalToneMapping,
+    ZoomRevealSpec,
 } from '../lib/types.ts';
 
 export type BuiltinColorScaleName = ColorScaleName;
 
 export type AnyColorScaleName = BuiltinColorScaleName | CustomColorStops;
+
+export function cloneZoomReveal(zr: ZoomRevealSpec | null | undefined): ZoomRevealSpec | null {
+    if (!zr) return null;
+    if (Array.isArray(zr)) {
+        return [Number(zr[0]), Number(zr[1])];
+    }
+    return {
+        thresholds: [Number(zr.thresholds[0]), Number(zr.thresholds[1])],
+        ...(zr.logZoomStops
+            ? {
+                  logZoomStops:
+                      zr.logZoomStops.length === 3
+                          ? [
+                                Number(zr.logZoomStops[0]),
+                                Number(zr.logZoomStops[1]),
+                                Number(zr.logZoomStops[2]),
+                            ]
+                          : [Number(zr.logZoomStops[0]), Number(zr.logZoomStops[1])],
+              }
+            : {}),
+        ...(zr.midProgress !== undefined ? { midProgress: Number(zr.midProgress) } : {}),
+        ...(zr.feather !== undefined ? { feather: Number(zr.feather) } : {}),
+    };
+}
+
+export function cloneOpticalTone(
+    ot: OpticalToneMapping | null | undefined
+): OpticalToneMapping | null {
+    if (!ot) return null;
+    return {
+        ...(ot.overviewContrast
+            ? {
+                  overviewContrast: {
+                      logZoomFade: [
+                          Number(ot.overviewContrast.logZoomFade[0]),
+                          Number(ot.overviewContrast.logZoomFade[1]),
+                      ],
+                      sizeRamp: [
+                          Number(ot.overviewContrast.sizeRamp[0]),
+                          Number(ot.overviewContrast.sizeRamp[1]),
+                      ],
+                      sizeGain: [
+                          Number(ot.overviewContrast.sizeGain[0]),
+                          Number(ot.overviewContrast.sizeGain[1]),
+                      ],
+                      opacityRamp: [
+                          Number(ot.overviewContrast.opacityRamp[0]),
+                          Number(ot.overviewContrast.opacityRamp[1]),
+                      ],
+                      opacityGain: [
+                          Number(ot.overviewContrast.opacityGain[0]),
+                          Number(ot.overviewContrast.opacityGain[1]),
+                      ],
+                  },
+              }
+            : {}),
+        ...(ot.deepHighlightBoost
+            ? {
+                  deepHighlightBoost: {
+                      logZoomRange: [
+                          Number(ot.deepHighlightBoost.logZoomRange[0]),
+                          Number(ot.deepHighlightBoost.logZoomRange[1]),
+                      ],
+                      minT: Number(ot.deepHighlightBoost.minT),
+                      slope: Number(ot.deepHighlightBoost.slope),
+                  },
+              }
+            : {}),
+        ...(ot.autoExposure
+            ? {
+                  autoExposure: {
+                      ...(ot.autoExposure.midZoomDip
+                          ? {
+                                midZoomDip: {
+                                    logZoomRange: [
+                                        Number(ot.autoExposure.midZoomDip.logZoomRange[0]),
+                                        Number(ot.autoExposure.midZoomDip.logZoomRange[1]),
+                                    ],
+                                    minExposure: Number(ot.autoExposure.midZoomDip.minExposure),
+                                },
+                            }
+                          : {}),
+                      ...(ot.autoExposure.deepLifts
+                          ? {
+                                deepLifts: ot.autoExposure.deepLifts.map((l) => ({
+                                    logZoomRange: [
+                                        Number(l.logZoomRange[0]),
+                                        Number(l.logZoomRange[1]),
+                                    ] as [number, number],
+                                    gain: Number(l.gain),
+                                    ...(l.power !== undefined ? { power: Number(l.power) } : {}),
+                                })),
+                            }
+                          : {}),
+                  },
+              }
+            : {}),
+    };
+}
 
 export interface InternalAxisConfig {
     field: string;
@@ -24,7 +125,7 @@ export interface InternalEncodingConfig {
         field: string;
         domain: [number, number];
         range: [number, number];
-        zoomReveal: [number, number] | null;
+        zoomReveal: ZoomRevealSpec | null;
     };
 }
 
@@ -115,6 +216,8 @@ export class TileGpuStore {
     public globalTimeSec = 0.0;
     public hasZoomReveal = false;
     public opticalIntensityCutoff = -1e9;
+    public opticalInvFeather = 20.0;
+    public opticalTone: OpticalToneMapping | null = null;
     public rootBounds: BoundingBox;
 
     public categoricalDictionaries: Record<string, string[]> = {};
@@ -216,6 +319,16 @@ export class TileGpuStore {
         return Array.from(cols);
     }
 
+    public setOpticalTone(next: OpticalToneMapping | null): void {
+        const cloned = cloneOpticalTone(next);
+        const prevJson = JSON.stringify(this.opticalTone);
+        const nextJson = JSON.stringify(cloned);
+        if (prevJson !== nextJson) {
+            this.opticalTone = cloned;
+            this.paletteDirty = true;
+        }
+    }
+
     public updateEncoding(nextConfig: InternalEncodingConfig, animateAxes = true): string[] {
         const prev = this.currentConfig;
         const axesChanged =
@@ -240,7 +353,7 @@ export class TileGpuStore {
                     ...prev.size,
                     domain: [...prev.size.domain],
                     range: [...prev.size.range],
-                    zoomReveal: prev.size.zoomReveal ? [...prev.size.zoomReveal] : null,
+                    zoomReveal: cloneZoomReveal(prev.size.zoomReveal),
                 },
             };
             this.isTransitioning = true;
@@ -273,7 +386,7 @@ export class TileGpuStore {
                 ...nextConfig.size,
                 domain: [...nextConfig.size.domain],
                 range: [...nextConfig.size.range],
-                zoomReveal: nextConfig.size.zoomReveal ? [...nextConfig.size.zoomReveal] : null,
+                zoomReveal: cloneZoomReveal(nextConfig.size.zoomReveal),
             },
         };
 
@@ -321,22 +434,50 @@ export class TileGpuStore {
         }
 
         const zr = this.currentConfig.size.zoomReveal;
-        if (zr && Number.isFinite(zr[0]) && Number.isFinite(zr[1])) {
+        const thresholds = Array.isArray(zr) ? zr : zr?.thresholds;
+        if (thresholds && Number.isFinite(thresholds[0]) && Number.isFinite(thresholds[1])) {
             const relZoom = (cameraZoom || 1.0) / Math.max(1e-30, baseZoom);
             const currentZoom = Math.log2(Math.max(0.1, relZoom));
+            const stops = !Array.isArray(zr) && zr?.logZoomStops ? zr.logZoomStops : [1.0, 5.0];
             let p = 0.0;
-            if (currentZoom <= 1.2) {
-                p = 0.0;
-            } else if (currentZoom <= 2.5) {
-                p = ((currentZoom - 1.2) / 1.3) * (1.5 / 8.0);
-            } else if (currentZoom <= 4.5) {
-                const t = (currentZoom - 2.5) / 2.0;
-                p = (1.5 + t * (2.0 - t) * 6.5) / 8.0;
+            if (stops.length === 3) {
+                const [z0, z1, z2] = stops;
+                const midP = Math.max(
+                    0.0,
+                    Math.min(1.0, !Array.isArray(zr) && zr?.midProgress !== undefined ? zr.midProgress : 0.5)
+                );
+                if (currentZoom <= z0) {
+                    p = 0.0;
+                } else if (currentZoom <= z1) {
+                    p = ((currentZoom - z0) / Math.max(1e-6, z1 - z0)) * midP;
+                } else if (currentZoom <= z2) {
+                    const t = (currentZoom - z1) / Math.max(1e-6, z2 - z1);
+                    p = midP + t * (2.0 - t) * (1.0 - midP);
+                } else {
+                    p = 1.0;
+                }
             } else {
-                p = 1.0;
+                const [z0, z1] = stops;
+                if (currentZoom <= z0) {
+                    p = 0.0;
+                } else if (currentZoom >= z1) {
+                    p = 1.0;
+                } else {
+                    const t = (currentZoom - z0) / Math.max(1e-6, z1 - z0);
+                    p = t * t * (3.0 - 2.0 * t);
+                }
+            }
+            const feather =
+                !Array.isArray(zr) && zr?.feather !== undefined && Number.isFinite(zr.feather)
+                    ? Math.max(1e-4, zr.feather)
+                    : 0.05;
+            const nextInvFeather = 1.0 / feather;
+            if (Math.abs(nextInvFeather - this.opticalInvFeather) > 1e-6) {
+                this.opticalInvFeather = nextInvFeather;
+                this.paletteDirty = true;
             }
             this.hasZoomReveal = true;
-            this.opticalIntensityCutoff = zr[0] + p * (zr[1] - zr[0]);
+            this.opticalIntensityCutoff = thresholds[0] + p * (thresholds[1] - thresholds[0]);
         } else {
             this.hasZoomReveal = false;
             this.opticalIntensityCutoff = -1e9;

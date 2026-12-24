@@ -555,7 +555,6 @@ export class ViewerLayer implements DeepgraphPlot {
             yField,
             colorField: cfg.color.field,
             sizeField: cfg.size.field,
-            isTransitioning: this.tileStore.isTransitioning,
             schemaFields: this.session?.summary.schemaFields ?? [],
             categories: this.tileStore.categoricalDictionaries,
         };

@@ -206,6 +206,51 @@ export interface ColorChannelEncoding {
     invert?: boolean;
 }
 
+export interface ZoomRevealConfig {
+    /** Normalized `[overviewMinT, deepMinT]` thresholds in `size.domain` units (`t = (val - domain[0]) / (domain[1] - domain[0])`). */
+    thresholds: [number, number];
+    /** Optional `[startLogZoom, endLogZoom]` or 3-knot `[startLogZoom, midLogZoom, endLogZoom]` schedule (`[1.0, 5.0]` default). */
+    logZoomStops?: [number, number] | [number, number, number];
+    /** Optional progress `[0..1]` at the middle knot when `logZoomStops` has 3 knots (`0.5` default). */
+    midProgress?: number;
+    /** Normalized `[0..1]` opacity feather width above the active cutoff (`0.05` default). */
+    feather?: number;
+}
+
+export type ZoomRevealSpec = [number, number] | ZoomRevealConfig;
+
+/**
+ * Optional high-dynamic-range contrast & zoom-exposure transfer profile for `pipeline: 'optical'`.
+ * All `t` thresholds are normalized `[0..1]` positions within `size.domain`.
+ * When omitted (`null` / `undefined`), `'optical'` mode uses dataset-neutral linear sizing,
+ * unit opacity weight, and unit `'auto'` exposure (`1.0`).
+ */
+export interface OpticalToneMapping {
+    overviewContrast?: {
+        logZoomFade: [number, number];
+        sizeRamp: [number, number];
+        sizeGain: [number, number];
+        opacityRamp: [number, number];
+        opacityGain: [number, number];
+    };
+    deepHighlightBoost?: {
+        logZoomRange: [number, number];
+        minT: number;
+        slope: number;
+    };
+    autoExposure?: {
+        midZoomDip?: {
+            logZoomRange: [number, number];
+            minExposure: number;
+        };
+        deepLifts?: ReadonlyArray<{
+            logZoomRange: [number, number];
+            gain: number;
+            power?: number;
+        }>;
+    };
+}
+
 export interface SizeChannelEncoding {
     field: string;
     /**
@@ -216,12 +261,11 @@ export interface SizeChannelEncoding {
     domain?: [number, number];
     range?: [number, number];
     /**
-     * Optional zoom-progressive low-end reveal `[overviewMinT, deepMinT]` in normalized
-     * `domain` units (`t = (val - domain[0]) / (domain[1] - domain[0])`), ramping smoothly
-     * from `overviewMinT` at `log2(relZoom) <= 1.2` to `deepMinT` at `log2(relZoom) >= 4.5`
-     * in `'optical'` mode. When omitted (default), 100% of finite rows render at all zooms.
+     * Optional zoom-progressive low-end reveal (`[overviewMinT, deepMinT]` or `ZoomRevealConfig`)
+     * in normalized `domain` units (`t = (val - domain[0]) / (domain[1] - domain[0])`) for
+     * `'optical'` mode. When omitted (default), 100% of finite rows render at all zooms.
      */
-    zoomReveal?: [number, number] | null;
+    zoomReveal?: ZoomRevealSpec | null;
 }
 
 /**
@@ -230,6 +274,7 @@ export interface SizeChannelEncoding {
  * - Passing `x: null` or `y: null` in `setEncoding` resets an axis back to archive spatial positions.
  */
 export interface DeepgraphEncoding {
+    pipeline?: RenderPipelineMode;
     x?: string | null | AxisChannelEncoding;
     y?: string | null | AxisChannelEncoding;
     color?: string | null | ColorChannelEncoding;
@@ -246,6 +291,8 @@ export interface DeepgraphEncoding {
     pointOpacity?: 'auto' | number;
     /** Tone-mapping exposure multiplier, or `'auto'` (`'auto'` default). */
     exposure?: 'auto' | number;
+    /** Optional HDR overview/deep-zoom transfer profile for `pipeline: 'optical'`. */
+    opticalTone?: OpticalToneMapping | null;
 }
 
 export interface NumericColumnStat {
@@ -305,12 +352,13 @@ export interface ViewOptionsPatch {
     sizeMin?: number;
     sizeMax?: number;
     sizeRange?: [number, number];
-    sizeZoomReveal?: [number, number] | null;
+    sizeZoomReveal?: ZoomRevealSpec | null;
     flipY?: boolean;
     pointSize?: number;
     zoomBalance?: number;
     pointOpacity?: 'auto' | number;
     exposure?: 'auto' | number;
+    opticalTone?: OpticalToneMapping | null;
 }
 
 export interface ViewStateSnapshot {
@@ -338,13 +386,14 @@ export interface ViewStateSnapshot {
     sizeMin: number;
     sizeMax: number;
     sizeRange: [number, number];
-    sizeZoomReveal: [number, number] | null;
+    sizeZoomReveal: ZoomRevealSpec | null;
     flipY: boolean;
     effectiveFlipY: boolean;
     pointSize: number;
     zoomBalance: number;
     pointOpacity: 'auto' | number;
     exposure: 'auto' | number;
+    opticalTone: OpticalToneMapping | null;
 }
 
 export interface DatasetMetadataSummary {

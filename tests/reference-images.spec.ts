@@ -1,5 +1,14 @@
 import { test, expect } from '@playwright/test';
 import { Table, tableFromArrays, tableToIPC } from '@uwdata/flechette';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+const hasRealLmsys25k =
+    fs.existsSync(path.resolve(rootDir, '..', 'arrowtiles', 'samples', 'lmsys_d7_proportional_25k.arrowtiles')) ||
+    fs.existsSync(path.resolve(rootDir, '..', 'duckdb-arrowtiles', 'samples', 'lmsys_d7_proportional_25k.arrowtiles'));
 
 /**
  * Reference images & algorithmic monotonicity guards across non-astronomy (LMSys + synthetic
@@ -379,6 +388,20 @@ test('synthetic size domain [1..100] straddling 30 renders strictly monotonicall
         await waitTileReady();
         const opticalEnergies = await measurePointEnergies();
 
+        // Round-tripping `setEncoding(getEncoding())` MUST stay in 'optical' mode with 0 energy drift!
+        plot.setEncoding(plot.getEncoding());
+        await waitTileReady();
+        const roundTripPipeline = plot.getViewState().pipeline;
+        const roundTripOpticalEnergies = await measurePointEnergies();
+
+        // A `zoomReveal` threshold far below `t >= 0` (`[-1.0, -1.0]`, hiding nothing) MUST NOT
+        // alter brightness (`0.000%` energy change on dataset-neutral default optical mode)!
+        plot.setViewOptions({
+            sizeZoomReveal: [-1.0, -1.0],
+        });
+        await waitTileReady();
+        const noOpRevealEnergies = await measurePointEnergies();
+
         // Opt-in zoomReveal: [0.32, 0.0] at overview zoom=1 culls t < 0.32 (10, 25, 30 -> t <= 0.293)
         // while rendering 35 (t = 0.343) and 80 (t = 0.798) monotonically!
         plot.setViewOptions({
@@ -391,6 +414,9 @@ test('synthetic size domain [1..100] straddling 30 renders strictly monotonicall
         return {
             cartesianEnergies,
             opticalEnergies,
+            roundTripPipeline,
+            roundTripOpticalEnergies,
+            noOpRevealEnergies,
             revealEnergies,
             stats: getGpuStats(),
         };
@@ -401,6 +427,9 @@ test('synthetic size domain [1..100] straddling 30 renders strictly monotonicall
     expect(bandEnergies.stats.liveBuffers).toBe(0);
     expect(bandEnergies.stats.liveTextures).toBe(0);
     expect(bandEnergies.stats.liveBytes).toBe(0);
+    expect(bandEnergies.roundTripPipeline).toBe('optical');
+    expect(bandEnergies.roundTripOpticalEnergies).toEqual(bandEnergies.opticalEnergies);
+    expect(bandEnergies.noOpRevealEnergies).toEqual(bandEnergies.opticalEnergies);
 
     const [c10, c25, c30, c35, c80] = bandEnergies.cartesianEnergies;
     expect(c10).toBeGreaterThan(0);
@@ -509,6 +538,92 @@ test('every Gaia view matches its reference image', async ({ page }) => {
     const teardownStats = await page.evaluate(async () => {
         const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
         (window as any).__ref.plot.destroy();
+        return getGpuStats();
+    });
+    expect(teardownStats.liveDevices).toBe(0);
+    expect(teardownStats.liveBuffers).toBe(0);
+    expect(teardownStats.liveTextures).toBe(0);
+    expect(teardownStats.liveBytes).toBe(0);
+    expect(errors).toEqual([]);
+});
+
+test('LMSys 25k real UMAP clusters match their reference image', async ({ page }) => {
+    test.skip(allowDgpu, 'Reference images are recorded on the integrated GPU');
+    test.skip(!hasRealLmsys25k, 'Local lmsys_d7_proportional_25k.arrowtiles fixture is not present');
+    test.setTimeout(90000);
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => {
+        if (m.type() === 'error') errors.push(m.text());
+    });
+    await page.route('**/__lmsys_real_clusters.html', (route) =>
+        route.fulfill({
+            contentType: 'text/html; charset=utf-8',
+            body: '<!doctype html><body style="margin:0;background:#111"><div id="stage" style="width:480px;height:270px"></div></body>',
+        })
+    );
+    await page.goto('/__lmsys_real_clusters.html');
+
+    const adapterVendor = await page.evaluate(async () => {
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'low-power' });
+        return String((adapter as any)?.info?.vendor ?? '').toLowerCase();
+    });
+    test.skip(adapterVendor !== 'intel', 'Exact PNG reference snapshots are recorded on Intel iGPU');
+
+    await page.evaluate(async () => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+        const { Deepgraph } = await import('/src/index.ts');
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: '/samples/lmsys_d7_proportional_25k.arrowtiles',
+            powerPreference: 'low-power',
+            encoding: {
+                pipeline: 'cartesian',
+                color: { field: 'clusters_14' },
+                size: { field: 'num_of_tokens', domain: [1, 2048], range: [0.8, 3.2] },
+                aggregation: 'points',
+            },
+        });
+        plot.fitView();
+        (window as any).__lmsysReal = { plot, diag: (plot as any)[INTERNAL_DIAGNOSTICS]() };
+    });
+
+    await page.waitForTimeout(300);
+    await expect
+        .poll(
+            () =>
+                page.evaluate(() => {
+                    const d = (window as any).__lmsysReal.diag;
+                    const tm = d.getTileManager();
+                    const shown = d.tileStore.slots.filter((s: any) => s?.visible && s.activeRows > 0);
+                    return (
+                        !d.tileStore.isTransitioning &&
+                        shown.length >= 5 &&
+                        shown.every((s: any) => d.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+                        tm.loadingTiles.size === 0 &&
+                        tm.queue.size === 0 &&
+                        tm.queue.pending === 0
+                    );
+                }),
+            { timeout: 25000 }
+        )
+        .toBe(true);
+    await page.evaluate(
+        () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+    );
+
+    expect(await page.locator('#stage canvas').first().screenshot()).toMatchSnapshot(
+        'lmsys-25k-real-clusters-points.png',
+        {
+            threshold: 0,
+            maxDiffPixelRatio: 0,
+        }
+    );
+
+    const teardownStats = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        (window as any).__lmsysReal.plot.destroy();
         return getGpuStats();
     });
     expect(teardownStats.liveDevices).toBe(0);

@@ -2,8 +2,10 @@ import type {
     CustomColorStops,
     DeepgraphPreset,
     DeepgraphPresetResolver,
+    OpticalToneMapping,
     TileSource,
     ViewOptionsPatch,
+    ZoomRevealConfig,
 } from '../../src/index.ts';
 
 /** 5-stop perceptual stellar blackbody ramp (`bp_rp` blue -> white -> gold -> red) over `[-5.0, 5.0]`. */
@@ -25,10 +27,45 @@ export const GAIA_TEFF_STOPS: CustomColorStops = [
 ];
 
 /**
- * Normalized `[overviewMinT, deepMinT]` zoom-progressive faint-star reveal for reversed
- * `[21.0, 0.0]` apparent G-band magnitude (`1/3` -> `G <= 14.0` at overview, `-1/21` -> `G <= 22.0` at deep zoom).
+ * 3-knot zoom-progressive faint-star reveal for reversed `[21.0, 0.0]` apparent G-band magnitude
+ * (`1/3` -> `G <= 14.0` at overview `logZoom <= 1.2`, ramping to `-1/21` -> `G <= 22.0` at `logZoom >= 4.5`).
  */
-export const GAIA_ZOOM_REVEAL: [number, number] = [7 / 21, -1 / 21];
+export const GAIA_ZOOM_REVEAL: ZoomRevealConfig = {
+    thresholds: [7 / 21, -1 / 21],
+    logZoomStops: [1.2, 2.5, 4.5],
+    midProgress: 1.5 / 8.0,
+    feather: 1 / 21,
+};
+
+/**
+ * Multi-magnitude astronomical optical dynamic-range & exposure profile for Gaia all-sky splatting:
+ * - compresses dense Galactic-bulge saturation at mid-zoom (`0.35`) while lifting faint extragalactic
+ *   resolved fields (M31, M33, LMC/SMC) past `logZoom > 5.20`.
+ */
+export const GAIA_OPTICAL_TONE: OpticalToneMapping = {
+    overviewContrast: {
+        logZoomFade: [0.72, 1.18],
+        sizeRamp: [8.6 / 21, 11.8 / 21],
+        sizeGain: [0.96, 1.68],
+        opacityRamp: [8.0 / 21, 11.5 / 21],
+        opacityGain: [0.10, 1.24],
+    },
+    deepHighlightBoost: {
+        logZoomRange: [5.20, 8.60],
+        minT: 1.8 / 21,
+        slope: 11.55,
+    },
+    autoExposure: {
+        midZoomDip: {
+            logZoomRange: [1.80, 4.80],
+            minExposure: 0.35,
+        },
+        deepLifts: [
+            { logZoomRange: [5.20, 5.62], gain: 0.28 },
+            { logZoomRange: [6.50, 9.00], gain: 0.72, power: 1.20 },
+        ],
+    },
+};
 
 export const GAIA_FALLBACK_STATS: Record<string, { min: number; max: number }> = {
     phot_g_mean_mag: { min: 0.0, max: 21.0 },
@@ -47,6 +84,7 @@ export const GAIA_DEMO_PRESET: DeepgraphPreset = {
     fallbackStats: GAIA_FALLBACK_STATS,
     renderPipeline: 'optical',
     defaultEncoding: {
+        pipeline: 'optical',
         flipY: false,
         color: {
             field: 'bp_rp',
@@ -58,6 +96,7 @@ export const GAIA_DEMO_PRESET: DeepgraphPreset = {
             domain: [21.0, 0.0],
             zoomReveal: GAIA_ZOOM_REVEAL,
         },
+        opticalTone: GAIA_OPTICAL_TONE,
     },
 };
 
@@ -101,22 +140,27 @@ export const GAIA_SCIENCE_LENS_NAMES = [
     'Custom Chart Mode',
 ] as const;
 
-export const GAIA_AWAITING_DR4_VIEWS: ReadonlyArray<{
+/**
+ * Remaining ESA `iow_20230613` composite maps not yet materialized in the local 8-column `.arrowtiles`
+ * build (columns exist in ESA DR3/DR4 catalogs; motion views additionally await app-level EdgeOverlay/LIC).
+ */
+export const GAIA_UNBUILT_ARCHIVE_VIEWS: ReadonlyArray<{
     label: string;
     requiredColumns: string;
 }> = [
-    { label: 'Stellar Age (FLAME)', requiredColumns: 'age_flame (Gaia DR4)' },
-    { label: 'Dust Reddening (G - G_RVS)', requiredColumns: 'phot_grvs_mean_mag (Gaia DR4)' },
-    { label: 'RR Lyrae Metallicity', requiredColumns: 'vari_rrlyrae [Fe/H] (Gaia DR4)' },
-    { label: 'Stellar Extinction (A0)', requiredColumns: 'azero_gspphot (Gaia DR4)' },
-    { label: 'Interstellar Medium (DIB)', requiredColumns: 'dib_lambda / ew_dib (Gaia DR4)' },
-    { label: 'Chemical Composition [M/H]', requiredColumns: 'mh_gspphot / fem_gspspec (Gaia DR4)' },
-    { label: '<100 pc 6D Proper-Motion Arcs', requiredColumns: 'EdgeOverlay proper-motion arcs (Gaia DR4)' },
+    { label: '1. Star Trails (+400 kyr)', requiredColumns: 'parallax_error + app EdgeOverlay trails' },
+    { label: '2. Stellar Age (FLAME)', requiredColumns: 'astrophysical_parameters.age_flame' },
+    { label: '3. Dust Reddening (G - G_RVS)', requiredColumns: 'gaia_source.grvs_mag' },
+    { label: '4. RR Lyrae Metallicity', requiredColumns: 'vari_rrlyrae.metallicity' },
+    { label: '5. Stellar Extinction (A0)', requiredColumns: 'gaia_source.azero_gspphot' },
+    { label: '6. Interstellar Medium (DIB)', requiredColumns: 'astrophysical_parameters.dibew_gspspec' },
+    { label: '8. Chemical Map [M/H]', requiredColumns: 'astrophysical_parameters.mh_gspspec' },
+    { label: '9. 3D Motion Streamlines', requiredColumns: 'parallax_error + app streamlines / LIC' },
 ];
 
 export interface ScienceLensApplication {
     modeLabel: 'Gaia Baseline' | 'Chart Mode';
-    aggregationLabel?: 'Mean Field (HEALPix-style)' | 'Additive Points';
+    aggregationLabel?: 'Mean Field (Per-Pixel Mean)' | 'Additive Points';
     patch: ViewOptionsPatch;
     sliderColorBounds?: [number, number];
     sliderSizeBounds?: [number, number];
@@ -145,6 +189,7 @@ export function buildScienceLensPatch(
                 sizeMin: 21.0,
                 sizeMax: 0.0,
                 sizeZoomReveal: GAIA_ZOOM_REVEAL,
+                opticalTone: GAIA_OPTICAL_TONE,
                 lightBackground: false,
                 invertScale: false,
             },
@@ -154,7 +199,7 @@ export function buildScienceLensPatch(
     if (lens === 'Effective Temperature (GSP-Phot Teff)') {
         return {
             modeLabel: 'Chart Mode',
-            aggregationLabel: 'Mean Field (HEALPix-style)',
+            aggregationLabel: 'Mean Field (Per-Pixel Mean)',
             sliderColorBounds: [3000.0, 10000.0],
             sliderSizeBounds: [0.0, 21.0],
             patch: {
@@ -171,6 +216,7 @@ export function buildScienceLensPatch(
                 sizeMin: 0.0,
                 sizeMax: 21.0,
                 sizeZoomReveal: null,
+                opticalTone: null,
                 smoothingKernel: 1,
                 invertScale: true,
                 lightBackground: true,
@@ -181,7 +227,7 @@ export function buildScienceLensPatch(
     if (lens === 'Radial Velocities (Mean km/s)') {
         return {
             modeLabel: 'Chart Mode',
-            aggregationLabel: 'Mean Field (HEALPix-style)',
+            aggregationLabel: 'Mean Field (Per-Pixel Mean)',
             sliderColorBounds: [-150.0, 150.0],
             sliderSizeBounds: [0.0, 21.0],
             patch: {
@@ -191,16 +237,17 @@ export function buildScienceLensPatch(
                 yField: null,
                 flipY: false,
                 colorField: 'radial_velocity',
-                colorScale: 'rdbu',
+                colorScale: 'magma',
                 colorMin: -42.0,
                 colorMax: 42.0,
                 sizeField: gaiaMagCol,
                 sizeMin: 0.0,
                 sizeMax: 21.0,
                 sizeZoomReveal: null,
+                opticalTone: null,
                 smoothingKernel: 1,
                 invertScale: false,
-                lightBackground: true,
+                lightBackground: false,
             },
         };
     }
@@ -225,6 +272,7 @@ export function buildScienceLensPatch(
                 sizeMin: 0.0,
                 sizeMax: 20.0,
                 sizeZoomReveal: null,
+                opticalTone: null,
                 invertScale: false,
                 lightBackground: false,
             },
@@ -237,10 +285,11 @@ export function buildScienceLensPatch(
         patch: {
             pipeline: 'cartesian',
             aggregation:
-                currentAggregationLabel === 'Mean Field (HEALPix-style)'
+                currentAggregationLabel === 'Mean Field (Per-Pixel Mean)'
                     ? 'mean_field'
                     : 'points',
             sizeZoomReveal: null,
+            opticalTone: null,
         },
     };
 }

@@ -49,7 +49,36 @@ def _(Path, os):
 @app.cell
 def _(dg, gaia_archive, mo, power_pref, transport_pref):
     gaia_blackbody_stops = [0x1122AA, 0x55AADD, 0xFFFFFF, 0xFF9900, 0xCC2200]
-    gaia_zoom_reveal = [7.0 / 21.0, -1.0 / 21.0]
+    gaia_zoom_reveal = {
+        "thresholds": [7.0 / 21.0, -1.0 / 21.0],
+        "logZoomStops": [1.2, 2.5, 4.5],
+        "midProgress": 1.5 / 8.0,
+        "feather": 1.0 / 21.0,
+    }
+    gaia_optical_tone = {
+        "overviewContrast": {
+            "logZoomFade": [0.72, 1.18],
+            "sizeRamp": [8.6 / 21.0, 11.8 / 21.0],
+            "sizeGain": [0.96, 1.68],
+            "opacityRamp": [8.0 / 21.0, 11.5 / 21.0],
+            "opacityGain": [0.10, 1.24],
+        },
+        "deepHighlightBoost": {
+            "logZoomRange": [5.20, 8.60],
+            "minT": 1.8 / 21.0,
+            "slope": 11.55,
+        },
+        "autoExposure": {
+            "midZoomDip": {
+                "logZoomRange": [1.80, 4.80],
+                "minExposure": 0.35,
+            },
+            "deepLifts": [
+                {"logZoomRange": [5.20, 5.62], "gain": 0.28},
+                {"logZoomRange": [6.50, 9.00], "gain": 0.72, "power": 1.20},
+            ],
+        },
+    }
 
     projection_toggle = mo.ui.radio(
         options={
@@ -69,6 +98,7 @@ def _(dg, gaia_archive, mo, power_pref, transport_pref):
             y="y_hammer",
             row_id="row_id",
             encoding={
+                "pipeline": "optical",
                 "color": {
                     "field": "bp_rp",
                     "scale": gaia_blackbody_stops,
@@ -79,6 +109,7 @@ def _(dg, gaia_archive, mo, power_pref, transport_pref):
                     "domain": [21.0, 0.0],
                     "zoomReveal": gaia_zoom_reveal,
                 },
+                "opticalTone": gaia_optical_tone,
                 "flipY": False,
             },
             view_options={"pipeline": "optical", "flipY": False},
@@ -88,13 +119,26 @@ def _(dg, gaia_archive, mo, power_pref, transport_pref):
             height=620,
         )
     )
-    return gaia_blackbody_stops, gaia_scatter, gaia_zoom_reveal, projection_toggle
+    return (
+        gaia_blackbody_stops,
+        gaia_optical_tone,
+        gaia_scatter,
+        gaia_zoom_reveal,
+        projection_toggle,
+    )
 
 
 @app.cell
-def _(gaia_blackbody_stops, gaia_scatter, gaia_zoom_reveal, projection_toggle):
+def _(
+    gaia_blackbody_stops,
+    gaia_optical_tone,
+    gaia_scatter,
+    gaia_zoom_reveal,
+    projection_toggle,
+):
     if projection_toggle.value == "cmd":
         gaia_scatter.widget.encoding = {
+            "pipeline": "cartesian",
             "x": {"field": "bp_rp", "domain": [-0.6, 4.5]},
             "y": {"field": "phot_g_mean_mag", "domain": [3.0, 21.5]},
             "color": {"field": "bp_rp", "scale": "coolwarm", "domain": [-0.5, 3.5]},
@@ -104,6 +148,7 @@ def _(gaia_blackbody_stops, gaia_scatter, gaia_zoom_reveal, projection_toggle):
                 "range": [0.55, 2.4],
                 "zoomReveal": None,
             },
+            "opticalTone": None,
             "flipY": True,
             "aggregation": "points",
         }
@@ -114,9 +159,9 @@ def _(gaia_blackbody_stops, gaia_scatter, gaia_zoom_reveal, projection_toggle):
         }
         gaia_scatter.widget.fit_view()
     else:
-        # Set `encoding` (including `"flipY": False` so the 2s CMD -> Sky morph transitions atomically!)
-        # BEFORE `view_options={"pipeline": "optical"}` so optical RGB mode stays active!
+        # Set `encoding` (including `"flipY": False` and `"pipeline": "optical"` so the 2s CMD -> Sky morph transitions atomically!)
         gaia_scatter.widget.encoding = {
+            "pipeline": "optical",
             "x": None,
             "y": None,
             "color": {
@@ -129,6 +174,7 @@ def _(gaia_blackbody_stops, gaia_scatter, gaia_zoom_reveal, projection_toggle):
                 "domain": [21.0, 0.0],
                 "zoomReveal": gaia_zoom_reveal,
             },
+            "opticalTone": gaia_optical_tone,
             "flipY": False,
         }
         gaia_scatter.widget.view_options = {"pipeline": "optical", "flipY": False}

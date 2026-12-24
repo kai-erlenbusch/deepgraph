@@ -1,12 +1,19 @@
-import type { AnyColorScaleName, TileGpuStore } from '../core/TileGpuStore.ts';
+import {
+    cloneOpticalTone,
+    cloneZoomReveal,
+    type AnyColorScaleName,
+    type TileGpuStore,
+} from '../core/TileGpuStore.ts';
 import type { DatasetSession } from './DatasetSession.ts';
 import type {
     AggregationStrategy,
     DeepgraphEncoding,
     DeepgraphPreset,
+    OpticalToneMapping,
     RenderPipelineMode,
     ViewOptionsPatch,
     ViewStateSnapshot,
+    ZoomRevealSpec,
 } from './types.ts';
 
 function normalizeSpatialField(
@@ -52,12 +59,13 @@ export class ViewState {
     private sizeMin = 0.0;
     private sizeMax = 100.0;
     private sizeRange: [number, number] = [0.5, 3.0];
-    private sizeZoomReveal: [number, number] | null = null;
+    private sizeZoomReveal: ZoomRevealSpec | null = null;
     private flipY = false;
     private pointSize = 1.0;
     private zoomBalance = 0.22;
     private pointOpacity: 'auto' | number = 'auto';
     private exposure: 'auto' | number = 'auto';
+    private opticalTone: OpticalToneMapping | null = null;
 
     constructor(initialDetailOffset = 2) {
         this.detailOffset = initialDetailOffset;
@@ -146,6 +154,7 @@ export class ViewState {
         this.zoomBalance = 0.22;
         this.pointOpacity = 'auto';
         this.exposure = 'auto';
+        this.opticalTone = null;
         this.flipY = summary.isLegacyV00;
 
         // Precedence: `options.encoding` > `preset.defaultEncoding` > archive `metadata.view` > `stats`
@@ -169,6 +178,9 @@ export class ViewState {
         stats?: Record<string, { type?: string; min?: number; max?: number }>,
         categories?: Record<string, string[]>
     ): void {
+        if (encoding.pipeline !== undefined) {
+            this.pipeline = encoding.pipeline;
+        }
         if (encoding.x !== undefined) {
             if (encoding.x === null || typeof encoding.x === 'string') {
                 const nextX = normalizeSpatialField(encoding.x, 'x_u16');
@@ -327,9 +339,7 @@ export class ViewState {
                     this.sizeRange = [encoding.size.range[0], encoding.size.range[1]];
                 }
                 if (encoding.size.zoomReveal !== undefined) {
-                    this.sizeZoomReveal = encoding.size.zoomReveal
-                        ? [encoding.size.zoomReveal[0], encoding.size.zoomReveal[1]]
-                        : null;
+                    this.sizeZoomReveal = cloneZoomReveal(encoding.size.zoomReveal);
                 } else if (fieldChanged) {
                     this.sizeZoomReveal = null;
                 }
@@ -339,7 +349,7 @@ export class ViewState {
         if (encoding.flipY !== undefined) this.flipY = encoding.flipY;
         if (encoding.aggregation !== undefined) {
             this.aggregation = encoding.aggregation;
-            if (this.pipeline === 'optical') {
+            if (encoding.pipeline === undefined && this.pipeline === 'optical') {
                 this.pipeline = 'cartesian';
             }
         }
@@ -362,6 +372,9 @@ export class ViewState {
                 encoding.exposure === 'auto'
                     ? 'auto'
                     : Math.max(0.05, Math.min(16.0, encoding.exposure));
+        }
+        if (encoding.opticalTone !== undefined) {
+            this.opticalTone = cloneOpticalTone(encoding.opticalTone);
         }
     }
 
@@ -403,9 +416,7 @@ export class ViewState {
             this.sizeRange = [patch.sizeRange[0], patch.sizeRange[1]];
         }
         if (patch.sizeZoomReveal !== undefined) {
-            this.sizeZoomReveal = patch.sizeZoomReveal
-                ? [patch.sizeZoomReveal[0], patch.sizeZoomReveal[1]]
-                : null;
+            this.sizeZoomReveal = cloneZoomReveal(patch.sizeZoomReveal);
         }
         if (patch.flipY !== undefined) this.flipY = patch.flipY;
         if (patch.pointSize !== undefined && Number.isFinite(patch.pointSize)) {
@@ -425,6 +436,9 @@ export class ViewState {
                 patch.exposure === 'auto'
                     ? 'auto'
                     : Math.max(0.05, Math.min(16.0, patch.exposure));
+        }
+        if (patch.opticalTone !== undefined) {
+            this.opticalTone = cloneOpticalTone(patch.opticalTone);
         }
     }
 
@@ -542,6 +556,7 @@ export class ViewState {
 
     public toEncoding(): DeepgraphEncoding {
         const out: DeepgraphEncoding = {
+            pipeline: this.pipeline,
             color: {
                 field: this.colorField,
                 scale: Array.isArray(this.colorScale) ? [...this.colorScale] : this.colorScale,
@@ -553,22 +568,18 @@ export class ViewState {
                 domain: [this.sizeMin, this.sizeMax],
                 range: [this.sizeRange[0], this.sizeRange[1]],
                 ...(this.sizeZoomReveal
-                    ? {
-                          zoomReveal: [this.sizeZoomReveal[0], this.sizeZoomReveal[1]] as [
-                              number,
-                              number,
-                          ],
-                      }
+                    ? { zoomReveal: cloneZoomReveal(this.sizeZoomReveal) }
                     : {}),
             },
             flipY: this.flipY,
-            aggregation: this.aggregation,
+            ...(this.pipeline === 'cartesian' ? { aggregation: this.aggregation } : {}),
             lightBackground: this.lightBackground,
             smoothingKernel: this.smoothingKernel,
             pointSize: this.pointSize,
             zoomBalance: this.zoomBalance,
             pointOpacity: this.pointOpacity,
             exposure: this.exposure,
+            ...(this.opticalTone ? { opticalTone: cloneOpticalTone(this.opticalTone) } : {}),
         };
         if (
             this.xField !== null ||
@@ -627,15 +638,14 @@ export class ViewState {
             sizeMin: this.sizeMin,
             sizeMax: this.sizeMax,
             sizeRange: [this.sizeRange[0], this.sizeRange[1]],
-            sizeZoomReveal: this.sizeZoomReveal
-                ? [this.sizeZoomReveal[0], this.sizeZoomReveal[1]]
-                : null,
+            sizeZoomReveal: cloneZoomReveal(this.sizeZoomReveal),
             flipY: this.flipY,
             effectiveFlipY: this.effectiveFlipY,
             pointSize: this.pointSize,
             zoomBalance: this.zoomBalance,
             pointOpacity: this.pointOpacity,
             exposure: this.exposure,
+            opticalTone: cloneOpticalTone(this.opticalTone),
         };
     }
 
@@ -653,6 +663,7 @@ export class ViewState {
         tileStore.zoomBalance = this.zoomBalance;
         tileStore.pointOpacity = this.pointOpacity;
         tileStore.exposure = this.exposure;
+        tileStore.setOpticalTone(this.opticalTone);
 
         if (isOptical) {
             tileStore.computeMode = 0;
@@ -707,9 +718,7 @@ export class ViewState {
                     field: this.sizeField,
                     domain: [this.sizeMin - sOrig, this.sizeMax - sOrig],
                     range: [this.sizeRange[0], this.sizeRange[1]],
-                    zoomReveal: this.sizeZoomReveal
-                        ? [this.sizeZoomReveal[0], this.sizeZoomReveal[1]]
-                        : null,
+                    zoomReveal: cloneZoomReveal(this.sizeZoomReveal),
                 },
             },
             animateAxes
