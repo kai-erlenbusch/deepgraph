@@ -31,7 +31,7 @@ function isCustomRangeSource(src: TileSource): src is CustomRangeSource {
 
 /**
  * Wraps an HTTP `FetchSource` or `CustomRangeSource` to pre-cache the PMTiles leaf directory
- * region in RAM (only 367 KB for 193,246 tiles in `gaia_full.arrowtiles`), eliminating
+ * region in RAM (only ~367 KB across ~193,000 leaf tiles in billion-row pyramids), eliminating
  * secondary Range round-trips when zooming/panning into Z=5..8 subtrees, while cancelling
  * any in-flight prefetch cleanly on `destroy()`.
  */

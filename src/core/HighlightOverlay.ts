@@ -478,18 +478,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const invSpanX = 1.0 / Math.max(1e-12, camRight - camLeft);
         const invSpanY = 1.0 / Math.max(1e-12, camTop - camBottom);
 
-        const computeMode = tileStore.computeMode;
-        const isOptical = computeMode === 0 || computeMode === 3;
         const cfg = tileStore.currentConfig;
         const prevCfg = tileStore.previousConfig;
-        const xAxis: InternalAxisConfig = isOptical
-            ? { field: 'x_u16', transform: 'linear', domain: cfg.x.domain, range: cfg.x.range }
-            : cfg.x;
-        const yAxis: InternalAxisConfig = isOptical
-            ? { field: 'y_u16', transform: 'linear', domain: cfg.y.domain, range: cfg.y.range }
-            : cfg.y;
-        const isTransitioning =
-            tileStore.isTransitioning && !isOptical && computeMode !== 3 && computeMode !== 4;
+        const xAxis = cfg.x;
+        const yAxis = cfg.y;
+        const isTransitioning = tileStore.isTransitioning;
 
         let bestMarker: HighlightMarkerSpec | null = null;
         let bestDistSq = maxRadiusCssPx * maxRadiusCssPx;
@@ -556,18 +549,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const invSpanX = 1.0 / Math.max(1e-12, camRight - camLeft);
         const invSpanY = 1.0 / Math.max(1e-12, camTop - camBottom);
 
-        const computeMode = tileStore.computeMode;
-        const isOptical = computeMode === 0 || computeMode === 3;
         const cfg = tileStore.currentConfig;
         const prevCfg = tileStore.previousConfig;
-        const xAxis: InternalAxisConfig = isOptical
-            ? { field: 'x_u16', transform: 'linear', domain: cfg.x.domain, range: cfg.x.range }
-            : cfg.x;
-        const yAxis: InternalAxisConfig = isOptical
-            ? { field: 'y_u16', transform: 'linear', domain: cfg.y.domain, range: cfg.y.range }
-            : cfg.y;
-        const isTransitioning =
-            tileStore.isTransitioning && !isOptical && computeMode !== 3 && computeMode !== 4;
+        const xAxis = cfg.x;
+        const yAxis = cfg.y;
+        const isTransitioning = tileStore.isTransitioning;
 
         // Budget up to 64 slots: `selected` -> `hover` -> `neighbors`
         const {

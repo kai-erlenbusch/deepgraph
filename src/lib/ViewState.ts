@@ -29,9 +29,7 @@ function normalizeSpatialField(
 export class ViewState {
     private pipeline: RenderPipelineMode = 'cartesian';
     private detailOffset = 2;
-    private aggregation: AggregationStrategy | 'trails' | 'streamlines' = 'mean_field';
-    private metricType = 0;
-    private auxFields: [string, string, string] = ['', '', ''];
+    private aggregation: AggregationStrategy = 'mean_field';
 
     // `null` = archive spatial position (`x_u16` / `y_u16` internally)
     private xField: string | null = null;
@@ -54,43 +52,28 @@ export class ViewState {
     private sizeMin = 0.0;
     private sizeMax = 100.0;
     private sizeRange: [number, number] = [0.5, 3.0];
+    private sizeZoomReveal: [number, number] | null = null;
     private flipY = false;
     private pointSize = 1.0;
     private zoomBalance = 0.22;
     private pointOpacity: 'auto' | number = 'auto';
     private exposure: 'auto' | number = 'auto';
 
-    private opticalColorField = 'bp_rp';
-    private trailMode = 0;
-    private trailTimeKyr = 400;
-    private minParallax = 8.0;
-    private animateFlow = false;
-
     constructor(initialDetailOffset = 2) {
         this.detailOffset = initialDetailOffset;
     }
 
-    /** Single canonical flipY truth (`05_PLAN` §7.1). */
+    /** Single canonical flipY truth across all pipelines. */
     public get effectiveFlipY(): boolean {
-        return this.pipeline === 'optical' ? false : this.flipY;
+        return this.flipY;
     }
 
     public get isSpatialX(): boolean {
-        return (
-            this.pipeline === 'optical' ||
-            this.xField === null ||
-            this.xField === 'x_u16' ||
-            this.xField === 'y_u16'
-        );
+        return this.xField === null || this.xField === 'x_u16' || this.xField === 'y_u16';
     }
 
     public get isSpatialY(): boolean {
-        return (
-            this.pipeline === 'optical' ||
-            this.yField === null ||
-            this.yField === 'y_u16' ||
-            this.yField === 'x_u16'
-        );
+        return this.yField === null || this.yField === 'y_u16' || this.yField === 'x_u16';
     }
 
     public get hasCustomWorldScale(): boolean {
@@ -106,23 +89,6 @@ export class ViewState {
         return this.detailOffset;
     }
 
-    public get isFlowAnimated(): boolean {
-        return (
-            this.animateFlow &&
-            this.pipeline === 'cartesian' &&
-            this.aggregation === 'trails'
-        );
-    }
-
-    public advanceFlowEpoch(dtSec: number, currentEpochKyr: number): number {
-        let next = currentEpochKyr + dtSec * 120.0;
-        if (next > 1600.0) {
-            next = 40.0;
-        }
-        this.trailTimeKyr = Math.round(next);
-        return next;
-    }
-
     public initFromSession(
         session: DatasetSession,
         preset?: DeepgraphPreset,
@@ -130,18 +96,9 @@ export class ViewState {
     ): void {
         const { summary, embeddedView } = session;
         const schemaFields = summary.schemaFields;
-        const defaultField = schemaFields.includes('sort_metric')
-            ? 'sort_metric'
-            : schemaFields.length > 0
-              ? schemaFields[0]
-              : 'x_u16';
+        const defaultField = schemaFields.length > 0 ? schemaFields[0] : 'x_u16';
 
-        const initialPipeline: RenderPipelineMode = preset?.renderPipeline ?? 'cartesian';
-        this.opticalColorField = preset?.experimental?.opticalColorField ?? 'bp_rp';
-
-        this.pipeline = initialPipeline;
-        this.metricType = 0;
-        this.auxFields = ['', '', ''];
+        this.pipeline = preset?.renderPipeline ?? 'cartesian';
         this.xField = normalizeSpatialField(embeddedView.xField, 'x_u16');
         this.yField = normalizeSpatialField(embeddedView.yField, 'y_u16');
         this.xTransform = 'linear';
@@ -162,9 +119,7 @@ export class ViewState {
                 ? colorStat.max
                 : undefined;
 
-        const initialSizeField =
-            embeddedView.sizeField ||
-            (preset?.experimental?.magnitudeFields?.length ? summary.magnitudeField : defaultField);
+        const initialSizeField = embeddedView.sizeField || defaultField;
         const sizeStat = summary.stats[initialSizeField];
         const statSizeMin =
             sizeStat && sizeStat.type !== 'categorical' && Number.isFinite(sizeStat.min)
@@ -186,29 +141,23 @@ export class ViewState {
         this.sizeMin = embeddedView.sizeMin ?? statSizeMin ?? 0.0;
         this.sizeMax = embeddedView.sizeMax ?? statSizeMax ?? 100.0;
         this.sizeRange = [0.5, 3.0];
+        this.sizeZoomReveal = null;
         this.pointSize = 1.0;
         this.zoomBalance = 0.22;
         this.pointOpacity = 'auto';
         this.exposure = 'auto';
+        this.flipY = summary.isLegacyV00;
 
-        const legacyFlipDefault = preset?.experimental?.legacyFlipY ?? true;
-        this.flipY = summary.isLegacyV00 && legacyFlipDefault ? true : false;
-        this.trailMode = preset?.experimental?.trailMode ?? 0;
-        this.trailTimeKyr = preset?.experimental?.trailTimeKyr ?? 400;
-        this.minParallax = preset?.experimental?.minParallax ?? 8.0;
-        this.animateFlow = preset?.experimental?.animateFlow ?? false;
-
-        // Apply preset's `defaultEncoding` (`DeepgraphEncoding`) when archive `metadata.view` omits channels
+        // Precedence: `options.encoding` > `preset.defaultEncoding` > archive `metadata.view` > `stats`
         if (preset?.defaultEncoding) {
-            this.applyEncoding(preset.defaultEncoding, summary.stats, summary.categories, {
-                preserveOpticalIfUnchanged: true,
-                skipIfEmbeddedViewSet: embeddedView,
-            });
+            this.applyEncoding(preset.defaultEncoding, summary.stats, summary.categories);
         }
 
-        const isInitialCategorical = Boolean(summary.categories[this.colorField]);
-        this.aggregation =
-            this.pipeline === 'cartesian' && isInitialCategorical ? 'points' : 'mean_field';
+        if (preset?.defaultEncoding?.aggregation === undefined) {
+            const isInitialCategorical = Boolean(summary.categories[this.colorField]);
+            this.aggregation =
+                this.pipeline === 'cartesian' && isInitialCategorical ? 'points' : 'mean_field';
+        }
 
         if (encodingOverride) {
             this.applyEncoding(encodingOverride, summary.stats, summary.categories);
@@ -218,25 +167,9 @@ export class ViewState {
     public applyEncoding(
         encoding: DeepgraphEncoding,
         stats?: Record<string, { type?: string; min?: number; max?: number }>,
-        categories?: Record<string, string[]>,
-        internalOpts?: {
-            preserveOpticalIfUnchanged?: boolean;
-            skipIfEmbeddedViewSet?: {
-                colorField?: string;
-                colorMin?: number;
-                colorMax?: number;
-                colorScale?: string;
-                sizeField?: string;
-                sizeMin?: number;
-                sizeMax?: number;
-                xField?: string;
-                yField?: string;
-            };
-        }
+        categories?: Record<string, string[]>
     ): void {
-        const emb = internalOpts?.skipIfEmbeddedViewSet;
-
-        if (encoding.x !== undefined && !emb?.xField) {
+        if (encoding.x !== undefined) {
             if (encoding.x === null || typeof encoding.x === 'string') {
                 const nextX = normalizeSpatialField(encoding.x, 'x_u16');
                 if (nextX !== this.xField || encoding.x === null) {
@@ -268,7 +201,7 @@ export class ViewState {
             }
         }
 
-        if (encoding.y !== undefined && !emb?.yField) {
+        if (encoding.y !== undefined) {
             if (encoding.y === null || typeof encoding.y === 'string') {
                 const nextY = normalizeSpatialField(encoding.y, 'y_u16');
                 if (nextY !== this.yField || encoding.y === null) {
@@ -302,35 +235,31 @@ export class ViewState {
 
         if (encoding.color !== undefined) {
             if (encoding.color === null) {
-                if (!emb?.colorField) {
-                    this.colorField = '';
-                }
+                this.colorField = '';
             } else if (typeof encoding.color === 'string') {
-                if (!emb?.colorField) {
-                    this.colorField = encoding.color;
-                    const st = stats?.[this.colorField];
-                    if (
-                        st &&
-                        st.type !== 'categorical' &&
-                        Number.isFinite(st.min) &&
-                        Number.isFinite(st.max)
-                    ) {
-                        this.colorMin = st.min!;
-                        this.colorMax = st.max!;
-                    }
+                this.colorField = encoding.color;
+                const st = stats?.[this.colorField];
+                if (
+                    st &&
+                    st.type !== 'categorical' &&
+                    Number.isFinite(st.min) &&
+                    Number.isFinite(st.max)
+                ) {
+                    this.colorMin = st.min!;
+                    this.colorMax = st.max!;
                 }
             } else {
-                const fieldChanged = !emb?.colorField && encoding.color.field !== this.colorField;
-                if (!emb?.colorField) {
-                    this.colorField = encoding.color.field;
-                }
-                if (encoding.color.scale && !emb?.colorScale) {
-                    this.colorScale = encoding.color.scale;
+                const fieldChanged = encoding.color.field !== this.colorField;
+                this.colorField = encoding.color.field;
+                if (encoding.color.scale !== undefined) {
+                    this.colorScale = Array.isArray(encoding.color.scale)
+                        ? [...encoding.color.scale]
+                        : encoding.color.scale;
                 }
                 if (encoding.color.invert !== undefined) {
                     this.invertScale = encoding.color.invert;
                 }
-                if (encoding.color.domain && emb?.colorMin === undefined) {
+                if (encoding.color.domain) {
                     this.colorMin = encoding.color.domain[0];
                     this.colorMax = encoding.color.domain[1];
                 } else if (fieldChanged) {
@@ -347,16 +276,6 @@ export class ViewState {
                 }
             }
 
-            const requestedScale =
-                encoding.color !== null && typeof encoding.color === 'object'
-                    ? encoding.color.scale
-                    : undefined;
-            const keepsOptical =
-                internalOpts?.preserveOpticalIfUnchanged ||
-                (this.colorField === this.opticalColorField && requestedScale === undefined);
-            if (this.pipeline === 'optical' && !keepsOptical) {
-                this.pipeline = 'cartesian';
-            }
             if (
                 encoding.aggregation === undefined &&
                 categories?.[this.colorField] &&
@@ -368,29 +287,28 @@ export class ViewState {
 
         if (encoding.size !== undefined) {
             if (encoding.size === null) {
-                if (!emb?.sizeField) {
-                    this.sizeField = '';
-                }
+                this.sizeField = '';
+                this.sizeZoomReveal = null;
             } else if (typeof encoding.size === 'string') {
-                if (!emb?.sizeField) {
-                    this.sizeField = encoding.size;
-                    const st = stats?.[this.sizeField];
-                    if (
-                        st &&
-                        st.type !== 'categorical' &&
-                        Number.isFinite(st.min) &&
-                        Number.isFinite(st.max)
-                    ) {
-                        this.sizeMin = st.min!;
-                        this.sizeMax = st.max!;
-                    }
+                const fieldChanged = encoding.size !== this.sizeField;
+                this.sizeField = encoding.size;
+                if (fieldChanged) {
+                    this.sizeZoomReveal = null;
+                }
+                const st = stats?.[this.sizeField];
+                if (
+                    st &&
+                    st.type !== 'categorical' &&
+                    Number.isFinite(st.min) &&
+                    Number.isFinite(st.max)
+                ) {
+                    this.sizeMin = st.min!;
+                    this.sizeMax = st.max!;
                 }
             } else {
-                const fieldChanged = !emb?.sizeField && encoding.size.field !== this.sizeField;
-                if (!emb?.sizeField) {
-                    this.sizeField = encoding.size.field;
-                }
-                if (encoding.size.domain && emb?.sizeMin === undefined) {
+                const fieldChanged = encoding.size.field !== this.sizeField;
+                this.sizeField = encoding.size.field;
+                if (encoding.size.domain) {
                     this.sizeMin = encoding.size.domain[0];
                     this.sizeMax = encoding.size.domain[1];
                 } else if (fieldChanged) {
@@ -408,11 +326,23 @@ export class ViewState {
                 if (encoding.size.range) {
                     this.sizeRange = [encoding.size.range[0], encoding.size.range[1]];
                 }
+                if (encoding.size.zoomReveal !== undefined) {
+                    this.sizeZoomReveal = encoding.size.zoomReveal
+                        ? [encoding.size.zoomReveal[0], encoding.size.zoomReveal[1]]
+                        : null;
+                } else if (fieldChanged) {
+                    this.sizeZoomReveal = null;
+                }
             }
         }
 
         if (encoding.flipY !== undefined) this.flipY = encoding.flipY;
-        if (encoding.aggregation !== undefined) this.aggregation = encoding.aggregation;
+        if (encoding.aggregation !== undefined) {
+            this.aggregation = encoding.aggregation;
+            if (this.pipeline === 'optical') {
+                this.pipeline = 'cartesian';
+            }
+        }
         if (encoding.lightBackground !== undefined) this.lightBackground = encoding.lightBackground;
         if (encoding.smoothingKernel !== undefined) this.smoothingKernel = encoding.smoothingKernel;
         if (encoding.pointSize !== undefined && Number.isFinite(encoding.pointSize)) {
@@ -458,7 +388,11 @@ export class ViewState {
         if (patch.colorField !== undefined) this.colorField = patch.colorField;
         if (patch.colorMin !== undefined) this.colorMin = patch.colorMin;
         if (patch.colorMax !== undefined) this.colorMax = patch.colorMax;
-        if (patch.colorScale !== undefined) this.colorScale = patch.colorScale;
+        if (patch.colorScale !== undefined) {
+            this.colorScale = Array.isArray(patch.colorScale)
+                ? [...patch.colorScale]
+                : patch.colorScale;
+        }
         if (patch.invertScale !== undefined) this.invertScale = patch.invertScale;
         if (patch.lightBackground !== undefined) this.lightBackground = patch.lightBackground;
         if (patch.smoothingKernel !== undefined) this.smoothingKernel = patch.smoothingKernel;
@@ -467,6 +401,11 @@ export class ViewState {
         if (patch.sizeMax !== undefined) this.sizeMax = patch.sizeMax;
         if (patch.sizeRange !== undefined) {
             this.sizeRange = [patch.sizeRange[0], patch.sizeRange[1]];
+        }
+        if (patch.sizeZoomReveal !== undefined) {
+            this.sizeZoomReveal = patch.sizeZoomReveal
+                ? [patch.sizeZoomReveal[0], patch.sizeZoomReveal[1]]
+                : null;
         }
         if (patch.flipY !== undefined) this.flipY = patch.flipY;
         if (patch.pointSize !== undefined && Number.isFinite(patch.pointSize)) {
@@ -487,35 +426,6 @@ export class ViewState {
                     ? 'auto'
                     : Math.max(0.05, Math.min(16.0, patch.exposure));
         }
-
-        if (patch.experimental) {
-            const exp = patch.experimental;
-            if (exp.colorScale !== undefined) this.colorScale = exp.colorScale;
-            if (exp.aggregation !== undefined) {
-                this.aggregation = exp.aggregation;
-            } else if (
-                ('aggregation' in exp || patch.pipeline === 'optical') &&
-                patch.aggregation === undefined &&
-                (this.aggregation === 'trails' || this.aggregation === 'streamlines')
-            ) {
-                this.aggregation = 'points';
-            }
-            if (exp.metricType !== undefined) this.metricType = exp.metricType;
-            if (exp.auxFields !== undefined) {
-                this.auxFields = [exp.auxFields[0], exp.auxFields[1], exp.auxFields[2]];
-            }
-            if (exp.opticalColorField !== undefined) this.opticalColorField = exp.opticalColorField;
-            if (exp.trailMode !== undefined) this.trailMode = exp.trailMode;
-            if (exp.trailTimeKyr !== undefined) this.trailTimeKyr = exp.trailTimeKyr;
-            if (exp.minParallax !== undefined) this.minParallax = exp.minParallax;
-            if (exp.animateFlow !== undefined) this.animateFlow = exp.animateFlow;
-        } else if (
-            patch.pipeline === 'optical' &&
-            patch.aggregation === undefined &&
-            (this.aggregation === 'trails' || this.aggregation === 'streamlines')
-        ) {
-            this.aggregation = 'points';
-        }
     }
 
     public resolveAxisMapping(session: DatasetSession): {
@@ -535,12 +445,14 @@ export class ViewState {
         const internalXField = this.xField ?? 'x_u16';
         const internalYField = this.yField ?? 'y_u16';
 
-        const xStat = internalXField !== 'x_u16' && internalXField !== 'y_u16'
-            ? session.summary.stats[internalXField]
-            : undefined;
-        const yStat = internalYField !== 'y_u16' && internalYField !== 'x_u16'
-            ? session.summary.stats[internalYField]
-            : undefined;
+        const xStat =
+            internalXField !== 'x_u16' && internalXField !== 'y_u16'
+                ? session.summary.stats[internalXField]
+                : undefined;
+        const yStat =
+            internalYField !== 'y_u16' && internalYField !== 'x_u16'
+                ? session.summary.stats[internalYField]
+                : undefined;
 
         const xCats =
             internalXField !== 'x_u16' && internalXField !== 'y_u16'
@@ -581,7 +493,7 @@ export class ViewState {
                 ? [xDomain[0], xDomain[1]]
                 : [rb.minX, rb.maxX];
         // Top-down v0.1 spatial `y_u16` has 0 = max_y (top) and 1 = min_y (bottom);
-        // Cartesian data columns have domMin at bottom (minY) unless `flipY: true` (e.g. HR Diagram).
+        // Cartesian data columns have domMin at bottom (minY) unless `flipY: true`.
         const defaultYRange: [number, number] = isSpatialY
             ? effFlip
                 ? [rb.minY, rb.maxY]
@@ -632,7 +544,7 @@ export class ViewState {
         const out: DeepgraphEncoding = {
             color: {
                 field: this.colorField,
-                scale: this.colorScale,
+                scale: Array.isArray(this.colorScale) ? [...this.colorScale] : this.colorScale,
                 domain: [this.colorMin, this.colorMax],
                 invert: this.invertScale,
             },
@@ -640,10 +552,17 @@ export class ViewState {
                 field: this.sizeField,
                 domain: [this.sizeMin, this.sizeMax],
                 range: [this.sizeRange[0], this.sizeRange[1]],
+                ...(this.sizeZoomReveal
+                    ? {
+                          zoomReveal: [this.sizeZoomReveal[0], this.sizeZoomReveal[1]] as [
+                              number,
+                              number,
+                          ],
+                      }
+                    : {}),
             },
             flipY: this.flipY,
-            aggregation:
-                this.aggregation === 'points' ? 'points' : 'mean_field',
+            aggregation: this.aggregation,
             lightBackground: this.lightBackground,
             smoothingKernel: this.smoothingKernel,
             pointSize: this.pointSize,
@@ -660,7 +579,9 @@ export class ViewState {
             out.x = {
                 field: this.xField,
                 transform: this.xTransform,
-                ...(this.customXDomain ? { domain: [...this.customXDomain] as [number, number] } : {}),
+                ...(this.customXDomain
+                    ? { domain: [...this.customXDomain] as [number, number] }
+                    : {}),
                 ...(this.customXRange ? { range: [...this.customXRange] as [number, number] } : {}),
             };
         }
@@ -673,7 +594,9 @@ export class ViewState {
             out.y = {
                 field: this.yField,
                 transform: this.yTransform,
-                ...(this.customYDomain ? { domain: [...this.customYDomain] as [number, number] } : {}),
+                ...(this.customYDomain
+                    ? { domain: [...this.customYDomain] as [number, number] }
+                    : {}),
                 ...(this.customYRange ? { range: [...this.customYRange] as [number, number] } : {}),
             };
         }
@@ -691,12 +614,12 @@ export class ViewState {
             yTransform: this.yTransform,
             xDomain: this.customXDomain ? [...this.customXDomain] : undefined,
             yDomain: this.customYDomain ? [...this.customYDomain] : undefined,
-            xRange: this.customXRange ? [...this.customXRange] : undefined,
-            yRange: this.customYRange ? [...this.customYRange] : undefined,
+            xRange: this.customXRange ? [...this.customXRange] as [number, number] : undefined,
+            yRange: this.customYRange ? [...this.customYRange] as [number, number] : undefined,
             colorField: this.colorField,
             colorMin: this.colorMin,
             colorMax: this.colorMax,
-            colorScale: this.colorScale,
+            colorScale: Array.isArray(this.colorScale) ? [...this.colorScale] : this.colorScale,
             invertScale: this.invertScale,
             lightBackground: this.lightBackground,
             smoothingKernel: this.smoothingKernel,
@@ -704,20 +627,15 @@ export class ViewState {
             sizeMin: this.sizeMin,
             sizeMax: this.sizeMax,
             sizeRange: [this.sizeRange[0], this.sizeRange[1]],
+            sizeZoomReveal: this.sizeZoomReveal
+                ? [this.sizeZoomReveal[0], this.sizeZoomReveal[1]]
+                : null,
             flipY: this.flipY,
             effectiveFlipY: this.effectiveFlipY,
             pointSize: this.pointSize,
             zoomBalance: this.zoomBalance,
             pointOpacity: this.pointOpacity,
             exposure: this.exposure,
-            experimental: {
-                metricType: this.metricType,
-                auxFields: [this.auxFields[0], this.auxFields[1], this.auxFields[2]],
-                trailMode: this.trailMode,
-                trailTimeKyr: this.trailTimeKyr,
-                minParallax: this.minParallax,
-                animateFlow: this.animateFlow,
-            },
         };
     }
 
@@ -735,41 +653,15 @@ export class ViewState {
         tileStore.zoomBalance = this.zoomBalance;
         tileStore.pointOpacity = this.pointOpacity;
         tileStore.exposure = this.exposure;
-        tileStore.trailMode = this.trailMode;
-        tileStore.trailTimeKyr = this.trailTimeKyr;
-        tileStore.minParallax = this.minParallax;
-        tileStore.animateFlow = this.animateFlow;
-        tileStore.magnitudeField = session.summary.magnitudeField;
-        tileStore.opticalColorField = this.opticalColorField;
 
-        if (this.aggregation === 'trails') {
-            tileStore.computeMode = 3;
-            tileStore.metricType = this.metricType;
-            tileStore.auxField1 = this.auxFields[0];
-            tileStore.auxField2 = this.auxFields[1];
-            tileStore.auxField3 = this.auxFields[2];
-        } else if (this.aggregation === 'streamlines') {
-            tileStore.computeMode = 4;
-            tileStore.metricType = this.metricType;
-            tileStore.auxField1 = this.auxFields[0];
-            tileStore.auxField2 = this.auxFields[1];
-            tileStore.auxField3 = this.auxFields[2];
-        } else if (isOptical) {
+        if (isOptical) {
             tileStore.computeMode = 0;
-            tileStore.metricType = 0;
-            tileStore.auxField1 = '';
-            tileStore.auxField2 = '';
-            tileStore.auxField3 = '';
         } else {
             const isColorCategorical = Boolean(
                 tileStore.categoricalDictionaries?.[this.colorField]
             );
             tileStore.computeMode =
                 !isColorCategorical && this.aggregation === 'mean_field' ? 2 : 1;
-            tileStore.metricType = this.metricType;
-            tileStore.auxField1 = this.auxFields[0];
-            tileStore.auxField2 = this.auxFields[1];
-            tileStore.auxField3 = this.auxFields[2];
         }
 
         const mapped = this.resolveAxisMapping(session);
@@ -815,6 +707,9 @@ export class ViewState {
                     field: this.sizeField,
                     domain: [this.sizeMin - sOrig, this.sizeMax - sOrig],
                     range: [this.sizeRange[0], this.sizeRange[1]],
+                    zoomReveal: this.sizeZoomReveal
+                        ? [this.sizeZoomReveal[0], this.sizeZoomReveal[1]]
+                        : null,
                 },
             },
             animateAxes

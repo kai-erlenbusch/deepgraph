@@ -734,10 +734,19 @@ test.describe('Step 3A — Baseline-Safe GPU Cross-Filtering, 2D Brush/Spotlight
                 url: '/samples/gaia_sample.arrowtiles',
                 powerPreference: pref,
                 encoding: {
-                    color: { field: 'bp_rp' },
-                    size: { field: 'phot_g_mean_mag' },
+                    color: {
+                        field: 'bp_rp',
+                        scale: [0x1122aa, 0x55aadd, 0xffffff, 0xff9900, 0xcc2200],
+                        domain: [-5.0, 5.0],
+                    },
+                    size: {
+                        field: 'phot_g_mean_mag',
+                        domain: [21.0, 0.0],
+                        zoomReveal: [7 / 21, -1 / 21],
+                    },
                 },
             });
+            gaia.setViewOptions({ pipeline: 'optical' });
             gaia.fitView();
             const diag = (gaia as any)[INTERNAL_DIAGNOSTICS]();
             const d = performance.now() + 8000;

@@ -48,10 +48,13 @@ def _(Path, os):
 
 @app.cell
 def _(dg, gaia_archive, mo, power_pref, transport_pref):
+    gaia_blackbody_stops = [0x1122AA, 0x55AADD, 0xFFFFFF, 0xFF9900, 0xCC2200]
+    gaia_zoom_reveal = [7.0 / 21.0, -1.0 / 21.0]
+
     projection_toggle = mo.ui.radio(
         options={
             "Galactic Sky Map (Spatial Optical Splatting)": "sky",
-            "Hertzsprung–Russell Diagram (bp_rp vs phot_g_mean_mag)": "hr",
+            "Apparent Color–Magnitude Diagram (bp_rp vs phot_g_mean_mag)": "cmd",
         },
         value="Galactic Sky Map (Spatial Optical Splatting)",
         label="Projection Mode (2-Second GPU Transition):",
@@ -66,7 +69,17 @@ def _(dg, gaia_archive, mo, power_pref, transport_pref):
             y="y_hammer",
             row_id="row_id",
             encoding={
-                "color": {"field": "bp_rp", "domain": [-0.5, 3.2]},
+                "color": {
+                    "field": "bp_rp",
+                    "scale": gaia_blackbody_stops,
+                    "domain": [-5.0, 5.0],
+                },
+                "size": {
+                    "field": "phot_g_mean_mag",
+                    "domain": [21.0, 0.0],
+                    "zoomReveal": gaia_zoom_reveal,
+                },
+                "flipY": False,
             },
             view_options={"pipeline": "optical", "flipY": False},
             max_selected_row_ids=0,
@@ -75,17 +88,22 @@ def _(dg, gaia_archive, mo, power_pref, transport_pref):
             height=620,
         )
     )
-    return gaia_scatter, projection_toggle
+    return gaia_blackbody_stops, gaia_scatter, gaia_zoom_reveal, projection_toggle
 
 
 @app.cell
-def _(gaia_scatter, projection_toggle):
-    if projection_toggle.value == "hr":
+def _(gaia_blackbody_stops, gaia_scatter, gaia_zoom_reveal, projection_toggle):
+    if projection_toggle.value == "cmd":
         gaia_scatter.widget.encoding = {
             "x": {"field": "bp_rp", "domain": [-0.6, 4.5]},
             "y": {"field": "phot_g_mean_mag", "domain": [3.0, 21.5]},
             "color": {"field": "bp_rp", "scale": "coolwarm", "domain": [-0.5, 3.5]},
-            "size": {"field": "phot_g_mean_mag", "domain": [3.0, 21.0], "range": [2.4, 0.55]},
+            "size": {
+                "field": "phot_g_mean_mag",
+                "domain": [21.0, 3.0],
+                "range": [0.55, 2.4],
+                "zoomReveal": None,
+            },
             "flipY": True,
             "aggregation": "points",
         }
@@ -96,12 +114,21 @@ def _(gaia_scatter, projection_toggle):
         }
         gaia_scatter.widget.fit_view()
     else:
-        # Set `encoding` (including `"flipY": False` so the 2s HR -> Sky morph transitions atomically!)
+        # Set `encoding` (including `"flipY": False` so the 2s CMD -> Sky morph transitions atomically!)
         # BEFORE `view_options={"pipeline": "optical"}` so optical RGB mode stays active!
         gaia_scatter.widget.encoding = {
             "x": None,
             "y": None,
-            "color": {"field": "bp_rp", "domain": [-0.5, 3.2]},
+            "color": {
+                "field": "bp_rp",
+                "scale": gaia_blackbody_stops,
+                "domain": [-5.0, 5.0],
+            },
+            "size": {
+                "field": "phot_g_mean_mag",
+                "domain": [21.0, 0.0],
+                "zoomReveal": gaia_zoom_reveal,
+            },
             "flipY": False,
         }
         gaia_scatter.widget.view_options = {"pipeline": "optical", "flipY": False}

@@ -52,7 +52,6 @@ export class RenderLoop {
     private drewLastTick = false;
     private framesInFlight = 0;
     private occlusionTimer: ReturnType<typeof setInterval> | null = null;
-    private animatedEpochKyr = 400.0;
     private perfAccum = {
         frames: 0,
         getVisibleTiles: 0,
@@ -105,10 +104,6 @@ export class RenderLoop {
         this.overlayDirty = true;
     }
 
-    public syncEpoch(epochKyr: number): void {
-        this.animatedEpochKyr = epochKyr;
-    }
-
     public resetViewCache(): void {
         this.lastCamHash = '';
         this.lastViewKey = '';
@@ -133,8 +128,6 @@ export class RenderLoop {
             session.cacheChanged ||
             store.isTransitioning ||
             this.edgeOverlay.isPulseAnimated ||
-            (store.computeMode === 3 && this.viewState.isFlowAnimated) ||
-            (store.computeMode === 4 && store.animateFlow) ||
             this.lastViewKey !== this.buildViewKey()
         ) {
             return true;
@@ -239,7 +232,6 @@ export class RenderLoop {
             sloP95Ms,
             sloBudgetMs,
             isSloViolated,
-            trailTimeKyr: this.tileStore.trailTimeKyr,
         });
     }
 
@@ -260,22 +252,12 @@ export class RenderLoop {
                     this.reportTelemetry(session, t0);
                     return;
                 }
-                // After an idle spell, animations resume where they stopped instead of jumping
+                // Idle gaps are excluded from active FPS calculation
                 const sinceLastDrawMs = this.drewLastTick ? t0 - this.lastDrawTime : 0;
-                const dtSec = Math.min(0.1, Math.max(0.0, sinceLastDrawMs * 0.001));
                 this.lastDrawTime = t0;
                 this.overlayDirty = false;
                 this.rendererWrapper.updateCameraUniforms();
                 this.lastViewKey = this.buildViewKey();
-
-                if (this.viewState.isFlowAnimated && this.tileStore.computeMode === 3) {
-                    this.animatedEpochKyr = this.viewState.advanceFlowEpoch(
-                        dtSec,
-                        this.animatedEpochKyr
-                    );
-                    this.tileStore.trailTimeKyr =
-                        this.viewState.snapshot().experimental.trailTimeKyr;
-                }
 
                 const cam = this.rendererWrapper.camera;
                 const relZoom = cam.zoom / Math.max(1e-30, this.rendererWrapper.baseZoom);

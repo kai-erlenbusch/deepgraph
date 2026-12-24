@@ -492,7 +492,7 @@ test.describe('Step 2 — 1.35B Real Gaia DR3 v0.1.1 Hardware Crucible (TTFF, WA
 
     await page.evaluate(async () => {
       const { plot } = (window as any).__crucible;
-      plot.setViewOptions({ pipeline: 'cartesian', experimental: { metricType: 0 } });
+      plot.setViewOptions({ pipeline: 'cartesian' });
       plot.setEncoding({
         color: { field: 'bp_rp', scale: 'viridis', domain: [-0.5, 3.5] },
         aggregation: 'points',

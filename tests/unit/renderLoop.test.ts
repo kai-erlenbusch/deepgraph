@@ -23,9 +23,7 @@ function setup() {
             slots: [null] as any[],
             isTransitioning: false,
             computeMode: 0,
-            animateFlow: false,
             lightBackground: false,
-            trailTimeKyr: 0,
             updateVisibleTiles: () => false,
             updateFrameState: () => {},
             getActivePointsCount: () => 0,
@@ -64,7 +62,7 @@ function setup() {
         isMarkerVisible: () => true,
         getProjectionContexts: () => ({ current: {}, previous: null }),
         getExtraGpuBytes: () => 0,
-        viewState: { currentDetailOffset: 0, isFlowAnimated: false },
+        viewState: { currentDetailOffset: 0 },
         getSession: () => c.session,
         onTelemetry: () => c.telemetry++,
         onError: (e: Error) => c.errors.push(e),
@@ -106,7 +104,6 @@ test('RenderLoop keeps drawing while something animates', async () => {
         const animations: Array<[string, (on: boolean) => void]> = [
             ['axis transition', (on) => (c.store.isTransitioning = on)],
             ['edge pulse', (on) => (c.edges.isPulseAnimated = on)],
-            ['3D motion flow', (on) => Object.assign(c.store, { computeMode: on ? 4 : 0, animateFlow: on })],
             ['tile fade-in', (on) => (c.store.slots[0] = on ? { visible: true, spawnTime: performance.now() * 0.001 } : null)],
         ];
         for (const [name, set] of animations) {

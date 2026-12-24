@@ -9,6 +9,7 @@ function makeMockSession(overrides?: Partial<{
     stats: Record<string, { min: number; max: number; null_count: number }>;
     categories: Record<string, string[]>;
     colOrigins: Record<string, number>;
+    embeddedView: Record<string, unknown>;
 }>): DatasetSession {
     const rootBounds = overrides?.rootBounds ?? { minX: 0, maxX: 100, minY: 0, maxY: 100 };
     const dataBounds =
@@ -30,7 +31,7 @@ function makeMockSession(overrides?: Partial<{
 
     return {
         colOrigins,
-        embeddedView: {},
+        embeddedView: overrides?.embeddedView ?? {},
         setRequestedColumns: () => {},
         summary: {
             format: 'arrowtiles',
@@ -39,7 +40,6 @@ function makeMockSession(overrides?: Partial<{
             archiveMaxZoom: 4,
             totalRows: 1000,
             isLegacyV00: false,
-            magnitudeField: 'bp_rp',
             droppedColumns: [],
             schemaFields: ['cad_x', 'cad_y', 'unix_ts', 'bp_rp', 'model'],
             rootBounds,
@@ -101,31 +101,49 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
         assert.ok(worldY < 50);
     });
 
-    it('preserves optical pipeline when updating opticalColorField domain without explicit scale', () => {
-        const session = makeMockSession();
-        const vs = new ViewState();
-        vs.initFromSession(session, {
-            name: 'gaia-dr3',
-            renderPipeline: 'optical',
-            defaultEncoding: {
-                color: { field: 'bp_rp', domain: [-0.5, 4.0] },
-            },
-            experimental: {
-                opticalColorField: 'bp_rp',
+    it('enforces options.encoding > preset.defaultEncoding > metadata.view precedence and preserves optical pipeline across color scales & reversed size domains', () => {
+        const session = makeMockSession({
+            embeddedView: {
+                colorField: 'cad_x',
+                colorScale: 'plasma',
+                colorDomain: [-100, 100],
+                sizeField: 'cad_y',
+                sizeDomain: [0, 50],
+                flipY: true,
             },
         });
-        assert.equal(vs.snapshot().pipeline, 'optical');
+        const customStops = [0x1122aa, 0xffffff, 0xcc2200] as const;
+        const vs = new ViewState();
+        vs.initFromSession(session, {
+            name: 'custom-optical',
+            renderPipeline: 'optical',
+            defaultEncoding: {
+                flipY: false,
+                color: { field: 'bp_rp', scale: customStops, domain: [-5.0, 5.0] },
+                size: { field: 'cad_y', domain: [21.0, 0.0], zoomReveal: [1 / 3, -1 / 21] },
+            },
+        });
+        const snap0 = vs.snapshot();
+        assert.equal(snap0.pipeline, 'optical');
+        assert.equal(snap0.flipY, false);
+        assert.equal(snap0.colorField, 'bp_rp');
+        assert.deepEqual(snap0.colorScale, customStops);
+        assert.equal(snap0.colorMin, -5.0);
+        assert.equal(snap0.colorMax, 5.0);
+        assert.equal(snap0.sizeMin, 21.0);
+        assert.equal(snap0.sizeMax, 0.0);
+        assert.deepEqual(snap0.sizeZoomReveal, [1 / 3, -1 / 21]);
 
-        // Updating color domain on bp_rp without scale keeps optical pipeline
-        vs.applyEncoding({ color: { field: 'bp_rp', domain: [0.0, 3.0] } }, session.summary.stats);
-        assert.equal(vs.snapshot().pipeline, 'optical');
-
-        // Explicitly supplying a colormap scale switches to cartesian points
+        // Changing color.scale (including 'turbo' or 'viridis') preserves 'optical' pipeline!
         vs.applyEncoding(
-            { color: { field: 'bp_rp', scale: 'viridis', domain: [0.0, 3.0] } },
+            { color: { field: 'bp_rp', scale: 'turbo', domain: [0.0, 3.0] } },
             session.summary.stats
         );
-        assert.equal(vs.snapshot().pipeline, 'cartesian');
+        const snap1 = vs.snapshot();
+        assert.equal(snap1.pipeline, 'optical');
+        assert.equal(snap1.colorScale, 'turbo');
+        assert.equal(snap1.colorMin, 0.0);
+        assert.equal(snap1.colorMax, 3.0);
     });
 
     it('defaults categorical chart axes to [0, K-1] and keeps 1D RTO strictly internal to GPU config', () => {

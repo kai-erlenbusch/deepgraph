@@ -462,8 +462,8 @@ test.describe('Step 3B — pydeepgraph AnyWidget + Marimo Reactive DuckDB kNN & 
             });
             await gaiaRoot.locator('[data-dg-action="clear"]').click();
 
-            // Toggle to Hertzsprung-Russell Diagram -> switches to cartesian + flipY + lit HR stars
-            await page.getByText('Hertzsprung–Russell Diagram').first().click();
+            // Toggle to Apparent Color-Magnitude Diagram -> switches to cartesian + flipY + lit CMD stars
+            await page.getByText('Apparent Color–Magnitude Diagram').first().click();
             await expect
                 .poll(
                     async () =>

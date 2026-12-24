@@ -38,12 +38,13 @@ export type ColorScaleName =
     | 'plasma'
     | 'magma'
     | 'inferno'
+    | 'turbo'
     | 'rdbu'
     | 'coolwarm'
     | 'jet';
 
-/** Experimental / domain-specific astronomy colormaps. */
-export type ExperimentalColorScaleName = 'esa_age' | 'esa_dust' | 'esa_extinction';
+/** Custom 24-bit `0xRRGGBB` color ramp stops (`2..16` stops evaluated directly on the GPU). */
+export type CustomColorStops = ReadonlyArray<number>;
 
 /** Spatial/pixel aggregation mode in the Cartesian pipeline. */
 export type AggregationStrategy = 'points' | 'mean_field';
@@ -81,7 +82,7 @@ export interface DeepgraphFilter {
     /**
      * Opacity multiplier for unselected context points in Optical (`Mode 0`) and Point (`Mode 1`) pipelines
      * (`0.0` default = hard cull; e.g. `0.08` renders dimmed background context via a 2-pass resolve while `PickingLayer` skips unselected points).
-     * Mean-field (`Mode 2`) and flow modes (`Modes 3/4`) always hard-cull unselected rows so averages remain unbiased.
+     * Mean-field (`Mode 2`) always hard-culls unselected rows so averages remain unbiased.
      */
     unselectedOpacity?: number;
 }
@@ -190,21 +191,6 @@ export type EgoEdgeResolver = (
     signal: AbortSignal
 ) => Promise<EdgeSpec[]> | EdgeSpec[];
 
-/** Experimental / domain-specific astronomy & flow modes configured via `preset.experimental` or `setViewOptions({ experimental })`. */
-export interface ExperimentalOptions {
-    colorScale?: ExperimentalColorScaleName;
-    aggregation?: 'trails' | 'streamlines';
-    metricType?: number;
-    auxFields?: [string, string, string];
-    magnitudeFields?: string[];
-    opticalColorField?: string;
-    legacyFlipY?: boolean;
-    trailMode?: number;
-    trailTimeKyr?: number;
-    minParallax?: number;
-    animateFlow?: boolean;
-}
-
 export interface AxisChannelEncoding {
     /** Column name for chart mode, or `null` / omitted to use the archive's spatial quadtree positions. */
     field?: string | null;
@@ -215,15 +201,27 @@ export interface AxisChannelEncoding {
 
 export interface ColorChannelEncoding {
     field: string;
-    scale?: ColorScaleName | ExperimentalColorScaleName;
+    scale?: ColorScaleName | CustomColorStops;
     domain?: [number, number];
     invert?: boolean;
 }
 
 export interface SizeChannelEncoding {
     field: string;
+    /**
+     * Data `[start, end]` mapped linearly to `[0..1]` size/intensity.
+     * Ascending `[min, max]` makes larger values bigger/brighter;
+     * reversed `[max, min]` makes smaller values bigger/brighter.
+     */
     domain?: [number, number];
     range?: [number, number];
+    /**
+     * Optional zoom-progressive low-end reveal `[overviewMinT, deepMinT]` in normalized
+     * `domain` units (`t = (val - domain[0]) / (domain[1] - domain[0])`), ramping smoothly
+     * from `overviewMinT` at `log2(relZoom) <= 1.2` to `deepMinT` at `log2(relZoom) >= 4.5`
+     * in `'optical'` mode. When omitted (default), 100% of finite rows render at all zooms.
+     */
+    zoomReveal?: [number, number] | null;
 }
 
 /**
@@ -272,14 +270,12 @@ export interface DeepgraphPreset {
     fallbackRootBounds?: BoundingBox;
     /** Fallback per-column numeric bounds merged beneath archive `metadata.stats`. */
     fallbackStats?: Record<string, { min: number; max: number }>;
-    /** Initial shader pipeline mode (`'cartesian'` default, or `'optical'` for flux-calibrated sky maps). */
+    /** Initial shader pipeline mode (`'cartesian'` default, or `'optical'` for additive optical accumulation). */
     renderPipeline?: RenderPipelineMode;
-    /** Default declarative encoding applied when archive `metadata.view` omits channels. */
+    /** Default declarative encoding applied over archive `metadata.view`. */
     defaultEncoding?: DeepgraphEncoding;
     /** Regex matching discrete small-integer (`0..255`) columns to auto-register as categorical. */
     discreteCategoryPattern?: RegExp;
-    /** Optional domain/experimental extensions (custom astronomy ramps, proper-motion trails/streamlines). */
-    experimental?: ExperimentalOptions;
 }
 
 export type DeepgraphPresetResolver = (
@@ -301,7 +297,7 @@ export interface ViewOptionsPatch {
     colorField?: string;
     colorMin?: number;
     colorMax?: number;
-    colorScale?: ColorScaleName | ExperimentalColorScaleName;
+    colorScale?: ColorScaleName | CustomColorStops;
     invertScale?: boolean;
     lightBackground?: boolean;
     smoothingKernel?: number;
@@ -309,18 +305,18 @@ export interface ViewOptionsPatch {
     sizeMin?: number;
     sizeMax?: number;
     sizeRange?: [number, number];
+    sizeZoomReveal?: [number, number] | null;
     flipY?: boolean;
     pointSize?: number;
     zoomBalance?: number;
     pointOpacity?: 'auto' | number;
     exposure?: 'auto' | number;
-    experimental?: ExperimentalOptions;
 }
 
 export interface ViewStateSnapshot {
     pipeline: RenderPipelineMode;
     detailOffset: number;
-    aggregation: AggregationStrategy | 'trails' | 'streamlines';
+    aggregation: AggregationStrategy;
     /** `null` when using the archive's spatial X coordinate. */
     xField: string | null;
     /** `null` when using the archive's spatial Y coordinate. */
@@ -334,7 +330,7 @@ export interface ViewStateSnapshot {
     colorField: string;
     colorMin: number;
     colorMax: number;
-    colorScale: ColorScaleName | ExperimentalColorScaleName;
+    colorScale: ColorScaleName | CustomColorStops;
     invertScale: boolean;
     lightBackground: boolean;
     smoothingKernel: number;
@@ -342,18 +338,13 @@ export interface ViewStateSnapshot {
     sizeMin: number;
     sizeMax: number;
     sizeRange: [number, number];
+    sizeZoomReveal: [number, number] | null;
     flipY: boolean;
     effectiveFlipY: boolean;
     pointSize: number;
     zoomBalance: number;
     pointOpacity: 'auto' | number;
     exposure: 'auto' | number;
-    experimental: Required<
-        Pick<
-            ExperimentalOptions,
-            'metricType' | 'auxFields' | 'trailMode' | 'trailTimeKyr' | 'minParallax' | 'animateFlow'
-        >
-    >;
 }
 
 export interface DatasetMetadataSummary {
@@ -369,7 +360,6 @@ export interface DatasetMetadataSummary {
     dataBounds?: { min_x: number; max_x: number; min_y: number; max_y: number };
     /** User payload columns available for visual encoding (excludes internal `x_u16`, `y_u16`, `z`, `row_id`). */
     schemaFields: string[];
-    magnitudeField: string;
     presetName?: string;
     stats: Record<string, ColumnStat>;
     categories: Record<string, string[]>;
@@ -409,7 +399,6 @@ export interface TelemetrySnapshot {
     uploadMs: number;
     renderMs: number;
     totalFrameMs: number;
-    trailTimeKyr: number;
 }
 
 /** Point hit payload emitted by `'click'`, `'hover'`, and `plot.pickAt(...)` via the GPU `PickingLayer`. */
@@ -450,24 +439,6 @@ export type RowAttributeResolver = (
     signal?: AbortSignal
 ) => Promise<Record<string, unknown>> | Record<string, unknown>;
 
-/**
- * App-supplied WGSL compiled into the engine when the plot is created.
- * Lets an app add its own averaged-map calculations without changing the engine.
- * Select one at runtime with `experimental.metricType` (`1..15`; `0` averages the colour column).
- */
-export interface ShaderExtension {
-    name: string;
-    /**
-     * `if (metricType == N) { ... }` chain. Each branch sets `val` (and optionally `weightScale`), or
-     * returns to skip the point. Can read `colorBuf`, `xBuf`, `yBuf`, `auxBuf` at `i`, plus `globalX`/`globalY`.
-     */
-    meanField?: string;
-    /** Statements run per pixel before the averaged map is coloured. May return a final colour. */
-    resolve?: string;
-    /** `if (metricType == N) { ... }` chain that returns when a point must not be pickable. */
-    pick?: string;
-}
-
 export interface DeepgraphOptions {
     /** Initial `.arrowtiles` URL, local `File`, or `CustomRangeSource` to load immediately on creation. */
     url?: TileSource;
@@ -475,8 +446,6 @@ export interface DeepgraphOptions {
     encoding?: DeepgraphEncoding;
     /** Dataset preset object or `(rawMetadata, source) => DeepgraphPreset | undefined` resolver. */
     preset?: DeepgraphPresetInput;
-    /** App-supplied WGSL. Fixed for the life of the plot. */
-    shaderExtension?: ShaderExtension;
     /** Initial Z-level overfetch offset relative to `floor(log2(zoom))` (default `2`). */
     detailOffset?: number;
     /** Maximum decoded tiles retained in the client LRU cache (default `250`, minimum `32`). */

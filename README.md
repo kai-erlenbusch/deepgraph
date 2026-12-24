@@ -115,7 +115,7 @@ For contributor architecture rules and WebGPU/packaging invariants, see [`AGENTS
 
 ### ESA Gaia DR3 Sky Catalogue
 - **Scale:** `1,348,176,623` local Gaia DR3 stars (`31.81 GiB` `.arrowtiles` `v0.1` archive; designed for the full `1.8B` survey) streamed via HTTP Range requests
-- **Visual Channels:** Galactic Hammer coordinates, `phot_g_mean_mag` / `abs_m` magnitude sizing, additive `R16 / G16 / B16` `bp_rp` optical colour synthesis, HR diagram transitions, and 6D proper-motion star trails
+- **Visual Channels:** Galactic Hammer coordinates, reversed `[21.0, 0.0]` `phot_g_mean_mag` magnitude sizing with opt-in `zoomReveal`, additive `R16 / G16 / B16` custom-stop optical colour synthesis, GSP-Phot `teff_gspphot` & `radial_velocity` mean-field maps, and 2-second Apparent Color–Magnitude Diagram transitions
 
 ![Gaia Performance 1](assets/performance_1.png)
 ![Gaia Performance 2](assets/performance_2.png)
@@ -143,7 +143,7 @@ flowchart LR
 
 1. **`DatasetSession` & `PMTilesClient`:** Validates `.arrowtiles` `v0.1` headers (`0.x` minor-version & `required_features` gates), prefetches PMTiles leaf directories, and decodes Zstd-compressed Arrow IPC tiles off-main-thread across a Web Worker pool (`@bokuweb/zstd-wasm` + `@uwdata/flechette`, with `256 MiB` Zstd bomb protection and `1D RTO` `BigInt` precision).
 2. **`TileGpuStore`:** Manages bounded GPU storage-buffer slots with LRU eviction (`GPUBuffer.destroy()` on eviction and `plot.destroy()`) and Float64 relative-to-center (RTC) coordinate uniforms.
-3. **`ComputeRasterizer`:** Commutative, zero-shimmer `2 × u32` atomic WGSL compute splatting across Optical (`R16/G16/B16`), Categorical/Numeric Points (`1,024` levels), Density/Mean-Field KDE, and 6D Star Trails, plus 2-second WGSL axis transitions.
+3. **`ComputeRasterizer`:** Commutative, zero-shimmer `2 × u32` atomic WGSL compute splatting across Optical (`Mode 0`, `R16/G16/B16`), Categorical/Numeric Points (`Mode 1`, `1,024` levels), and Per-Pixel Mean-Field Aggregation (`Mode 2`), with `'turbo'` and `CustomColorStops` (`2..16` `0xRRGGBB` stops) and 2-second WGSL axis transitions.
 4. **`PickingLayer`, `EdgeOverlay` & `HighlightOverlay`:** Sub-millisecond `9×9 CSS px` GPU compute hit-testing with priority-aware tie-breaking, 3-slot (`static`, `pinnedEgo`, `hoverEgo`) 34-vertex `triangle-strip` quadratic Bézier ribbons with `@binding(1)` 180 FPS brush/lasso cross-filtering (`0` storage buffers), 64-slot neighbor rings with click-to-hop navigation, compressed-tile LRU row decoding (`decode_row`), and opt-in async `resolveRowAttributes` sidecar enrichment.
 
 ---

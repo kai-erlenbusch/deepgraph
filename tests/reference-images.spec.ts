@@ -244,7 +244,9 @@ test('LMSys views match their reference images', async ({ page }) => {
     expect(errors).toEqual([]);
 });
 
-test('synthetic size domain [1..100] straddling 30 renders strictly monotonically', async ({ page }) => {
+test('synthetic size domain [1..100] straddling 30 renders strictly monotonically across cartesian & optical modes', async ({
+    page,
+}) => {
     test.setTimeout(60000);
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
@@ -288,72 +290,110 @@ test('synthetic size domain [1..100] straddling 30 renders strictly monotonicall
         });
         plot.fitView();
         const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
-        const deadline = performance.now() + 8000;
-        while (performance.now() < deadline) {
-            await new Promise((r) => setTimeout(r, 40));
-            const tm = diag.getTileManager();
-            const shown = diag.tileStore.slots.filter((s: any) => s?.visible && s.activeRows > 0);
-            if (
-                shown.length === 1 &&
-                diag.tileStore.globalTimeSec - shown[0].spawnTime >= 0.4 &&
-                tm.loadingTiles.size === 0 &&
-                tm.queue.size === 0 &&
-                tm.queue.pending === 0
-            ) {
-                break;
-            }
-        }
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-
-        const canvas = document.querySelector('#stage canvas') as HTMLCanvasElement;
-        const b64 = canvas.toDataURL('image/png');
-        const res = await fetch(b64);
-        const bmp = await createImageBitmap(await res.blob());
-        const oc = new OffscreenCanvas(bmp.width, bmp.height);
-        const ctx = oc.getContext('2d')!;
-        ctx.drawImage(bmp, 0, 0);
-        const img = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
-
-        // Compute exact backing-canvas coordinates for each of the 5 points (`x = 10,30,50,70,90`, `y = 50`)
-        // from `diag.tileStore.rootBounds` and `diag.camera`.
-        const cam = diag.camera;
-        const rb = diag.tileStore.rootBounds;
-        const camLeft = cam.position.x + cam.left / cam.zoom;
-        const camRight = cam.position.x + cam.right / cam.zoom;
-        const camBottom = cam.position.y + cam.bottom / cam.zoom;
-        const camTop = cam.position.y + cam.top / cam.zoom;
-        const energies: number[] = [];
-        const litCounts: number[] = [];
-        const centerSpacingPx =
-            (0.2 * (rb.maxX - rb.minX) / Math.max(1e-9, camRight - camLeft)) * bmp.width;
-        const rad = Math.max(4, Math.floor(centerSpacingPx * 0.45));
-        for (let k = 0; k < 5; k++) {
-            const u = [0.1, 0.3, 0.5, 0.7, 0.9][k];
-            const wx = rb.minX + u * (rb.maxX - rb.minX);
-            const wy = rb.minY + 0.5 * (rb.maxY - rb.minY);
-            const sx = Math.round(((wx - camLeft) / (camRight - camLeft)) * bmp.width);
-            const sy = Math.round(((camTop - wy) / (camTop - camBottom)) * bmp.height);
-            let sum = 0;
-            let lit = 0;
-            for (let py = Math.max(0, sy - rad); py <= Math.min(bmp.height - 1, sy + rad); py++) {
-                for (let px = Math.max(0, sx - rad); px <= Math.min(bmp.width - 1, sx + rad); px++) {
-                    const idx = (py * bmp.width + px) * 4;
-                    const dr = Math.max(0, img[idx] - 17);
-                    const dg = Math.max(0, img[idx + 1] - 17);
-                    const db = Math.max(0, img[idx + 2] - 17);
-                    const e = dr + dg + db;
-                    if (e > 9) {
-                        sum += e;
-                        lit++;
-                    }
+        const waitTileReady = async () => {
+            const deadline = performance.now() + 8000;
+            while (performance.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 40));
+                const tm = diag.getTileManager();
+                const shown = diag.tileStore.slots.filter((s: any) => s?.visible && s.activeRows > 0);
+                if (
+                    !diag.tileStore.isTransitioning &&
+                    shown.length === 1 &&
+                    diag.tileStore.globalTimeSec - shown[0].spawnTime >= 0.4 &&
+                    tm.loadingTiles.size === 0 &&
+                    tm.queue.size === 0 &&
+                    tm.queue.pending === 0
+                ) {
+                    break;
                 }
             }
-            energies.push(sum);
-            litCounts.push(lit);
-        }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        };
+
+        const measurePointEnergies = async () => {
+            const canvas = document.querySelector('#stage canvas') as HTMLCanvasElement;
+            const b64 = canvas.toDataURL('image/png');
+            const res = await fetch(b64);
+            const bmp = await createImageBitmap(await res.blob());
+            const oc = new OffscreenCanvas(bmp.width, bmp.height);
+            const ctx = oc.getContext('2d')!;
+            ctx.drawImage(bmp, 0, 0);
+            const img = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+
+            const cam = diag.camera;
+            const rb = diag.tileStore.rootBounds;
+            const camLeft = cam.position.x + cam.left / cam.zoom;
+            const camRight = cam.position.x + cam.right / cam.zoom;
+            const camBottom = cam.position.y + cam.bottom / cam.zoom;
+            const camTop = cam.position.y + cam.top / cam.zoom;
+            const energies: number[] = [];
+            const centerSpacingPx =
+                ((0.2 * (rb.maxX - rb.minX)) / Math.max(1e-9, camRight - camLeft)) * bmp.width;
+            const rad = Math.max(4, Math.floor(centerSpacingPx * 0.45));
+            for (let k = 0; k < 5; k++) {
+                const u = [0.1, 0.3, 0.5, 0.7, 0.9][k];
+                const wx = rb.minX + u * (rb.maxX - rb.minX);
+                const wy = rb.minY + 0.5 * (rb.maxY - rb.minY);
+                const sx = Math.round(((wx - camLeft) / (camRight - camLeft)) * bmp.width);
+                const sy = Math.round(((camTop - wy) / (camTop - camBottom)) * bmp.height);
+                let sum = 0;
+                for (
+                    let py = Math.max(0, sy - rad);
+                    py <= Math.min(bmp.height - 1, sy + rad);
+                    py++
+                ) {
+                    for (
+                        let px = Math.max(0, sx - rad);
+                        px <= Math.min(bmp.width - 1, sx + rad);
+                        px++
+                    ) {
+                        const idx = (py * bmp.width + px) * 4;
+                        const dr = Math.max(0, img[idx] - 17);
+                        const dg = Math.max(0, img[idx + 1] - 17);
+                        const db = Math.max(0, img[idx + 2] - 17);
+                        const e = dr + dg + db;
+                        if (e > 9) {
+                            sum += e;
+                        }
+                    }
+                }
+                energies.push(sum);
+            }
+            return energies;
+        };
+
+        await waitTileReady();
+        const cartesianEnergies = await measurePointEnergies();
+
+        // Switch to 'optical' mode with default zoomReveal (null): zero points culled,
+        // no rawSize > 30 discontinuity, strict monotonic growth across 10, 25, 30, 35, 80!
+        plot.setViewOptions({
+            pipeline: 'optical',
+            colorScale: 'turbo',
+            pointSize: 8.0,
+            pointOpacity: 0.85,
+            sizeMin: 1,
+            sizeMax: 100,
+            sizeZoomReveal: null,
+        });
+        await waitTileReady();
+        const opticalEnergies = await measurePointEnergies();
+
+        // Opt-in zoomReveal: [0.32, 0.0] at overview zoom=1 culls t < 0.32 (10, 25, 30 -> t <= 0.293)
+        // while rendering 35 (t = 0.343) and 80 (t = 0.798) monotonically!
+        plot.setViewOptions({
+            sizeZoomReveal: [0.32, 0.0],
+        });
+        await waitTileReady();
+        const revealEnergies = await measurePointEnergies();
 
         plot.destroy();
-        return { energies, litCounts, stats: getGpuStats() };
+        return {
+            cartesianEnergies,
+            opticalEnergies,
+            revealEnergies,
+            stats: getGpuStats(),
+        };
     }, archiveBytes);
 
     expect(errors).toEqual([]);
@@ -362,12 +402,26 @@ test('synthetic size domain [1..100] straddling 30 renders strictly monotonicall
     expect(bandEnergies.stats.liveTextures).toBe(0);
     expect(bandEnergies.stats.liveBytes).toBe(0);
 
-    const [e10, e25, e30, e35, e80] = bandEnergies.energies;
-    expect(e10).toBeGreaterThan(0);
-    expect(e25).toBeGreaterThan(e10);
-    expect(e30).toBeGreaterThan(e25);
-    expect(e35).toBeGreaterThan(e30);
-    expect(e80).toBeGreaterThan(e35);
+    const [c10, c25, c30, c35, c80] = bandEnergies.cartesianEnergies;
+    expect(c10).toBeGreaterThan(0);
+    expect(c25).toBeGreaterThan(c10);
+    expect(c30).toBeGreaterThan(c25);
+    expect(c35).toBeGreaterThan(c30);
+    expect(c80).toBeGreaterThan(c35);
+
+    const [o10, o25, o30, o35, o80] = bandEnergies.opticalEnergies;
+    expect(o10).toBeGreaterThan(0);
+    expect(o25).toBeGreaterThan(o10);
+    expect(o30).toBeGreaterThan(o25);
+    expect(o35).toBeGreaterThan(o30);
+    expect(o80).toBeGreaterThan(o35);
+
+    const [r10, r25, r30, r35, r80] = bandEnergies.revealEnergies;
+    expect(r10).toBe(0);
+    expect(r25).toBe(0);
+    expect(r30).toBe(0);
+    expect(r35).toBeGreaterThan(0);
+    expect(r80).toBeGreaterThan(r35);
 });
 
 test('every Gaia view matches its reference image', async ({ page }) => {
@@ -386,55 +440,80 @@ test('every Gaia view matches its reference image', async ({ page }) => {
     );
     await page.goto('/__reference.html');
 
+    const adapterVendor = await page.evaluate(async () => {
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'low-power' });
+        return String((adapter as any)?.info?.vendor ?? '').toLowerCase();
+    });
+    test.skip(adapterVendor !== 'intel', 'Exact PNG reference snapshots are recorded on Intel iGPU');
+
     const views = await page.evaluate(async () => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
         const { Deepgraph } = await import('/src/index.ts');
         const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
         const gaia = await import('/apps/gaia/gaiaPreset.ts');
-        const { GAIA_SHADERS } = await import('/apps/gaia/gaiaShaders.ts');
         const plot = await Deepgraph.create(document.getElementById('stage')!, {
             url: '/samples/gaia_sample.arrowtiles',
             preset: gaia.resolveDemoPreset,
-            shaderExtension: GAIA_SHADERS,
             powerPreference: 'low-power',
         });
         (window as any).__ref = { plot, gaia, diag: (plot as any)[INTERNAL_DIAGNOSTICS]() };
         return [...gaia.GAIA_SCIENCE_LENS_NAMES].filter((n) => n !== 'Custom Chart Mode');
     });
-    expect(views).toHaveLength(11);
+    expect(views).toHaveLength(4);
 
     for (const view of views) {
         await page.evaluate((name) => {
             const { plot, gaia } = (window as any).__ref;
             plot.setViewOptions(
-                gaia.buildScienceLensPatch(name, 'phot_g_mean_mag', '', 'Log-Density Points').patch
+                gaia.buildScienceLensPatch(name, 'phot_g_mean_mag', 'Log-Density Points').patch
             );
             plot.fitView();
         }, view);
-        // The HR diagram animates its axes for two seconds
-        await page.waitForTimeout(view.startsWith('Hertz') ? 2600 : 250);
+        await page.waitForTimeout(250);
         await expect
-            .poll(() =>
-                page.evaluate(() => {
-                    const d = (window as any).__ref.diag;
-                    const tm = d.getTileManager();
-                    const shown = d.tileStore.slots.filter((s: any) => s?.visible && s.activeRows > 0);
-                    return (
-                        shown.length > 0 &&
-                        shown.every((s: any) => d.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
-                        tm.loadingTiles.size === 0 &&
-                        tm.queue.size === 0 &&
-                        tm.queue.pending === 0
-                    );
-                })
+            .poll(
+                () =>
+                    page.evaluate(() => {
+                        const d = (window as any).__ref.diag;
+                        const tm = d.getTileManager();
+                        const shown = d.tileStore.slots.filter(
+                            (s: any) => s?.visible && s.activeRows > 0
+                        );
+                        return (
+                            !d.tileStore.isTransitioning &&
+                            shown.length > 0 &&
+                            shown.every((s: any) => d.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+                            tm.loadingTiles.size === 0 &&
+                            tm.queue.size === 0 &&
+                            tm.queue.pending === 0
+                        );
+                    }),
+                { timeout: 10000 }
             )
             .toBe(true);
-        const file = view.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '.png';
-        // 3D motion currently varies between frames (thread-order race); every other view must be exact
-        const flickers = view.startsWith('9.');
+        await page.evaluate(
+            () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+        );
+        const file =
+            view
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, '-')
+                .replace(/^-|-$/g, '') + '.png';
         expect.soft(await page.locator('#stage canvas').first().screenshot()).toMatchSnapshot(file, {
             threshold: 0,
-            maxDiffPixelRatio: flickers ? 0.12 : 0,
+            maxDiffPixelRatio: 0,
         });
     }
+
+    const teardownStats = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        (window as any).__ref.plot.destroy();
+        return getGpuStats();
+    });
+    expect(teardownStats.liveDevices).toBe(0);
+    expect(teardownStats.liveBuffers).toBe(0);
+    expect(teardownStats.liveTextures).toBe(0);
+    expect(teardownStats.liveBytes).toBe(0);
     expect(errors).toEqual([]);
 });

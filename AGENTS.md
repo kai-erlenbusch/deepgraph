@@ -51,7 +51,7 @@ src/
 │   └── types.ts             # Public TypeScript interfaces
 └── widget/
     └── widget_entry.ts      # Self-contained `anywidget` ESM entry bundled into `pydeepgraph/_static/widget.js`
-apps/gaia/                   # Gaia app (`index.html`): `main.ts`, `ControlsPanel.ts`, `gaiaPreset.ts`, `gaiaShaders.ts` (WGSL passed in as `shaderExtension`)
+apps/gaia/                   # Gaia demo app (`index.html`): `main.ts`, `ControlsPanel.ts`, `gaiaPreset.ts` (real measured columns only)
 python/
 ├── pydeepgraph/             # `pydeepgraph` Python package (`widget.py`, `_http_range.py`, `_ingest.py`, `_edges.py`)
 ├── examples/                # Reactive Marimo showcases (`marimo_lmsys_mosaic.py`, `marimo_gaia_1_35b.py`)
@@ -68,7 +68,7 @@ python/
 ## 4. WebGPU, Shader & Packaging Invariants
 
 1. **Zero-Shimmer Commutative Accumulation (`ComputeRasterizer.ts`):**
-   - Optical (`Mode 0`/`3`), Categorical/Numeric Points (`Mode 1`), and Density/KDE (`Mode 2`) accumulate into `2 × u32` per-pixel storage buffers using order-independent `atomicAdd` operations so stationary frames exhibit `0.0000%` pixel shimmer.
+   - Optical (`Mode 0`), Categorical/Numeric Points (`Mode 1`), and Mean-Field Aggregation (`Mode 2`) accumulate into `2 × u32` per-pixel storage buffers using order-independent `atomicAdd` operations so stationary frames exhibit `0.0000%` pixel shimmer.
 2. **Universal WebGPU Storage-Buffer Limit (`PickingLayer.ts`):**
    - Keep `PickingLayer` compute pipelines at **`<= 8` storage buffers per shader stage** (`1` dynamic uniform buffer + `8` storage buffers) so picking works on baseline WebGPU adapters without elevated limits.
 3. **Deterministic GPU Memory Teardown:**

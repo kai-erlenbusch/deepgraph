@@ -1,11 +1,34 @@
 import type {
-    ColorScaleName,
+    CustomColorStops,
     DeepgraphPreset,
     DeepgraphPresetResolver,
-    ExperimentalOptions,
     TileSource,
     ViewOptionsPatch,
 } from '../../src/index.ts';
+
+/** 5-stop perceptual stellar blackbody ramp (`bp_rp` blue -> white -> gold -> red) over `[-5.0, 5.0]`. */
+export const GAIA_BLACKBODY_STOPS: CustomColorStops = [
+    0x1122aa,
+    0x55aadd,
+    0xffffff,
+    0xff9900,
+    0xcc2200,
+];
+
+/** 5-stop perceptual GSP-Phot effective-temperature (`teff_gspphot`) ramp. */
+export const GAIA_TEFF_STOPS: CustomColorStops = [
+    0x1c3da8,
+    0x6b78c7,
+    0xd4c2db,
+    0xe08f9e,
+    0xad2438,
+];
+
+/**
+ * Normalized `[overviewMinT, deepMinT]` zoom-progressive faint-star reveal for reversed
+ * `[21.0, 0.0]` apparent G-band magnitude (`1/3` -> `G <= 14.0` at overview, `-1/21` -> `G <= 22.0` at deep zoom).
+ */
+export const GAIA_ZOOM_REVEAL: [number, number] = [7 / 21, -1 / 21];
 
 export const GAIA_FALLBACK_STATS: Record<string, { min: number; max: number }> = {
     phot_g_mean_mag: { min: 0.0, max: 21.0 },
@@ -24,13 +47,17 @@ export const GAIA_DEMO_PRESET: DeepgraphPreset = {
     fallbackStats: GAIA_FALLBACK_STATS,
     renderPipeline: 'optical',
     defaultEncoding: {
-        color: { field: 'bp_rp', scale: 'viridis', domain: [-0.5, 4.0] },
-        size: { field: 'phot_g_mean_mag', domain: [-2.0, 18.0] },
-    },
-    experimental: {
-        magnitudeFields: ['phot_g_mean_mag', 'abs_m'],
-        opticalColorField: 'bp_rp',
-        legacyFlipY: false,
+        flipY: false,
+        color: {
+            field: 'bp_rp',
+            scale: GAIA_BLACKBODY_STOPS,
+            domain: [-5.0, 5.0],
+        },
+        size: {
+            field: 'phot_g_mean_mag',
+            domain: [21.0, 0.0],
+            zoomReveal: GAIA_ZOOM_REVEAL,
+        },
     },
 };
 
@@ -67,245 +94,123 @@ export const resolveDemoPreset: DeepgraphPresetResolver = (rawMetadata, source) 
 };
 
 export const GAIA_SCIENCE_LENS_NAMES = [
-    '10. Sky in Colour (Optical Flux)',
-    '1. Stellar Motion (Star Trails +400 kyr)',
-    '2. Stellar Age (FLAME / Teff Map)',
-    '3. Brightness & Dust (G - GRVS Reddening)',
-    '4. Variable Stars (RR Lyrae Metallicity)',
-    '5. Stellar Extinction (GSP-Phot A0)',
-    '6. Interstellar Medium (DIB HEALPix-5)',
-    '7. Radial Velocities (Doppler Map)',
-    '8. Chemical Map (Composition [M/H])',
-    '9. 3D Stellar Motion (Vr + PM Streamlines)',
-    'Hertzsprung-Russell (HR) Diagram',
+    'Sky in Colour (G, BP-RP)',
+    'Effective Temperature (GSP-Phot Teff)',
+    'Radial Velocities (Mean km/s)',
+    'Apparent Color-Magnitude Diagram (BP-RP vs G)',
     'Custom Chart Mode',
 ] as const;
+
+export const GAIA_AWAITING_DR4_VIEWS: ReadonlyArray<{
+    label: string;
+    requiredColumns: string;
+}> = [
+    { label: 'Stellar Age (FLAME)', requiredColumns: 'age_flame (Gaia DR4)' },
+    { label: 'Dust Reddening (G - G_RVS)', requiredColumns: 'phot_grvs_mean_mag (Gaia DR4)' },
+    { label: 'RR Lyrae Metallicity', requiredColumns: 'vari_rrlyrae [Fe/H] (Gaia DR4)' },
+    { label: 'Stellar Extinction (A0)', requiredColumns: 'azero_gspphot (Gaia DR4)' },
+    { label: 'Interstellar Medium (DIB)', requiredColumns: 'dib_lambda / ew_dib (Gaia DR4)' },
+    { label: 'Chemical Composition [M/H]', requiredColumns: 'mh_gspphot / fem_gspspec (Gaia DR4)' },
+    { label: '<100 pc 6D Proper-Motion Arcs', requiredColumns: 'EdgeOverlay proper-motion arcs (Gaia DR4)' },
+];
 
 export interface ScienceLensApplication {
     modeLabel: 'Gaia Baseline' | 'Chart Mode';
     aggregationLabel?: 'Mean Field (HEALPix-style)' | 'Additive Points';
     patch: ViewOptionsPatch;
     sliderColorBounds?: [number, number];
+    sliderSizeBounds?: [number, number];
 }
 
 export function buildScienceLensPatch(
     lens: string,
     gaiaMagCol: string,
-    trailStyle: string,
     currentAggregationLabel: string
 ): ScienceLensApplication {
-    const resetFlipY =
-        lens !== 'Hertzsprung-Russell (HR) Diagram' && lens !== 'Custom Chart Mode'
-            ? { flipY: false }
-            : {};
-
-    if (lens === '10. Sky in Colour (Optical Flux)') {
+    if (lens === 'Sky in Colour (G, BP-RP)') {
         return {
             modeLabel: 'Gaia Baseline',
+            sliderColorBounds: [-5.0, 5.0],
+            sliderSizeBounds: [0.0, 21.0],
             patch: {
-                ...resetFlipY,
                 pipeline: 'optical',
                 xField: null,
                 yField: null,
+                flipY: false,
                 colorField: 'bp_rp',
+                colorScale: GAIA_BLACKBODY_STOPS,
+                colorMin: -5.0,
+                colorMax: 5.0,
                 sizeField: gaiaMagCol,
+                sizeMin: 21.0,
+                sizeMax: 0.0,
+                sizeZoomReveal: GAIA_ZOOM_REVEAL,
                 lightBackground: false,
                 invertScale: false,
-                experimental: {
-                    metricType: 0,
-                    auxFields: ['', '', ''],
-                },
             },
         };
     }
 
-    if (lens === '1. Stellar Motion (Star Trails +400 kyr)') {
-        return {
-            modeLabel: 'Chart Mode',
-            patch: {
-                ...resetFlipY,
-                pipeline: 'cartesian',
-                xField: null,
-                yField: null,
-                colorField: 'bp_rp',
-                sizeField: gaiaMagCol,
-                lightBackground: false,
-                invertScale: false,
-                experimental: {
-                    aggregation: 'trails',
-                    metricType: 0,
-                    auxFields: ['pmra', 'pmdec', 'parallax'],
-                    trailTimeKyr:
-                        trailStyle === '1.6 Myr Time Evolution (80 kyr Comets)' ? 80 : 400,
-                    minParallax: 8.0,
-                },
-            },
-        };
-    }
-
-    const makeMeanField = (cfg: {
-        metricType: number;
-        auxFields: [string, string, string];
-        colorField: string;
-        colorScale: ColorScaleName | NonNullable<ExperimentalOptions['colorScale']>;
-        colorMin: number;
-        colorMax: number;
-        sliderBounds: [number, number];
-        smoothingKernel: number;
-        invertScale: boolean;
-        lightBackground: boolean;
-    }): ScienceLensApplication => ({
-        modeLabel: 'Chart Mode',
-        aggregationLabel: 'Mean Field (HEALPix-style)',
-        sliderColorBounds: cfg.sliderBounds,
-        patch: {
-            ...resetFlipY,
-            pipeline: 'cartesian',
-            aggregation: 'mean_field',
-            xField: null,
-            yField: null,
-            colorField: cfg.colorField,
-            colorScale: cfg.colorScale,
-            colorMin: cfg.colorMin,
-            colorMax: cfg.colorMax,
-            smoothingKernel: cfg.smoothingKernel,
-            invertScale: cfg.invertScale,
-            lightBackground: cfg.lightBackground,
-            experimental: {
-                metricType: cfg.metricType,
-                auxFields: cfg.auxFields,
-            },
-        },
-    });
-
-    if (lens === '2. Stellar Age (FLAME / Teff Map)') {
-        return makeMeanField({
-            metricType: 6,
-            auxFields: ['', '', ''],
-            colorField: 'teff_gspphot',
-            colorScale: 'esa_age',
-            colorMin: 5400.0,
-            colorMax: 7100.0,
-            sliderBounds: [3500.0, 10000.0],
-            smoothingKernel: 1,
-            invertScale: true,
-            lightBackground: true,
-        });
-    }
-    if (lens === '3. Brightness & Dust (G - GRVS Reddening)') {
-        return makeMeanField({
-            metricType: 1,
-            auxFields: ['teff_gspphot', '', ''],
-            colorField: 'bp_rp',
-            colorScale: 'esa_dust',
-            colorMin: 0.08,
-            colorMax: 1.95,
-            sliderBounds: [0.0, 4.0],
-            smoothingKernel: 1,
-            invertScale: false,
-            lightBackground: true,
-        });
-    }
-    if (lens === '4. Variable Stars (RR Lyrae Metallicity)') {
-        return makeMeanField({
-            metricType: 4,
-            auxFields: ['teff_gspphot', '', 'parallax'],
-            colorField: 'bp_rp',
-            colorScale: 'jet',
-            colorMin: -1.95,
-            colorMax: 0.05,
-            sliderBounds: [-2.5, 0.5],
-            smoothingKernel: 0,
-            invertScale: false,
-            lightBackground: true,
-        });
-    }
-    if (lens === '5. Stellar Extinction (GSP-Phot A0)') {
-        return makeMeanField({
-            metricType: 1,
-            auxFields: ['teff_gspphot', '', ''],
-            colorField: 'bp_rp',
-            colorScale: 'esa_extinction',
-            colorMin: 0.12,
-            colorMax: 2.15,
-            sliderBounds: [0.0, 4.5],
-            smoothingKernel: 1,
-            invertScale: false,
-            lightBackground: false,
-        });
-    }
-    if (lens === '6. Interstellar Medium (DIB HEALPix-5)') {
-        return makeMeanField({
-            metricType: 3,
-            auxFields: ['teff_gspphot', '', ''],
-            colorField: 'bp_rp',
-            colorScale: 'esa_dust',
-            colorMin: 0.02,
-            colorMax: 0.28,
-            sliderBounds: [0.0, 0.8],
-            smoothingKernel: 2,
-            invertScale: false,
-            lightBackground: true,
-        });
-    }
-    if (lens === '7. Radial Velocities (Doppler Map)') {
-        return makeMeanField({
-            metricType: 5,
-            auxFields: ['', '', 'parallax'],
-            colorField: 'radial_velocity',
-            colorScale: 'magma',
-            colorMin: -42.0,
-            colorMax: 42.0,
-            sliderBounds: [-120.0, 120.0],
-            smoothingKernel: 1,
-            invertScale: false,
-            lightBackground: false,
-        });
-    }
-    if (lens === '8. Chemical Map (Composition [M/H])') {
-        return makeMeanField({
-            metricType: 2,
-            auxFields: ['teff_gspphot', '', 'radial_velocity'],
-            colorField: 'bp_rp',
-            colorScale: 'jet',
-            colorMin: -0.68,
-            colorMax: 0.28,
-            sliderBounds: [-1.8, 0.8],
-            smoothingKernel: 1,
-            invertScale: false,
-            lightBackground: true,
-        });
-    }
-    if (lens === '9. 3D Stellar Motion (Vr + PM Streamlines)') {
+    if (lens === 'Effective Temperature (GSP-Phot Teff)') {
         return {
             modeLabel: 'Chart Mode',
             aggregationLabel: 'Mean Field (HEALPix-style)',
-            sliderColorBounds: [-120.0, 120.0],
+            sliderColorBounds: [3000.0, 10000.0],
+            sliderSizeBounds: [0.0, 21.0],
             patch: {
-                ...resetFlipY,
                 pipeline: 'cartesian',
+                aggregation: 'mean_field',
                 xField: null,
                 yField: null,
+                flipY: false,
+                colorField: 'teff_gspphot',
+                colorScale: GAIA_TEFF_STOPS,
+                colorMin: 5400.0,
+                colorMax: 7100.0,
+                sizeField: gaiaMagCol,
+                sizeMin: 0.0,
+                sizeMax: 21.0,
+                sizeZoomReveal: null,
+                smoothingKernel: 1,
+                invertScale: true,
+                lightBackground: true,
+            },
+        };
+    }
+
+    if (lens === 'Radial Velocities (Mean km/s)') {
+        return {
+            modeLabel: 'Chart Mode',
+            aggregationLabel: 'Mean Field (HEALPix-style)',
+            sliderColorBounds: [-150.0, 150.0],
+            sliderSizeBounds: [0.0, 21.0],
+            patch: {
+                pipeline: 'cartesian',
+                aggregation: 'mean_field',
+                xField: null,
+                yField: null,
+                flipY: false,
                 colorField: 'radial_velocity',
                 colorScale: 'rdbu',
                 colorMin: -42.0,
                 colorMax: 42.0,
+                sizeField: gaiaMagCol,
+                sizeMin: 0.0,
+                sizeMax: 21.0,
+                sizeZoomReveal: null,
                 smoothingKernel: 1,
                 invertScale: false,
                 lightBackground: true,
-                experimental: {
-                    aggregation: 'streamlines',
-                    metricType: 0,
-                    auxFields: ['pmra', 'pmdec', 'parallax'],
-                },
             },
         };
     }
-    if (lens === 'Hertzsprung-Russell (HR) Diagram') {
+
+    if (lens === 'Apparent Color-Magnitude Diagram (BP-RP vs G)') {
         return {
             modeLabel: 'Chart Mode',
             aggregationLabel: 'Additive Points',
             sliderColorBounds: [-1.0, 5.0],
+            sliderSizeBounds: [0.0, 21.0],
             patch: {
                 pipeline: 'cartesian',
                 aggregation: 'points',
@@ -316,12 +221,12 @@ export function buildScienceLensPatch(
                 colorScale: 'coolwarm',
                 colorMin: -0.5,
                 colorMax: 3.5,
+                sizeField: gaiaMagCol,
+                sizeMin: 0.0,
+                sizeMax: 20.0,
+                sizeZoomReveal: null,
                 invertScale: false,
                 lightBackground: false,
-                experimental: {
-                    metricType: 0,
-                    auxFields: ['', '', ''],
-                },
             },
         };
     }
@@ -335,10 +240,7 @@ export function buildScienceLensPatch(
                 currentAggregationLabel === 'Mean Field (HEALPix-style)'
                     ? 'mean_field'
                     : 'points',
-            experimental: {
-                metricType: 0,
-                auxFields: ['', '', ''],
-            },
+            sizeZoomReveal: null,
         },
     };
 }

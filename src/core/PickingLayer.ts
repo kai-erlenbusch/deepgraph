@@ -1,4 +1,3 @@
-import type { ShaderExtension } from '../lib/types.ts';
 import {
     buildSharedFilterWGSL,
     FilterGpuResources,
@@ -83,15 +82,11 @@ export class PickingLayer {
     private disposed = false;
     private activePickPromise: Promise<GpuPickWinner | null> | null = null;
 
-    private shaderExtension: ShaderExtension | null;
-
     constructor(
         rendererWrapper: Renderer,
         maxSlots = 264,
-        filterResources?: FilterGpuResources,
-        shaderExtension?: ShaderExtension
+        filterResources?: FilterGpuResources
     ) {
-        this.shaderExtension = shaderExtension ?? null;
         this.rendererWrapper = rendererWrapper;
         this.maxSlots = Math.max(64, maxSlots);
         this.filterResources = filterResources ?? null;
@@ -181,7 +176,7 @@ struct PickSlotUniforms {
 
     cursorBackingX: f32,
     cursorBackingY: f32,
-    maxMag: f32,
+    bCutoff: f32,
     dpr: f32,
 
     xDomMin: f32,
@@ -321,17 +316,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    // Exact pcg_hash jitter + Float64 RTC / custom chart axis parity
+    let jitterX = (pcg_hash(i) - 0.5) / 65535.0;
+    let jitterY = (pcg_hash(i + 12345u) - 0.5) / 65535.0;
+    let subX = rawX + jitterX;
+    let subY = rawY + jitterY;
+    let globalX = u.tileOffsetX + subX * u.tileScale;
+    let globalY = u.tileOffsetY + subY * u.tileScale;
+
     // Visibility parity with ComputeRasterizer: never pick culled/invisible rows
+    let sizeSrc = (u.flags >> 16u) & 3u;
+    let hasSizeChannel = hasSizeBuf || (sizeSrc != 0u);
     var rawSize = 0.0;
-    if (hasSizeBuf) {
+    if (sizeSrc == 1u) {
+        rawSize = globalX;
+    } else if (sizeSrc == 2u) {
+        rawSize = globalY;
+    } else if (hasSizeBuf) {
         rawSize = sizeBuf[i];
     }
-    if (u.mode == 0u || u.mode == 3u) {
-        if (!(rawSize == rawSize)) {
-            return;
+    if (u.mode == 0u) {
+        var normIntensity = 0.5;
+        if (hasSizeChannel) {
+            if (!(rawSize == rawSize)) {
+                return;
+            }
+            let rawSSpan = u.sizeMax - u.sizeMin;
+            let sSpan = select(rawSSpan, 1e-6, abs(rawSSpan) < 1e-6);
+            normIntensity = (rawSize - u.sizeMin) / sSpan;
         }
-        let isTokens = rawSize > 30.0;
-        if (!isTokens && rawSize > u.maxMag) {
+        let hasZoomReveal = (u.extraFlags & 4u) != 0u;
+        if (hasZoomReveal && normIntensity < u.bCutoff) {
             return;
         }
     }
@@ -344,26 +359,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             return;
         }
     }
-    if (u.mode == 2u) {
-        let metricType = (u.extraFlags >> 8u) & 15u;
-        if (${this.shaderExtension?.meanField ? 'metricType == 0u' : 'true'}) {
-            if (!hasColorBuf) {
-                return;
-            }
-            let cv = colorBuf[i];
-            if (!(cv == cv)) {
-                return;
-            }
-        }${this.shaderExtension?.pick ? ` else ${this.shaderExtension.pick.trim()}` : ''}
+    if (u.mode == 2u && colorSrc == 0u) {
+        if (!hasColorBuf) {
+            return;
+        }
+        let cv = colorBuf[i];
+        if (!(cv == cv)) {
+            return;
+        }
     }
-
-    // Exact pcg_hash jitter + Float64 RTC / custom chart axis parity
-    let jitterX = (pcg_hash(i) - 0.5) / 65535.0;
-    let jitterY = (pcg_hash(i + 12345u) - 0.5) / 65535.0;
-    let subX = rawX + jitterX;
-    let subY = rawY + jitterY;
-    let globalX = u.tileOffsetX + subX * u.tileScale;
-    let globalY = u.tileOffsetY + subY * u.tileScale;
 
     var relWorldX = 0.0;
     if (isXSpatial) {
@@ -758,22 +762,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const invCamSpanY = 1.0 / Math.max(1e-12, camTop - camBottom);
 
         const computeMode = tileStore.computeMode;
-        const isOptical = computeMode === 0 || computeMode === 3;
+        const isOptical = computeMode === 0;
         const cfg = tileStore.currentConfig;
         const prevCfg = tileStore.previousConfig;
 
-        const magField = tileStore.magnitudeField || 'x_u16';
-        const optColorField = tileStore.opticalColorField || 'bp_rp';
-
-        const xAxis: InternalAxisConfig = isOptical
-            ? { field: 'x_u16', transform: 'linear', domain: cfg.x.domain, range: cfg.x.range }
-            : cfg.x;
-        const yAxis: InternalAxisConfig = isOptical
-            ? { field: 'y_u16', transform: 'linear', domain: cfg.y.domain, range: cfg.y.range }
-            : cfg.y;
-
-        const colorField = isOptical ? optColorField : cfg.color.field;
-        const sizeField = isOptical ? magField : cfg.size.field;
+        const xAxis: InternalAxisConfig = cfg.x;
+        const yAxis: InternalAxisConfig = cfg.y;
+        const colorField = cfg.color.field;
+        const sizeField = cfg.size.field;
 
         const isXSpatial = xAxis.field === 'x_u16' || xAxis.field === 'y_u16';
         const isYSpatial = yAxis.field === 'y_u16' || yAxis.field === 'x_u16';
@@ -782,8 +778,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const xIsY16 = xAxis.field === 'y_u16';
         const yIsX16 = yAxis.field === 'x_u16';
 
-        const isTransitioning =
-            tileStore.isTransitioning && !isOptical && computeMode !== 3 && computeMode !== 4;
+        const isTransitioning = tileStore.isTransitioning;
         const prevIsXSpatial = prevCfg.x.field === 'x_u16' || prevCfg.x.field === 'y_u16';
         const prevIsYSpatial = prevCfg.y.field === 'y_u16' || prevCfg.y.field === 'x_u16';
         const prevIsXLiteral = !prevIsXSpatial && prevCfg.x.transform === 'literal';
@@ -791,8 +786,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const prevXIsY16 = prevCfg.x.field === 'y_u16';
         const prevYIsX16 = prevCfg.y.field === 'x_u16';
 
-        const dict =
-            !isOptical && colorField ? tileStore.categoricalDictionaries[colorField] : undefined;
+        const dict = colorField ? tileStore.categoricalDictionaries[colorField] : undefined;
         const isCategorical = Boolean(dict && dict.length > 0);
         const colorSrc = colorField === 'x_u16' ? 1 : colorField === 'y_u16' ? 2 : 0;
         const sizeSrc = sizeField === 'x_u16' ? 1 : sizeField === 'y_u16' ? 2 : 0;
@@ -807,7 +801,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             (sizeSrc << 16);
 
         const extraFlags =
-            (((tileStore.metricType & 15) << 8) |
+            ((tileStore.hasZoomReveal ? 4 : 0) |
                 (isTransitioning ? 65536 : 0) |
                 (prevIsXSpatial ? 131072 : 0) |
                 (prevIsYSpatial ? 262144 : 0) |
@@ -831,15 +825,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             (minBaseCss + (maxBaseCss - minBaseCss) * smoothReveal) *
             Math.max(1.0, tileStore.pointSize);
         const effectiveHalfWindowCssPx = Math.max(halfWindowCssPx, 0.5 * maxDiamCss + 1.5);
-        const maxMag = tileStore.maxMagCutoff;
+        const bCutoff = tileStore.opticalIntensityCutoff;
         const dummy = this.dummyStorageBuffer;
         const limitSlots = Math.min(this.maxSlots, tileStore.maxSlots);
-        const xOrExtra1Field = isXSpatial
-            ? tileStore.auxField1 || tileStore.filterExtraField1
-            : xAxis.field;
-        const yOrExtra2Field = isYSpatial
-            ? tileStore.auxField2 || tileStore.filterExtraField2
-            : yAxis.field;
+        const xOrExtra1Field = isXSpatial ? tileStore.filterExtraField1 : xAxis.field;
+        const yOrExtra2Field = isYSpatial ? tileStore.filterExtraField2 : yAxis.field;
 
         const resolvedProjCtx: AxisProjectionContext = projCtx ?? {
             xAxis,
@@ -994,7 +984,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 this.uniformF32[base + 12] = cursorBackingX;
                 this.uniformF32[base + 13] = cursorBackingY;
-                this.uniformF32[base + 14] = maxMag;
+                this.uniformF32[base + 14] = bCutoff;
                 this.uniformF32[base + 15] = dpr;
 
                 this.uniformF32[base + 16] = xAxis.domain[0];

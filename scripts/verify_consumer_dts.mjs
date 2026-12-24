@@ -57,7 +57,9 @@ try {
     const consumerTs = `
 import {
     Deepgraph,
+    type ColorScaleName,
     type ColumnarEdgeBatch,
+    type CustomColorStops,
     type CustomRangeSource,
     type TileSource,
     type DeepgraphOptions,
@@ -95,9 +97,12 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     };
     const sourceUnion: TileSource = pmtilesCompatibleSrc;
     void sourceUnion;
+    const turboScale: ColorScaleName = 'turbo';
+    const customStops: CustomColorStops = [0x1122aa, 0xffffff, 0xcc2200];
     const enc: DeepgraphEncoding = {
         x: { field: 'x_val', transform: 'literal' },
-        color: { field: 'model', scale: 'viridis' },
+        color: { field: 'model', scale: turboScale },
+        size: { field: 'score', domain: [21, 0], range: [0.5, 2.5], zoomReveal: [0.33, -0.05] },
         aggregation: 'points',
         pointSize: 1.1,
         zoomBalance: 0.22,
@@ -148,6 +153,7 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         },
     };
     const plot = await Deepgraph.create(el, opts);
+    plot.setViewOptions({ colorScale: customStops, sizeZoomReveal: null });
     plot.setEdges(colBatch, { filterMode: 'either' });
     plot.setPinnedEdgeStyle({ width: [1.2, 2.8] });
     const meta: DatasetMetadataSummary | null = plot.getMetadata();

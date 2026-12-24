@@ -1,7 +1,6 @@
 import { Deepgraph, type DeepgraphPlot, type TileSource } from '../../src/index.ts';
 import { ControlsPanel, TelemetryHud } from './ControlsPanel.ts';
 import { resolveDemoPreset } from './gaiaPreset.ts';
-import { GAIA_SHADERS } from './gaiaShaders.ts';
 import { installGpuStatsInstrumentation } from '../../tests/helpers/gpuStats.ts';
 
 const DEFAULT_FILE = '/gaia_full.arrowtiles';
@@ -42,7 +41,6 @@ async function initDemoApp() {
     try {
         plot = await Deepgraph.create(container, {
             powerPreference,
-            shaderExtension: GAIA_SHADERS,
         });
     } catch (err) {
         hud.setStatus(

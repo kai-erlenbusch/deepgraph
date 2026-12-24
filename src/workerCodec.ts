@@ -616,7 +616,7 @@ export interface WorkerSpatialQuerySpec {
 
 /**
  * Extracts a compact per-tile `(row_id, x_u16, y_u16)` index (`Uint32Array` when all IDs fit in
- * `0 .. 2^32 - 1`, `BigUint64Array` when any ID exceeds `2^32 - 1` such as Gaia DR3 `source_id`).
+ * `0 .. 2^32 - 1`, `BigUint64Array` when any ID exceeds `2^32 - 1` on 64-bit integer ID columns).
  */
 export function extractTileRowIndexFromTables(tables: any[]): WorkerTileRowIndex | null {
     if (!tables || tables.length === 0) return null;

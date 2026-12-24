@@ -2,13 +2,12 @@ import type { TileData } from '../PMTilesClient.ts';
 import type {
     BoundingBox,
     ColorScaleName,
-    ExperimentalColorScaleName,
+    CustomColorStops,
 } from '../lib/types.ts';
 
 export type BuiltinColorScaleName = ColorScaleName;
-export type { ExperimentalColorScaleName };
 
-export type AnyColorScaleName = BuiltinColorScaleName | ExperimentalColorScaleName;
+export type AnyColorScaleName = BuiltinColorScaleName | CustomColorStops;
 
 export interface InternalAxisConfig {
     field: string;
@@ -21,7 +20,24 @@ export interface InternalEncodingConfig {
     x: InternalAxisConfig;
     y: InternalAxisConfig;
     color: { field: string; range: AnyColorScaleName; domain: [number, number] };
-    size: { field: string; domain: [number, number]; range: [number, number] };
+    size: {
+        field: string;
+        domain: [number, number];
+        range: [number, number];
+        zoomReveal: [number, number] | null;
+    };
+}
+
+function sanitizeCustomColorStops(input: AnyColorScaleName): number[] {
+    if (!Array.isArray(input)) return [];
+    const out: number[] = [];
+    for (let i = 0; i < input.length && out.length < 16; i++) {
+        const v = Number(input[i]);
+        if (Number.isFinite(v)) {
+            out.push(Math.max(0, Math.min(0xffffff, Math.trunc(v))) >>> 0);
+        }
+    }
+    return out.length >= 2 ? out : [];
 }
 
 export const DEFAULT_CATEGORICAL_PALETTE: readonly number[] = [
@@ -65,15 +81,12 @@ export class TileGpuStore {
     private device: GPUDevice;
     public slots: (GpuTileSlot | null)[];
     public tileKeyToSlot = new Map<string, number>();
-    private slotMagBins: Int32Array;
-    private lastMagBin = -1;
-    private lastIsOpticalMode = false;
 
     public currentConfig: InternalEncodingConfig = {
         x: { field: 'x_u16', transform: 'linear', domain: [0, 1], range: [-1, 1] },
         y: { field: 'y_u16', transform: 'linear', domain: [0, 1], range: [1, -1] },
         color: { field: 'x_u16', range: 'viridis', domain: [0, 1] },
-        size: { field: 'x_u16', domain: [0, 1], range: [0.5, 3.0] },
+        size: { field: 'x_u16', domain: [0, 1], range: [0.5, 3.0], zoomReveal: null },
     };
     public previousConfig: InternalEncodingConfig = this.currentConfig;
 
@@ -84,24 +97,14 @@ export class TileGpuStore {
     private readonly transitionDurationMs = 2000;
 
     // Shader mode & uniform state
-    public computeMode = 1; // 0 = Optical Sky, 1 = Log-Density Points, 2 = Mean Field, 3 = Star Trails, 4 = 3D Streamlines
+    public computeMode = 1; // 0 = Additive Optical, 1 = Log-Density Points, 2 = Mean Field
     public isOpticalPipeline = false;
-    public magnitudeField = 'x_u16';
-    public opticalColorField = 'bp_rp';
-    public metricType = 0;
-    public auxField1 = '';
-    public auxField2 = '';
-    public auxField3 = '';
     /** Optional unmapped filter columns bound into idle `@binding(4)` / `@binding(5)` on spatial maps (`Step 3A`). */
     public filterExtraField1 = '';
     public filterExtraField2 = '';
-    public trailMode = 0;
-    public trailTimeKyr = 400.0;
-    public minParallax = 8.0;
     public kernelRadius = 1.0;
     public lightBackground = false;
     public invertColorScale = false;
-    public animateFlow = false;
 
     // Phase 8b multiscale sizing & exposure state
     public pointSize = 1.0;
@@ -110,12 +113,14 @@ export class TileGpuStore {
     public exposure: 'auto' | number = 'auto';
 
     public globalTimeSec = 0.0;
-    public maxMagCutoff = 14.0;
+    public hasZoomReveal = false;
+    public opticalIntensityCutoff = -1e9;
     public rootBounds: BoundingBox;
 
     public categoricalDictionaries: Record<string, string[]> = {};
     public colOrigins: Record<string, number> = {};
     public categoricalPalette: readonly number[] = DEFAULT_CATEGORICAL_PALETTE;
+    public customColorStops: number[] = [];
     public paletteDirty = true;
 
     private onReleaseCpuTileBuffers?: (tile: TileData) => void;
@@ -136,7 +141,6 @@ export class TileGpuStore {
         this.device = device;
         this.maxSlots = Math.max(64, maxSlots);
         this.slots = new Array(this.maxSlots).fill(null);
-        this.slotMagBins = new Int32Array(this.maxSlots * 16);
         this.rootBounds = { ...rootBounds };
         this.onReleaseCpuTileBuffers = onReleaseCpuTileBuffers;
     }
@@ -201,20 +205,12 @@ export class TileGpuStore {
         addIfColumn(config.y.field);
         addIfColumn(config.color.field);
         addIfColumn(config.size.field);
-        addIfColumn(this.auxField1);
-        addIfColumn(this.auxField2);
-        addIfColumn(this.auxField3);
         addIfColumn(this.filterExtraField1);
         addIfColumn(this.filterExtraField2);
 
         if (this.isTransitioning) {
             addIfColumn(this.previousConfig.x.field);
             addIfColumn(this.previousConfig.y.field);
-        }
-
-        if (this.isOpticalPipeline || this.computeMode === 0 || this.computeMode === 3) {
-            addIfColumn(this.opticalColorField);
-            addIfColumn(this.magnitudeField);
         }
 
         return Array.from(cols);
@@ -233,26 +229,54 @@ export class TileGpuStore {
             this.previousConfig = {
                 x: { ...prev.x, domain: [...prev.x.domain], range: [...prev.x.range] },
                 y: { ...prev.y, domain: [...prev.y.domain], range: [...prev.y.range] },
-                color: { ...prev.color, domain: [...prev.color.domain] },
-                size: { ...prev.size, domain: [...prev.size.domain], range: [...prev.size.range] },
+                color: {
+                    ...prev.color,
+                    range: Array.isArray(prev.color.range)
+                        ? [...prev.color.range]
+                        : prev.color.range,
+                    domain: [...prev.color.domain],
+                },
+                size: {
+                    ...prev.size,
+                    domain: [...prev.size.domain],
+                    range: [...prev.size.range],
+                    zoomReveal: prev.size.zoomReveal ? [...prev.size.zoomReveal] : null,
+                },
             };
             this.isTransitioning = true;
             this.transitionStartMs = performance.now();
             this.transitionT = 0.0;
         }
 
+        const nextStops = sanitizeCustomColorStops(nextConfig.color.range);
+        if (
+            nextStops.length !== this.customColorStops.length ||
+            nextStops.some((v, idx) => v !== this.customColorStops[idx])
+        ) {
+            this.customColorStops = nextStops;
+            this.paletteDirty = true;
+        }
+
         this.currentConfig = {
             x: { ...nextConfig.x, domain: [...nextConfig.x.domain], range: [...nextConfig.x.range] },
             y: { ...nextConfig.y, domain: [...nextConfig.y.domain], range: [...nextConfig.y.range] },
-            color: { ...nextConfig.color, domain: [...nextConfig.color.domain] },
+            color: {
+                ...nextConfig.color,
+                range: Array.isArray(nextConfig.color.range)
+                    ? nextStops.length >= 2
+                        ? nextStops
+                        : 'viridis'
+                    : nextConfig.color.range,
+                domain: [...nextConfig.color.domain],
+            },
             size: {
                 ...nextConfig.size,
                 domain: [...nextConfig.size.domain],
                 range: [...nextConfig.size.range],
+                zoomReveal: nextConfig.size.zoomReveal ? [...nextConfig.size.zoomReveal] : null,
             },
         };
 
-        this.refreshAllSlotActiveRows();
         for (let i = 0; i < this.maxSlots; i++) {
             const s = this.slots[i];
             if (s && s.visible && !this.isSlotReadyForCurrentAxes(s)) {
@@ -264,9 +288,6 @@ export class TileGpuStore {
 
     private isSlotReadyForCurrentAxes(slot: GpuTileSlot): boolean {
         if (slot.activeRows <= 0 || !slot.buffers.has('xy_u16')) return false;
-        const isOptical =
-            this.isOpticalPipeline || this.computeMode === 0 || this.computeMode === 3;
-        if (isOptical) return true;
         const xf = this.currentConfig.x.field;
         const yf = this.currentConfig.y.field;
         if (xf && xf !== 'x_u16' && xf !== 'y_u16' && !slot.buffers.has(xf)) return false;
@@ -274,72 +295,6 @@ export class TileGpuStore {
         if (this.filterExtraField1 && !slot.buffers.has(this.filterExtraField1)) return false;
         if (this.filterExtraField2 && !slot.buffers.has(this.filterExtraField2)) return false;
         return true;
-    }
-
-    private getMagBinForCutoff(maxMag: number): number {
-        return Math.min(15, Math.max(0, Math.ceil((maxMag - 13.5) * 2.0)));
-    }
-
-    /**
-     * Builds a 16-bin lossless prefix count table for a magnitude-sorted tile buffer.
-     * Uses `Number.isFinite(m)` (never `m > 0.0`) so bright negative-magnitude stars (e.g. Sirius G = -1.46)
-     * map cleanly into bin 0 and are never culled.
-     */
-    private computeSlotMagBins(
-        slotIdx: number,
-        numItems: number,
-        magBuffer: ArrayBuffer | undefined
-    ): void {
-        const baseIdx = slotIdx * 16;
-        if (!magBuffer || numItems <= 0) {
-            for (let b = 0; b < 16; b++) this.slotMagBins[baseIdx + b] = numItems;
-            return;
-        }
-
-        const maxFloats = Math.min(numItems, Math.floor(magBuffer.byteLength / 4));
-        const magArr = new Float32Array(magBuffer, 0, maxFloats);
-        for (let b = 0; b < 16; b++) this.slotMagBins[baseIdx + b] = 0;
-
-        let lowestUnfilled = 0;
-        for (let i = maxFloats - 1; i >= 0 && lowestUnfilled < 16; i--) {
-            const m = magArr[i];
-            if (Number.isFinite(m)) {
-                const bin = m > 30.0 ? 0 : Math.min(15, Math.max(0, Math.ceil((m - 13.5) * 2.0)));
-                const count = i + 1;
-                for (let b = Math.max(lowestUnfilled, bin); b < 16; b++) {
-                    if (this.slotMagBins[baseIdx + b] === 0) {
-                        this.slotMagBins[baseIdx + b] = count;
-                    }
-                }
-                while (lowestUnfilled < 16 && this.slotMagBins[baseIdx + lowestUnfilled] > 0) {
-                    lowestUnfilled++;
-                }
-            }
-        }
-    }
-
-    private applySlotActiveRows(slotIdx: number): void {
-        const slot = this.slots[slotIdx];
-        if (!slot) return;
-        if (slot.totalRows <= 0) {
-            slot.activeRows = 0;
-            return;
-        }
-        const isOptical = this.isOpticalPipeline || this.computeMode === 0 || this.computeMode === 3;
-        if (isOptical) {
-            const bin = this.getMagBinForCutoff(this.maxMagCutoff);
-            slot.activeRows = this.slotMagBins[slotIdx * 16 + bin];
-        } else {
-            slot.activeRows = slot.totalRows;
-        }
-    }
-
-    private refreshAllSlotActiveRows(): void {
-        for (let i = 0; i < this.maxSlots; i++) {
-            if (this.slots[i]) {
-                this.applySlotActiveRows(i);
-            }
-        }
     }
 
     public updateFrameState(
@@ -365,27 +320,26 @@ export class TileGpuStore {
             this.transitionT = 1.0;
         }
 
-        const relZoom = (cameraZoom || 1.0) / Math.max(1e-30, baseZoom);
-        const currentZoom = Math.log2(Math.max(0.1, relZoom));
-        let magOffset = 0;
-        if (currentZoom <= 1.2) {
-            magOffset = 0;
-        } else if (currentZoom <= 2.5) {
-            magOffset = ((currentZoom - 1.2) / 1.3) * 1.5;
-        } else if (currentZoom <= 4.5) {
-            const t = (currentZoom - 2.5) / 2.0;
-            magOffset = 1.5 + t * (2.0 - t) * 6.5;
+        const zr = this.currentConfig.size.zoomReveal;
+        if (zr && Number.isFinite(zr[0]) && Number.isFinite(zr[1])) {
+            const relZoom = (cameraZoom || 1.0) / Math.max(1e-30, baseZoom);
+            const currentZoom = Math.log2(Math.max(0.1, relZoom));
+            let p = 0.0;
+            if (currentZoom <= 1.2) {
+                p = 0.0;
+            } else if (currentZoom <= 2.5) {
+                p = ((currentZoom - 1.2) / 1.3) * (1.5 / 8.0);
+            } else if (currentZoom <= 4.5) {
+                const t = (currentZoom - 2.5) / 2.0;
+                p = (1.5 + t * (2.0 - t) * 6.5) / 8.0;
+            } else {
+                p = 1.0;
+            }
+            this.hasZoomReveal = true;
+            this.opticalIntensityCutoff = zr[0] + p * (zr[1] - zr[0]);
         } else {
-            magOffset = 8.0;
-        }
-        this.maxMagCutoff = Math.min(22.0, 14.0 + magOffset);
-
-        const isOptical = this.isOpticalPipeline || this.computeMode === 0 || this.computeMode === 3;
-        const magBin = this.getMagBinForCutoff(this.maxMagCutoff);
-        if (magBin !== this.lastMagBin || isOptical !== this.lastIsOpticalMode) {
-            this.lastMagBin = magBin;
-            this.lastIsOpticalMode = isOptical;
-            this.refreshAllSlotActiveRows();
+            this.hasZoomReveal = false;
+            this.opticalIntensityCutoff = -1e9;
         }
     }
 
@@ -517,14 +471,8 @@ export class TileGpuStore {
                 slot.tileOffsetY = parseInt(tyStr, 10) * scale;
                 slot.tileScale = scale;
                 slot.totalRows = tile.numRows;
+                slot.activeRows = Math.max(0, tile.numRows);
                 slot.spawnTime = performance.now() * 0.001;
-
-                const magBuf =
-                    tile.columns?.[this.magnitudeField] ??
-                    tile.columns?.['phot_g_mean_mag'] ??
-                    tile.columns?.['abs_m'];
-                this.computeSlotMagBins(slotIdx, tile.numRows, magBuf);
-                this.applySlotActiveRows(slotIdx);
 
                 for (const col of activeCols) {
                     const cpuBuf = tile.columns?.[col];

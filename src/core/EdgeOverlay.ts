@@ -1582,14 +1582,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         if (!this.init() || !this.uniformBuffer || !this.bindGroup) return;
 
         const computeMode = tileStore.computeMode;
-        const isOptical = computeMode === 0 || computeMode === 3;
         const allowUnselectedDim = computeMode === 0 || computeMode === 1;
-        const isTransitioning =
-            Boolean(prevProjCtx) &&
-            tileStore.isTransitioning &&
-            !isOptical &&
-            computeMode !== 3 &&
-            computeMode !== 4;
+        const isTransitioning = Boolean(prevProjCtx) && tileStore.isTransitioning;
         const effPrevCtx = isTransitioning ? prevProjCtx : null;
 
         const db = projCtx.dataBounds;

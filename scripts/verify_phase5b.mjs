@@ -252,7 +252,7 @@ async function main() {
         results.check3_url_sanitization = 'PASS (both // and /\\ rejected)';
 
         // =========================================================================
-        // CHECK 4: Modes 0, 2, 3, 4 on gaia_full.arrowtiles + M_G <= 0 bright-star bin check
+        // CHECK 4: Modes 0 & 2 + CustomColorStops & turbo on gaia_full.arrowtiles
         // =========================================================================
         await page.waitForFunction(
             () => {
@@ -264,101 +264,42 @@ async function main() {
         );
         await page.waitForTimeout(800);
         const mode0Stats = await analyzeScreenshotPng(page);
-        const magBinCheck = await page.evaluate(async () => {
+        const mode0Check = await page.evaluate(async () => {
             const dev = window.__wgpuDevices[window.__wgpuDevices.length - 1];
             dev.pushErrorScope('validation');
-            const v = window.__viewer;
-            const store = v.tileStore;
-
-            const fakeTile = {
-                key: '99/0/0',
-                z: 0,
-                x: 0,
-                y: 0,
-                numRows: 3,
-                bounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
-                uploadedToGpu: false,
-                columns: {
-                    xy_u16: new Uint32Array([0x80008000, 0x40004000, 0x20002000]).buffer,
-                    M_G: new Float32Array([-1.46, 0.0, 25.0]).buffer,
-                },
-            };
-            const prevMagField = store.magnitudeField;
-            store.magnitudeField = 'M_G';
-            store.updateVisibleTiles([fakeTile]);
-            const slotIdx = store.tileKeyToSlot.get('99/0/0');
-            const bin0Count = slotIdx !== undefined ? store.slotMagBins[slotIdx * 16 + 0] : -1;
-            store.unloadTile('99/0/0');
-            store.magnitudeField = prevMagField;
-
+            const store = window.__viewer.tileStore;
             const valErr = await dev.popErrorScope();
             return {
                 mode0ComputeMode: store.computeMode,
-                bin0Count,
                 validationError: valErr ? valErr.message : null,
             };
         });
-        console.log('[Check 4 Mode 0 + M_G <= 0]', JSON.stringify({ mode0Stats, magBinCheck }));
+        console.log('[Check 4 Mode 0]', JSON.stringify({ mode0Stats, mode0Check }));
         assert(mode0Stats.nonBgPixels > 1000, `Mode 0 rendered blank canvas (${mode0Stats.nonBgPixels})`);
-        assert(
-            magBinCheck.bin0Count === 2,
-            `Expected 2 bright stars (M_G = -1.46 and 0.0) in bin 0, got ${magBinCheck.bin0Count}`
-        );
-        assert(!magBinCheck.validationError, `Mode 0 validation error: ${magBinCheck.validationError}`);
+        assert(!mode0Check.validationError, `Mode 0 validation error: ${mode0Check.validationError}`);
 
-        const modes234 = await page.evaluate(async () => {
+        const mode2Check = await page.evaluate(async () => {
             const dev = window.__wgpuDevices[window.__wgpuDevices.length - 1];
             const plot = window.__viewer.plot;
             const store = window.__viewer.tileStore;
-            const out = {};
-
             dev.pushErrorScope('validation');
-            plot.setViewOptions({ pipeline: 'cartesian', experimental: { metricType: 0 } });
+            plot.setViewOptions({ pipeline: 'cartesian' });
             plot.setEncoding({
                 aggregation: 'mean_field',
-                color: { field: 'teff_gspphot', scale: 'coolwarm', domain: [3200, 9500] },
+                color: {
+                    field: 'teff_gspphot',
+                    scale: [0x1c3da8, 0x6b78c7, 0xd4c2db, 0xe08f9e, 0xad2438],
+                    domain: [5400, 7100],
+                    invert: true,
+                },
             });
             await new Promise((r) => setTimeout(r, 800));
             const err2 = await dev.popErrorScope();
-            out.mode2 = { computeMode: store.computeMode, err: err2 ? err2.message : null };
-
-            dev.pushErrorScope('validation');
-            plot.setViewOptions({
-                pipeline: 'optical',
-                experimental: {
-                    aggregation: 'trails',
-                    auxFields: ['pmra', 'pmdec', 'parallax'],
-                    minParallax: 5.0,
-                    trailTimeKyr: 400,
-                },
-            });
-            await new Promise((r) => setTimeout(r, 800));
-            const err3 = await dev.popErrorScope();
-            out.mode3 = { computeMode: store.computeMode, err: err3 ? err3.message : null };
-
-            dev.pushErrorScope('validation');
-            plot.setEncoding({
-                color: { field: 'radial_velocity', scale: 'rdbu', domain: [-75, 75] },
-            });
-            plot.setViewOptions({
-                pipeline: 'cartesian',
-                experimental: {
-                    aggregation: 'streamlines',
-                    auxFields: ['pmra', 'pmdec', 'parallax'],
-                    animateFlow: true,
-                },
-            });
-            await new Promise((r) => setTimeout(r, 800));
-            const err4 = await dev.popErrorScope();
-            out.mode4 = { computeMode: store.computeMode, err: err4 ? err4.message : null };
-
-            return out;
+            return { computeMode: store.computeMode, err: err2 ? err2.message : null };
         });
-        console.log('[Check 4 Modes 2/3/4]', JSON.stringify(modes234));
-        assert(modes234.mode2.computeMode === 2 && !modes234.mode2.err, `Mode 2 failed: ${JSON.stringify(modes234.mode2)}`);
-        assert(modes234.mode3.computeMode === 3 && !modes234.mode3.err, `Mode 3 failed: ${JSON.stringify(modes234.mode3)}`);
-        assert(modes234.mode4.computeMode === 4 && !modes234.mode4.err, `Mode 4 failed: ${JSON.stringify(modes234.mode4)}`);
-        results.check4_gaia_modes = { mode0Stats, magBinCheck, modes234 };
+        console.log('[Check 4 Mode 2 CustomColorStops]', JSON.stringify(mode2Check));
+        assert(mode2Check.computeMode === 2 && !mode2Check.err, `Mode 2 failed: ${JSON.stringify(mode2Check)}`);
+        results.check4_gaia_modes = { mode0Stats, mode0Check, mode2Check };
 
         // =========================================================================
         // CHECK 5, 6, 7: gaia_sample.arrowtiles (v0.1):
@@ -387,7 +328,6 @@ async function main() {
 
             plot.setViewOptions({
                 pipeline: 'cartesian',
-                experimental: { aggregation: undefined, metricType: 0 },
             });
             plot.setEncoding({
                 x: { field: 'bp_rp', domain: [-0.5, 4.5], range: [-1.8, 1.8], transform: 'linear' },

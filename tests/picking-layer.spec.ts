@@ -1088,7 +1088,7 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
     //    - 2,500 overlapping categorical points at identical pixel -> 0.0000% shimmer
     //    - transform: 'literal' custom axes render & pick parity
     //    - spatial flipY: true setViewport / getViewport / pickAt parity
-    //    - generic mean_field (metricType == 0) negative values with colorMin > 100
+    //    - generic mean_field negative values with colorMin > 100
     //    - categorical x axis + partial resolveRowAttributes merge + numeric dataX
     //    - PickingLayer slot-eviction race safety during async readback
     // =========================================================================
@@ -1215,7 +1215,7 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
         }
       }
 
-      // 7e: Generic `mean_field` (`metricType == 0`) with `colorMin > 100` AND negative value `-50.0`!
+      // 7e: Generic `mean_field` with `colorMin > 100` AND negative value `-50.0`!
       plot.setEncoding({
         x: null,
         y: null,

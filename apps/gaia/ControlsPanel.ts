@@ -1,5 +1,7 @@
 import GUI from 'lil-gui';
 import type {
+    ColorScaleName,
+    CustomColorStops,
     DatasetMetadataSummary,
     DeepgraphPlot,
     InteractionMode,
@@ -9,6 +11,7 @@ import type {
 } from '../../src/index.ts';
 import {
     buildScienceLensPatch,
+    GAIA_AWAITING_DR4_VIEWS,
     GAIA_SCIENCE_LENS_NAMES,
 } from './gaiaPreset.ts';
 
@@ -188,7 +191,6 @@ export class ControlsPanel {
     private plot: DeepgraphPlot;
     private gui: GUI | null = null;
     private legendContainer: HTMLElement;
-    private trailTimeCtrl: any = null;
     private guiState: any = null;
     private lastLegendKey = '';
     private unsubLoad: (() => void) | null = null;
@@ -237,11 +239,7 @@ export class ControlsPanel {
                 }
             }
         });
-        this.unsubTelemetry = this.plot.on('telemetry', (snap) => {
-            if (this.guiState?.animateFlow && this.trailTimeCtrl) {
-                this.guiState.trailTimeKyr = snap.trailTimeKyr;
-                this.trailTimeCtrl.updateDisplay();
-            }
+        this.unsubTelemetry = this.plot.on('telemetry', () => {
             const curField = this.plot.getViewState().colorField;
             const dictLen = curField ? (this.plot.getCategories(curField)?.length ?? 0) : 0;
             const key = `${curField}:${dictLen}`;
@@ -272,7 +270,6 @@ export class ControlsPanel {
             this.gui.destroy();
             this.gui = null;
         }
-        this.trailTimeCtrl = null;
 
         const vs = this.plot.getViewState();
         const schemaFields = summary.schemaFields;
@@ -280,10 +277,18 @@ export class ControlsPanel {
             schemaFields.length > 0 ? schemaFields : [vs.colorField || 'x'];
         const xAxisOptions = [SPATIAL_X_OPTION, ...schemaFields];
         const yAxisOptions = [SPATIAL_Y_OPTION, ...schemaFields];
-        const gaiaMagCol = summary.magnitudeField;
+        const gaiaMagCol = schemaFields.includes('phot_g_mean_mag')
+            ? 'phot_g_mean_mag'
+            : schemaFields.includes('abs_m')
+              ? 'abs_m'
+              : schemaFields[0] ?? 'x';
+
+        let activeCustomStops: CustomColorStops | null = Array.isArray(vs.colorScale)
+            ? vs.colorScale
+            : null;
 
         const state = {
-            scienceLens: '10. Sky in Colour (Optical Flux)',
+            scienceLens: 'Sky in Colour (G, BP-RP)',
             mode: vs.pipeline === 'optical' ? 'Gaia Baseline' : 'Chart Mode',
             detailOffset: vs.detailOffset,
             aggregationMode:
@@ -293,19 +298,16 @@ export class ControlsPanel {
             colorField: vs.colorField,
             colorMin: vs.colorMin,
             colorMax: vs.colorMax,
-            colorScale: vs.colorScale,
+            colorScaleLabel: Array.isArray(vs.colorScale) ? 'custom' : vs.colorScale,
             invertScale: vs.invertScale,
             lightBackground: vs.lightBackground,
             smoothingKernel: vs.smoothingKernel,
-            trailStyle: '400 kyr Long Exposure (Poster)',
-            trailTimeKyr: vs.experimental.trailTimeKyr,
-            minParallax: vs.experimental.minParallax,
-            animateFlow: vs.experimental.animateFlow,
             xAxisLabel: vs.xField ?? SPATIAL_X_OPTION,
             yAxisLabel: vs.yField ?? SPATIAL_Y_OPTION,
             sizeField: vs.sizeField,
             sizeMin: vs.sizeMin,
             sizeMax: vs.sizeMax,
+            sizeZoomReveal: vs.sizeZoomReveal,
             flipY: vs.flipY,
             pointSize: vs.pointSize,
             zoomBalance: vs.zoomBalance,
@@ -333,19 +335,22 @@ export class ControlsPanel {
         let sizeMinCtrl: any;
         let sizeMaxCtrl: any;
 
-        const syncSliderRange = (ctrl: any, min: number, max: number) => {
-            if (ctrl) ctrl.min(min).max(max);
+        const syncSliderRange = (ctrl: any, a: number, b: number) => {
+            if (!ctrl) return;
+            const lo = Math.min(a, b);
+            const hi = Math.max(a, b);
+            ctrl.min(lo).max(hi);
+        };
+
+        const resolveEffectiveColorScale = (): ColorScaleName | CustomColorStops => {
+            if (state.colorScaleLabel === 'custom') {
+                return activeCustomStops ?? 'viridis';
+            }
+            return state.colorScaleLabel as ColorScaleName;
         };
 
         const pushStateToPlot = () => {
             const isOpticalBaseline = state.mode === 'Gaia Baseline';
-            const curVs = this.plot.getViewState();
-            const isSpecialFlow =
-                !isOpticalBaseline &&
-                isGaia &&
-                state.scienceLens !== 'Custom Chart Mode' &&
-                (curVs.aggregation === 'trails' || curVs.aggregation === 'streamlines');
-
             const isCat = Boolean(this.plot.getCategories(state.colorField));
             const baseAgg: 'points' | 'mean_field' =
                 !isCat && state.aggregationMode === 'Mean Field (HEALPix-style)'
@@ -355,53 +360,61 @@ export class ControlsPanel {
             const patch: ViewOptionsPatch = {
                 pipeline: isOpticalBaseline ? 'optical' : 'cartesian',
                 detailOffset: state.detailOffset,
-                ...(isSpecialFlow ? {} : { aggregation: baseAgg }),
+                aggregation: baseAgg,
                 xField: state.xAxisLabel === SPATIAL_X_OPTION ? null : state.xAxisLabel,
                 yField: state.yAxisLabel === SPATIAL_Y_OPTION ? null : state.yAxisLabel,
                 colorField: state.colorField,
                 colorMin: state.colorMin,
                 colorMax: state.colorMax,
-                colorScale: state.colorScale,
+                colorScale: resolveEffectiveColorScale(),
                 invertScale: state.invertScale,
                 lightBackground: state.lightBackground,
                 smoothingKernel: state.smoothingKernel,
                 sizeField: state.sizeField,
                 sizeMin: state.sizeMin,
                 sizeMax: state.sizeMax,
+                sizeZoomReveal: isOpticalBaseline ? state.sizeZoomReveal : null,
                 flipY: state.flipY,
                 pointSize: state.pointSize,
                 zoomBalance: state.zoomBalance,
                 exposure: state.autoExposure ? 'auto' : state.exposureValue,
                 pointOpacity: state.autoOpacity ? 'auto' : state.opacityValue,
-                experimental: {
-                    metricType:
-                        isOpticalBaseline || state.scienceLens === 'Custom Chart Mode' || !isGaia
-                            ? 0
-                            : curVs.experimental.metricType,
-                    auxFields:
-                        isOpticalBaseline || state.scienceLens === 'Custom Chart Mode' || !isGaia
-                            ? ['', '', '']
-                            : curVs.experimental.auxFields,
-                    trailMode:
-                        state.trailStyle === '1.6 Myr Time Evolution (80 kyr Comets)' ? 1 : 0,
-                    trailTimeKyr: state.trailTimeKyr,
-                    minParallax: state.minParallax,
-                    animateFlow: state.animateFlow,
-                },
             };
 
             this.plot.setViewOptions(patch);
             this.refreshLegend();
         };
 
+        const resetChannelBoundsToStats = () => {
+            const cStat = summary.stats[state.colorField];
+            if (
+                cStat &&
+                cStat.type !== 'categorical' &&
+                Number.isFinite(cStat.min) &&
+                Number.isFinite(cStat.max)
+            ) {
+                state.colorMin = cStat.min;
+                state.colorMax = cStat.max;
+                syncSliderRange(colorMinCtrl, cStat.min, cStat.max);
+                syncSliderRange(colorMaxCtrl, cStat.min, cStat.max);
+            }
+            const sStat = summary.stats[state.sizeField];
+            if (
+                sStat &&
+                sStat.type !== 'categorical' &&
+                Number.isFinite(sStat.min) &&
+                Number.isFinite(sStat.max)
+            ) {
+                state.sizeMin = sStat.min;
+                state.sizeMax = sStat.max;
+                syncSliderRange(sizeMinCtrl, sStat.min, sStat.max);
+                syncSliderRange(sizeMaxCtrl, sStat.min, sStat.max);
+            }
+        };
+
         const applyScienceLens = (lens: string) => {
             state.scienceLens = lens;
-            const app = buildScienceLensPatch(
-                lens,
-                gaiaMagCol,
-                state.trailStyle,
-                state.aggregationMode
-            );
+            const app = buildScienceLensPatch(lens, gaiaMagCol, state.aggregationMode);
             state.mode = app.modeLabel;
             if (app.aggregationLabel) {
                 state.aggregationMode =
@@ -417,10 +430,26 @@ export class ControlsPanel {
                 state.yAxisLabel = app.patch.yField ?? SPATIAL_Y_OPTION;
             }
             if (app.patch.colorField !== undefined) state.colorField = app.patch.colorField;
-            if (app.patch.colorScale !== undefined) state.colorScale = app.patch.colorScale;
+            if (app.patch.colorScale !== undefined) {
+                if (Array.isArray(app.patch.colorScale)) {
+                    activeCustomStops = app.patch.colorScale;
+                    state.colorScaleLabel = 'custom';
+                } else {
+                    activeCustomStops = null;
+                    state.colorScaleLabel = app.patch.colorScale as ColorScaleName;
+                }
+            } else if (lens === 'Custom Chart Mode' && activeCustomStops !== null) {
+                activeCustomStops = null;
+                state.colorScaleLabel = 'viridis';
+            }
             if (app.patch.colorMin !== undefined) state.colorMin = app.patch.colorMin;
             if (app.patch.colorMax !== undefined) state.colorMax = app.patch.colorMax;
             if (app.patch.sizeField !== undefined) state.sizeField = app.patch.sizeField;
+            if (app.patch.sizeMin !== undefined) state.sizeMin = app.patch.sizeMin;
+            if (app.patch.sizeMax !== undefined) state.sizeMax = app.patch.sizeMax;
+            if ('sizeZoomReveal' in app.patch) {
+                state.sizeZoomReveal = app.patch.sizeZoomReveal ?? null;
+            }
             if (app.patch.smoothingKernel !== undefined) {
                 state.smoothingKernel = app.patch.smoothingKernel;
             }
@@ -428,27 +457,45 @@ export class ControlsPanel {
             if (app.patch.lightBackground !== undefined) {
                 state.lightBackground = app.patch.lightBackground;
             }
-            if (app.patch.experimental?.trailTimeKyr !== undefined) {
-                state.trailTimeKyr = app.patch.experimental.trailTimeKyr;
-            }
-            if (app.patch.experimental?.minParallax !== undefined) {
-                state.minParallax = app.patch.experimental.minParallax;
+
+            if (lens === 'Custom Chart Mode') {
+                resetChannelBoundsToStats();
+                this.plot.setViewOptions({
+                    ...app.patch,
+                    colorScale: resolveEffectiveColorScale(),
+                    colorMin: state.colorMin,
+                    colorMax: state.colorMax,
+                    sizeMin: state.sizeMin,
+                    sizeMax: state.sizeMax,
+                });
+            } else {
+                if (app.sliderColorBounds) {
+                    syncSliderRange(
+                        colorMinCtrl,
+                        app.sliderColorBounds[0],
+                        app.sliderColorBounds[1]
+                    );
+                    syncSliderRange(
+                        colorMaxCtrl,
+                        app.sliderColorBounds[0],
+                        app.sliderColorBounds[1]
+                    );
+                }
+                if (app.sliderSizeBounds) {
+                    syncSliderRange(
+                        sizeMinCtrl,
+                        app.sliderSizeBounds[0],
+                        app.sliderSizeBounds[1]
+                    );
+                    syncSliderRange(
+                        sizeMaxCtrl,
+                        app.sliderSizeBounds[0],
+                        app.sliderSizeBounds[1]
+                    );
+                }
+                this.plot.setViewOptions(app.patch);
             }
 
-            if (app.sliderColorBounds) {
-                syncSliderRange(
-                    colorMinCtrl,
-                    app.sliderColorBounds[0],
-                    app.sliderColorBounds[1]
-                );
-                syncSliderRange(
-                    colorMaxCtrl,
-                    app.sliderColorBounds[0],
-                    app.sliderColorBounds[1]
-                );
-            }
-
-            this.plot.setViewOptions(app.patch);
             if (this.gui) this.gui.controllersRecursive().forEach((c: any) => c.updateDisplay());
             this.refreshLegend();
         };
@@ -469,9 +516,12 @@ export class ControlsPanel {
             .name('Mode')
             .onChange((val: string) => {
                 if (val === 'Gaia Baseline') {
-                    state.scienceLens = '10. Sky in Colour (Optical Flux)';
-                } else if (state.scienceLens === '10. Sky in Colour (Optical Flux)') {
-                    state.scienceLens = 'Custom Chart Mode';
+                    applyScienceLens('Sky in Colour (G, BP-RP)');
+                    return;
+                }
+                if (state.scienceLens === 'Sky in Colour (G, BP-RP)') {
+                    applyScienceLens('Custom Chart Mode');
+                    return;
                 }
                 if (this.gui) {
                     this.gui.controllersRecursive().forEach((c: any) => c.updateDisplay());
@@ -489,16 +539,6 @@ export class ControlsPanel {
             .name('Fit View');
 
         const handleColorFieldChange = (newField: string) => {
-            const curVs = this.plot.getViewState();
-            if (
-                state.scienceLens !== 'Custom Chart Mode' &&
-                state.scienceLens !== 'Hertzsprung-Russell (HR) Diagram' &&
-                curVs.aggregation !== 'trails'
-            ) {
-                this.plot.setViewOptions({
-                    experimental: { metricType: 0, auxFields: ['', '', ''] },
-                });
-            }
             const st = summary.stats[newField];
             if (
                 st &&
@@ -518,6 +558,7 @@ export class ControlsPanel {
         };
 
         const handleSizeFieldChange = (newField: string) => {
+            state.sizeZoomReveal = null;
             const st = summary.stats[newField];
             if (
                 st &&
@@ -545,24 +586,26 @@ export class ControlsPanel {
             .add(state, 'colorField', colorSizeOptions)
             .name('Color By')
             .onChange(handleColorFieldChange);
-        const colorScaleList = isGaia
-            ? [
-                  'viridis',
-                  'plasma',
-                  'magma',
-                  'inferno',
-                  'rdbu',
-                  'coolwarm',
-                  'jet',
-                  'esa_age',
-                  'esa_dust',
-                  'esa_extinction',
-              ]
-            : ['viridis', 'plasma', 'magma', 'inferno', 'rdbu', 'coolwarm', 'jet'];
+        const colorScaleList = [
+            'viridis',
+            'plasma',
+            'magma',
+            'inferno',
+            'turbo',
+            'rdbu',
+            'coolwarm',
+            'jet',
+            ...(isGaia || activeCustomStops !== null ? ['custom'] : []),
+        ];
         chartFolder
-            .add(state, 'colorScale', colorScaleList)
+            .add(state, 'colorScaleLabel', colorScaleList)
             .name('Color Scale')
-            .onChange(pushStateToPlot);
+            .onChange((val: string) => {
+                if (val !== 'custom') {
+                    activeCustomStops = null;
+                }
+                pushStateToPlot();
+            });
         chartFolder.add(state, 'invertScale').name('Invert Scale').onChange(pushStateToPlot);
         chartFolder
             .add(state, 'lightBackground')
@@ -574,7 +617,10 @@ export class ControlsPanel {
             .onChange(pushStateToPlot);
         chartFolder.add(state, 'flipY').name('Flip Y').onChange(pushStateToPlot);
 
-        let initColorBounds = { min: -1.0, max: isGaia ? 5.0 : 100.0 };
+        let initColorBounds = {
+            min: Math.min(state.colorMin, state.colorMax, -1.0),
+            max: Math.max(state.colorMin, state.colorMax, isGaia ? 5.0 : 100.0),
+        };
         const initColorStat = summary.stats[state.colorField];
         if (
             initColorStat &&
@@ -582,7 +628,10 @@ export class ControlsPanel {
             Number.isFinite(initColorStat.min) &&
             Number.isFinite(initColorStat.max)
         ) {
-            initColorBounds = { min: initColorStat.min, max: initColorStat.max };
+            initColorBounds = {
+                min: Math.min(initColorStat.min, state.colorMin, state.colorMax),
+                max: Math.max(initColorStat.max, state.colorMin, state.colorMax),
+            };
         }
         colorMinCtrl = chartFolder
             .add(state, 'colorMin', initColorBounds.min, initColorBounds.max)
@@ -593,7 +642,10 @@ export class ControlsPanel {
             .name('Color Max')
             .onChange(pushStateToPlot);
 
-        let initSizeBounds = { min: -2.0, max: isGaia ? 20.0 : 100.0 };
+        let initSizeBounds = {
+            min: Math.min(state.sizeMin, state.sizeMax, -2.0),
+            max: Math.max(state.sizeMin, state.sizeMax, isGaia ? 21.0 : 100.0),
+        };
         const initSizeStat = summary.stats[state.sizeField];
         if (
             initSizeStat &&
@@ -601,7 +653,10 @@ export class ControlsPanel {
             Number.isFinite(initSizeStat.min) &&
             Number.isFinite(initSizeStat.max)
         ) {
-            initSizeBounds = { min: initSizeStat.min, max: initSizeStat.max };
+            initSizeBounds = {
+                min: Math.min(initSizeStat.min, state.sizeMin, state.sizeMax),
+                max: Math.max(initSizeStat.max, state.sizeMin, state.sizeMax),
+            };
         }
         chartFolder
             .add(state, 'sizeField', colorSizeOptions)
@@ -693,38 +748,13 @@ export class ControlsPanel {
         selGraphFolder.add(state, 'clearSelection').name('Clear Selection');
 
         if (isGaia) {
-            const motionFolder = gui.addFolder('Astrophysics & Motion');
-            motionFolder
-                .add(state, 'trailStyle', [
-                    '400 kyr Long Exposure (Poster)',
-                    '1.6 Myr Time Evolution (80 kyr Comets)',
-                ])
-                .name('Trail Style')
-                .onChange((val: string) => {
-                    if (val === '1.6 Myr Time Evolution (80 kyr Comets)') {
-                        state.animateFlow = true;
-                        if (state.trailTimeKyr === 400) state.trailTimeKyr = 80;
-                    } else {
-                        state.animateFlow = false;
-                        state.trailTimeKyr = 400;
-                    }
-                    if (this.gui) {
-                        this.gui.controllersRecursive().forEach((c: any) => c.updateDisplay());
-                    }
-                    pushStateToPlot();
-                });
-            this.trailTimeCtrl = motionFolder
-                .add(state, 'trailTimeKyr', 10, 1600, 10)
-                .name('Epoch / Horizon (kyr)')
-                .onChange(pushStateToPlot);
-            motionFolder
-                .add(state, 'minParallax', 2.0, 20.0, 0.5)
-                .name('Min Parallax (mas)')
-                .onChange(pushStateToPlot);
-            motionFolder
-                .add(state, 'animateFlow')
-                .name('Animate (1.6 Myr Loop)')
-                .onChange(pushStateToPlot);
+            const dr4Folder = gui.addFolder('Awaiting Gaia DR4 Columns');
+            const dr4Info: Record<string, string> = {};
+            for (const item of GAIA_AWAITING_DR4_VIEWS) {
+                dr4Info[item.label] = item.requiredColumns;
+                dr4Folder.add(dr4Info, item.label).name(item.label).disable();
+            }
+            dr4Folder.close();
         }
 
         this.refreshLegend();

@@ -4,7 +4,7 @@
 
 `Deepgraph` is an embeddable WebGPU compute spatial-pyramid, embedding, and ego-network library for streaming multi-million to billion-point **`.arrowtiles` (`v0.1`)** archives over HTTP Range requests, local `File` handles, or custom byte-range transports (`CustomRangeSource`). Node coordinates come from `.arrowtiles` pyramids, precomputed 2D embeddings (UMAP, NCVis, t-SNE, PCA), or chart axes; browser-resident $O(V + E)$ force-directed layout simulation is intentionally out of scope.
 
-The core library exports **only** `Deepgraph` (`create`, `isSupported`) and pure TypeScript interfaces from `src/index.ts`. It has **zero dependency on `lil-gui`**, never reads `window.location` or URL query parameters, never mutates DOM elements outside the host `container` element passed to `Deepgraph.create(...)`, and keeps all domain-specific extensions cleanly isolated behind optional `preset` / `experimental` configuration.
+The core library exports **only** `Deepgraph` (`create`, `isSupported`) and pure TypeScript interfaces from `src/index.ts`. It is **100% data-agnostic** (`0` domain-specific column names, projections, or raw-WGSL injection hooks), has **zero dependency on `lil-gui`**, never reads `window.location` or URL query parameters, and never mutates DOM elements outside the host `container` element passed to `Deepgraph.create(...)`.
 
 ---
 
@@ -136,14 +136,17 @@ interface DeepgraphOptions {
 
 - **Spatial Coordinates by Default:** Omitting `x` and `y` on `create()` / `load()` uses the archive's built-in spatial quadtree coordinates. Calling `plot.setEncoding({ x: null, y: null })` transitions any custom chart axis back to spatial positions without exposing internal tile column names.
 - **Multiscale Zoom-Adaptive Density & Optical RGB / Log-Density Resolve (`Phase 8b`):**
-  - **Optical Sky & Trails (`pipeline: 'optical'` / `'trails'`):** Evaluates per-star optical RGB (`three_aces_filmic` + `linear_to_srgb`) and accumulates 16-bit integer channels (`word0 = R16 | (G16 << 16)`, `word1 = B16 | (fluxTickets16 << 16)`, scale `1.0 = 1024.0`, flux-proportional atomic ticket `ceil(max(rU, gU, bU) / 16) <= 3,840` preventing `R16->G16/B16` carry across up to `3,840` faint stars/pixel) resolved via `min(ch, 1024u) / 1024.0` (`0.0000%` stationary shimmer, natural additive blue+gold star mixing, and incandescent white-gold bulge blooming).
+  - **Optical Additive RGB (`pipeline: 'optical'`):** Evaluates per-point RGB from any `ColorScaleName` (including `'turbo'`) or `CustomColorStops` (`2..16` `0xRRGGBB` stops) + signed `size.domain` (`[min, max]` ascending or `[max, min]` reversed, with optional `size.zoomReveal`), applies `three_aces_filmic` + `linear_to_srgb`, and accumulates 16-bit integer channels (`word0 = R16 | (G16 << 16)`, `word1 = B16 | (fluxTickets16 << 16)`, scale `1.0 = 1024.0`, flux-proportional atomic ticket `ceil(max(rU, gU, bU) / 16) <= 3,840`) resolved via `min(ch, 1024u) / 1024.0` (`0.0000%` stationary shimmer and natural additive multi-hue mixing).
   - **Log-Density Points (`'points'` / `D10`):** Both categorical and generic numeric `'points'` modes accumulate into the same `2 × u32` compute buffer and resolve via `log2(1 + count)` brightness with a continuous zoom-adaptive `refCount` (`96 → 1.15` across `Z=0..12+`): categorical Mode 1 packs `word0 = rSum_u16 | (wRgbSum_u16 << 16)` and `word1 = gSum_u16 | (bSum_u16 << 16)` (`Q = 12.0`, `64/64` unique palette colors, `wRgbSum < 5,120` = `2,560` center hits with `0.0000%` shimmer), while numeric Mode 1 accumulates an order-independent `1,024`-level normalized value sum (`word1 = Σ(tU * wVal)`, `prevW < 1,048,576`) and evaluates the colormap on the exact mean scalar in Resolve (`0.0000%` stationary shimmer, `1,024` levels, preventing dense cores from saturating to white).
   - **Continuous Log-Zoom Point Sizing & `'auto'` Exposure/Opacity Semantics:** Rendered point diameter scales smoothly past `zoom = 64` via `pointSize` (`1.0` default) and `zoomBalance` (`0.22` default). When `exposure: 'auto'` or `pointOpacity: 'auto'` is active, gain follows a deterministic `log2(zoom)` curve — preserving the baseline optical exposure/opacity across `Z=0..7` (`zoom <= 36`) and ramping exposure smoothly above `zoom > 36` so deep-zoom starfields (`Z >= 8`) and faint extragalactic overdensities remain crisp without pan-induced brightness pumping.
 
 ```ts
 type ColorScaleName =
-  | 'viridis' | 'plasma' | 'magma' | 'inferno'
+  | 'viridis' | 'plasma' | 'magma' | 'inferno' | 'turbo'
   | 'rdbu' | 'coolwarm' | 'jet';
+
+/** 2..16 RGB hex stops (`0xRRGGBB`) interpolated smoothly on GPU. */
+type CustomColorStops = ReadonlyArray<number>;
 
 type AggregationStrategy = 'points' | 'mean_field';
 
@@ -164,14 +167,17 @@ interface DeepgraphEncoding {
   };
   color?: string | null | {
     field: string;
-    scale?: ColorScaleName | ExperimentalColorScaleName;
+    scale?: ColorScaleName | CustomColorStops;
     domain?: [number, number];
     invert?: boolean;
   };
   size?: string | null | {
     field: string;
+    /** Signed `[start, end]` mapped to `[0..1]` (`[max, min]` reverses polarity so smaller values render larger/brighter). */
     domain?: [number, number];
     range?: [number, number];
+    /** Optional `[overviewMinT, deepMinT]` zoom-progressive low-end reveal in `'optical'` mode (`null`/omitted renders 100% of finite rows). */
+    zoomReveal?: [number, number] | null;
   };
   /** Invert the Y axis (`true` for inverted-magnitude / HR diagrams). */
   flipY?: boolean;
@@ -201,7 +207,7 @@ interface DeepgraphEncoding {
 | **`load`** | `load(source: TileSource, opts?: LoadDatasetOptions): Promise<DatasetMetadataSummary>` | Disposes previous dataset GPU buffers, validates the `.arrowtiles` (`v0.1` or legacy `v0.0`) archive using a single `PMTiles` instance and monotonic load-generation token (rejecting superseded in-flight loads with `DOMException(..., 'AbortError')`), resolves `opts.preset`, and streams active columns lazily. |
 | **`setEncoding`** | `setEncoding(encoding: DeepgraphEncoding): void` | Updates visual channel mappings, axis/color/size domains, `flipY`, or aggregation mode. Axis changes animate smoothly over 2 seconds in WGSL; domain/scale tweaks apply in `0 ms` via GPU uniforms. |
 | **`getEncoding`** | `getEncoding(): DeepgraphEncoding` | Returns a copy of the active declarative encoding. |
-| **`setViewOptions`** | `setViewOptions(patch: ViewOptionsPatch): void` | Low-level shader, multiscale (`pointSize`, `zoomBalance`, `pointOpacity`, `exposure`), `detailOffset`, and `experimental` controls. |
+| **`setViewOptions`** | `setViewOptions(patch: ViewOptionsPatch): void` | Low-level pipeline (`'cartesian' \| 'optical'`), channel/domain, multiscale (`pointSize`, `zoomBalance`, `pointOpacity`, `exposure`), and `detailOffset` controls. |
 | **`getViewState`** | `getViewState(): ViewStateSnapshot` | Returns a read-only snapshot of active view parameters (including canonical `effectiveFlipY`, `pointSize`, `zoomBalance`, `pointOpacity`, and `exposure`). |
 | **`getMetadata`** | `getMetadata(): DatasetMetadataSummary \| null` | Returns parsed archive metadata (`format`, `version`, `tiling`, `archiveMaxZoom`, `totalRows`, `droppedColumns`, `schemaFields`, `stats`, `categories`, `dataBounds`). |
 | **`getCategories`** | `getCategories(field: string): string[] \| undefined` | Returns ordered category labels (`0..K-1`) for a categorical column. |
@@ -265,20 +271,9 @@ const client = new DeepgraphMosaicClient({
 
 ---
 
-## 6. Domain Presets & Experimental Extensions (`DeepgraphPreset`)
+## 6. Dataset Presets (`DeepgraphPreset`)
 
-App-specific averaged-map calculations are passed in as WGSL with `shaderExtension` when the plot is created, and selected with `experimental.metricType`. Without an extension, every `metricType` averages the colour column. Before this change, metrics `1`-`6` were built into the engine; they now live in `apps/gaia/gaiaShaders.ts`.
-
-```ts
-const plot = await Deepgraph.create(container, {
-  shaderExtension: {
-    name: 'my-app',
-    meanField: `if (metricType == 1u) { if (!hasColorBuf) { return; } val = colorBuf[i] * 2.0; }`,
-  },
-});
-```
-
-Domain-specific pipelines (such as astronomical Hammer sky projections, custom `esa_*` colormaps, or 6D proper-motion star trails/streamlines) are configured via `DeepgraphPreset` + `experimental` so core types stay clean:
+Applications can supply default fallback bounds, fallback column stats, initial `renderPipeline` (`'cartesian' | 'optical'`), and `defaultEncoding` via `DeepgraphPreset` (with deterministic precedence `options.encoding > preset.defaultEncoding > metadata.view > archive stats`):
 
 ```ts
 const skySurveyPreset: DeepgraphPreset = {
@@ -286,13 +281,17 @@ const skySurveyPreset: DeepgraphPreset = {
   fallbackRootBounds: { minX: -2.0, maxX: 2.0, minY: -1.0, maxY: 1.0 },
   renderPipeline: 'optical',
   defaultEncoding: {
-    color: { field: 'bp_rp', scale: 'viridis', domain: [-0.5, 4.0] },
-    size: { field: 'phot_g_mean_mag', domain: [-2.0, 18.0] },
-  },
-  experimental: {
-    magnitudeFields: ['phot_g_mean_mag', 'abs_m'],
-    opticalColorField: 'bp_rp',
-    legacyFlipY: false,
+    flipY: false,
+    color: {
+      field: 'bp_rp',
+      scale: [0x1122aa, 0x55aadd, 0xffffff, 0xff9900, 0xcc2200],
+      domain: [-5.0, 5.0],
+    },
+    size: {
+      field: 'phot_g_mean_mag',
+      domain: [21.0, 0.0],
+      zoomReveal: [7 / 21, -1 / 21],
+    },
   },
 };
 ```
@@ -319,7 +318,7 @@ const skySurveyPreset: DeepgraphPreset = {
 | `npm run verify:types` | Runs external consumer `tsc --noEmit` under both `"moduleResolution": "bundler"` and `"moduleResolution": "nodenext"` (`allowImportingTsExtensions` disabled, `skipLibCheck: false`, `types: []`, testing `"."`, `"./standalone"`, and `"./mosaic"` without requiring `@uwdata/mosaic-*` installed) **plus** a real `vite build` consumer application. |
 | `npm run test:unit` | Runs fast Node.js (`node:test`) unit tests covering `@uwdata/flechette` worker IPC codecs (`Utf8View`, `Decimal128`, `Timestamp`, `Date32`, `Float16`, `Dictionary`, `BigInt > 2^53-1`, `1D RTO` `colOrigins`, Zstd bomb rejection), `ViewState`, Ramer–Douglas–Peucker lasso simplification, `32 KiB` `u32`/`u64` bitmask slicing, and `DeepgraphMosaicClient` Path A/Path B + division-free DuckDB SQL. |
 | `npm run build:demo` | Builds the standalone interactive `lil-gui` demo application into `dist-demo/` (`copyPublicDir: false`). |
-| `npm run test:e2e` | Runs the 6 fast Playwright WebGPU specs (`library-embed`, `phase8b-hdr-density`, `picking-layer`, `brush-mosaic`, `ego-edges`, `marimo-anywidget`) on Intel iGPU against `< 5 MiB` sample archives in sibling `../arrowtiles/samples/`. |
+| `npm run test:e2e` | Runs the 8 fast Playwright WebGPU specs (`library-embed`, `phase8b-hdr-density`, `picking-layer`, `brush-mosaic`, `ego-edges`, `marimo-anywidget`, `idle-redraw`, `reference-images`) on Intel iGPU against `< 5 MiB` sample archives in sibling `../arrowtiles/samples/`. |
 | `npm run test:e2e:heavy` | Runs the 5-gate VRAM & LRU lifecycle stress suite (`gpu-vram-lifecycle.spec.ts`) against local `public/gaia_full.arrowtiles` (or `DEEPGRAPH_GAIA_FILE`) and `../arrowtiles/samples/lmsys_d7_proportional_25k.arrowtiles`. |
 
 ### Bundled vs. Externalized Dependencies & Zero-Config Worker / WASM Loading

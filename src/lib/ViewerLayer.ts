@@ -19,7 +19,7 @@ import {
 import { PickingLayer, type GpuPickWinner } from '../core/PickingLayer.ts';
 import { Renderer } from '../core/Renderer.ts';
 import { SelectionOverlay } from '../core/SelectionOverlay.ts';
-import { TileGpuStore, type InternalAxisConfig } from '../core/TileGpuStore.ts';
+import { TileGpuStore } from '../core/TileGpuStore.ts';
 import { DatasetSession } from './DatasetSession.ts';
 import {
     INTERNAL_DIAGNOSTICS,
@@ -360,14 +360,12 @@ export class ViewerLayer implements DeepgraphPlot {
         const computeRasterizer = new ComputeRasterizer(
             rendererWrapper,
             maxSlots,
-            filterResources,
-            options.shaderExtension
+            filterResources
         );
         const pickingLayer = new PickingLayer(
             rendererWrapper,
             maxSlots,
-            filterResources,
-            options.shaderExtension
+            filterResources
         );
         const edgeOverlay = new EdgeOverlay(
             rendererWrapper,
@@ -410,29 +408,19 @@ export class ViewerLayer implements DeepgraphPlot {
         current: AxisProjectionContext;
         previous: AxisProjectionContext | null;
     } {
-        const computeMode = this.tileStore.computeMode;
-        const isOptical = computeMode === 0 || computeMode === 3;
         const cfg = this.tileStore.currentConfig;
         const prevCfg = this.tileStore.previousConfig;
 
-        const xAxis: InternalAxisConfig = isOptical
-            ? { field: 'x_u16', transform: 'linear', domain: cfg.x.domain, range: cfg.x.range }
-            : cfg.x;
-        const yAxis: InternalAxisConfig = isOptical
-            ? { field: 'y_u16', transform: 'linear', domain: cfg.y.domain, range: cfg.y.range }
-            : cfg.y;
-
         const current: AxisProjectionContext = {
-            xAxis,
-            yAxis,
+            xAxis: cfg.x,
+            yAxis: cfg.y,
             rootBounds: session.summary.rootBounds,
             dataBounds: session.summary.dataBounds,
             effectiveFlipY: this.viewState.effectiveFlipY,
             colOrigins: this.tileStore.colOrigins,
         };
 
-        const isTransitioning =
-            this.tileStore.isTransitioning && !isOptical && computeMode !== 3 && computeMode !== 4;
+        const isTransitioning = this.tileStore.isTransitioning;
         const prevEffectiveFlipY =
             prevCfg.y.field === 'y_u16'
                 ? prevCfg.y.range[0] < prevCfg.y.range[1]
@@ -537,9 +525,8 @@ export class ViewerLayer implements DeepgraphPlot {
             return null;
         };
 
-        const isOptical = vs.pipeline === 'optical' || this.tileStore.computeMode === 3;
-        const dataX = isOptical ? spatialX : resolveCoord(vs.xField, spatialX);
-        const dataY = isOptical ? spatialY : resolveCoord(vs.yField, spatialY);
+        const dataX = resolveCoord(vs.xField, spatialX);
+        const dataY = resolveCoord(vs.yField, spatialY);
         if (dataX === null || dataY === null) return false;
         return evaluatePointMatchesFilterCpu(
             dataX,
@@ -555,29 +542,20 @@ export class ViewerLayer implements DeepgraphPlot {
     }
 
     private getGpuFilterCapabilityContext() {
-        const computeMode = this.tileStore.computeMode;
-        const isOptical = computeMode === 0 || computeMode === 3;
         const cfg = this.tileStore.currentConfig;
-        const xField = isOptical ? 'x_u16' : cfg.x.field;
-        const yField = isOptical ? 'y_u16' : cfg.y.field;
+        const xField = cfg.x.field;
+        const yField = cfg.y.field;
         const isXSpatial = xField === 'x_u16' || xField === 'y_u16';
         const isYSpatial = yField === 'y_u16' || yField === 'x_u16';
-        const colorField = isOptical
-            ? this.tileStore.opticalColorField || 'bp_rp'
-            : cfg.color.field;
-        const sizeField = isOptical
-            ? this.tileStore.magnitudeField || 'x_u16'
-            : cfg.size.field;
 
         return {
             isXSpatial,
             isYSpatial,
             xField,
             yField,
-            colorField,
-            sizeField,
-            auxField1: this.tileStore.auxField1,
-            auxField2: this.tileStore.auxField2,
+            colorField: cfg.color.field,
+            sizeField: cfg.size.field,
+            isTransitioning: this.tileStore.isTransitioning,
             schemaFields: this.session?.summary.schemaFields ?? [],
             categories: this.tileStore.categoricalDictionaries,
         };
@@ -1317,7 +1295,6 @@ export class ViewerLayer implements DeepgraphPlot {
         }
         this.viewState.syncToTileStore(this.tileStore, session, false);
         this.syncFilterExtraColumns();
-        this.renderLoop.syncEpoch(this.viewState.snapshot().experimental.trailTimeKyr);
 
         this.emit('load', session.summary);
         return session.summary;
@@ -2236,12 +2213,6 @@ export class ViewerLayer implements DeepgraphPlot {
         const prevSpatialY = this.viewState.isSpatialY;
         const prevFlip = this.viewState.effectiveFlipY;
         this.viewState.patch(patch);
-        if (
-            patch.experimental?.trailTimeKyr !== undefined ||
-            patch.experimental?.animateFlow === true
-        ) {
-            this.renderLoop.syncEpoch(this.viewState.snapshot().experimental.trailTimeKyr);
-        }
         if (!this.session) return;
         if (
             patch.detailOffset !== undefined ||

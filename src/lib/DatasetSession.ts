@@ -377,29 +377,7 @@ export class DatasetSession {
 
             // Compute internal 1D Relative-to-Origin (`RTO`) offsets for temporal columns and
             // narrow-span high-offset numeric columns BEFORE any tile worker decodes payloads!
-            const excludedRtoCols = new Set<string>([
-                'x_u16',
-                'y_u16',
-                'z',
-                'row_id',
-                'phot_g_mean_mag',
-                'abs_m',
-                'bp_rp',
-                'parallax',
-                'teff_gspphot',
-                'pmra',
-                'pmdec',
-                'radial_velocity',
-            ]);
-            if (preset?.experimental?.opticalColorField) {
-                excludedRtoCols.add(preset.experimental.opticalColorField);
-            }
-            for (const mf of preset?.experimental?.magnitudeFields ?? []) {
-                if (mf) excludedRtoCols.add(mf);
-            }
-            for (const af of preset?.experimental?.auxFields ?? []) {
-                if (af) excludedRtoCols.add(af);
-            }
+            const excludedRtoCols = new Set<string>(['x_u16', 'y_u16', 'z', 'row_id']);
 
             const colOrigins: Record<string, number> = {};
             for (const f of parsedSchema) {
@@ -425,18 +403,6 @@ export class DatasetSession {
             }
             tileClient.setColOrigins(colOrigins);
 
-            const candidateMagFields = preset?.experimental?.magnitudeFields ?? [];
-            let magnitudeField = schemaFields[0] ?? 'x_u16';
-            for (const cand of candidateMagFields) {
-                if (schemaFields.includes(cand)) {
-                    magnitudeField = cand;
-                    break;
-                }
-            }
-            if (candidateMagFields.length > 0 && !schemaFields.includes(magnitudeField)) {
-                magnitudeField = candidateMagFields[candidateMagFields.length - 1];
-            }
-
             const summary: DatasetMetadataSummary = {
                 format: String(rawMeta.format ?? 'arrowtiles'),
                 version: isLegacyV00 ? '0.0' : String(rawMeta.version ?? '0.1'),
@@ -452,7 +418,6 @@ export class DatasetSession {
                 rootBounds,
                 dataBounds,
                 schemaFields,
-                magnitudeField,
                 presetName: preset?.name,
                 stats: mergedStats,
                 categories,

@@ -163,12 +163,11 @@ describe('FilterGpuResources — RDP Lasso, Float64 Projection, Idle-Slot Planne
         const baseCtx: GpuFilterCapabilityContext = {
             isXSpatial: true,
             isYSpatial: true,
+            isTransitioning: false,
             xField: 'x_u16',
             yField: 'y_u16',
             colorField: 'model',
             sizeField: '',
-            auxField1: '',
-            auxField2: '',
             schemaFields: ['row_id', 'x_u16', 'y_u16', 'model', 'num_of_tokens', 'language', 'turn'],
             categories: {
                 model: ['gpt-4', 'mixtral', 'llama-3'],
@@ -199,10 +198,10 @@ describe('FilterGpuResources — RDP Lasso, Float64 Projection, Idle-Slot Planne
         );
         assert.equal(planTooManyCols.supported, false);
 
-        // During a 2-second axis transition (`auxField1` & `auxField2` occupied), 0 extra slots free -> false
+        // During a 2-second axis transition (`isTransitioning: true`), 0 extra slots free -> false
         const planBusyTransition = planGpuFilterExecution(
             { ranges: { num_of_tokens: [50, 400] } },
-            { ...baseCtx, auxField1: 'turn', auxField2: 'language' }
+            { ...baseCtx, isTransitioning: true }
         );
         assert.equal(planBusyTransition.supported, false);
 
@@ -530,12 +529,11 @@ describe('deepgraph/mosaic — Division-Free DuckDB Lasso SQL & Real UW Mosaic C
                 planGpuFilterExecution(f, {
                     isXSpatial: true,
                     isYSpatial: true,
+                    isTransitioning: false,
                     xField: 'x_u16',
                     yField: 'y_u16',
                     colorField: 'model',
                     sizeField: '',
-                    auxField1: '',
-                    auxField2: '',
                     schemaFields: Array.from(schemaCols),
                     categories: cats,
                 }).supported,
