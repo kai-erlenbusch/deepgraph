@@ -465,10 +465,18 @@ export class Renderer {
     }
 
     public updateCameraUniforms(): void {
-        const { height } = this.getContainerSize();
+        const { width, height } = this.getContainerSize();
+        const nextDpr = Math.max(1, window.devicePixelRatio || 1);
+        if (nextDpr !== this.dpr) {
+            const prevW = this.canvas.width;
+            const prevH = this.canvas.height;
+            this.syncCanvasDimensions(width, height);
+            if (this.canvas.width !== prevW || this.canvas.height !== prevH) {
+                this.configureContext();
+            }
+        }
         const visibleHeight = (this.camera.top - this.camera.bottom) / this.camera.zoom;
         this.worldUnitsPerPixel = visibleHeight / height;
-        this.dpr = Math.max(1, window.devicePixelRatio || 1);
         const relZoom = this.camera.zoom / Math.max(1e-30, this.baseZoom);
         const currentZoom = Math.log2(Math.max(0.1, relZoom));
         this.logZoom = Math.max(0.0, currentZoom);

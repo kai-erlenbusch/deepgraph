@@ -478,6 +478,121 @@ test.describe('Step 3A — Baseline-Safe GPU Cross-Filtering, 2D Brush/Spotlight
         expect(shiftBrushCheck.hasRect).toBe(true);
         expect(shiftBrushCheck.modeStillPan).toBe(true);
 
+        // 4f. Stale-frame & DPI regression checks:
+        //   (i) Clicking a point pins a gold selection ring, and releasing a brush at dx=0,dy=0
+        //       immediately clears the gold ring from the canvas without needing any further mouse move;
+        //   (ii) Null row-decode on hover clears the transient `pendingDecode` hoverMarker;
+        //   (iii) Changing `window.devicePixelRatio` resizes & reconfigures the backing canvas.
+        await page.evaluate(async () => {
+            const { plot, diag } = (window as any).__s3;
+            plot.setInteractionMode('pan');
+            plot.setViewport({ x: 88.76073587009975, y: 69.12738843695004, zoom: 128 });
+            const deadline = performance.now() + 6000;
+            while (performance.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 50));
+                const tm: any = diag.getTileManager();
+                if (tm && tm.loadingTiles.size === 0 && tm.currentMaxZ >= 4) break;
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        });
+
+        await page.mouse.click(Math.round(sx + 480), Math.round(sy + 300));
+        await page.waitForFunction(
+            () => (window as any).__s3.diag.highlightOverlay.selectedMarkers.length === 1,
+            null,
+            { timeout: 5000 }
+        );
+        await page.waitForTimeout(80);
+
+        const countCenterGoldPixels = () =>
+            page.evaluate(async () => {
+                const c = document.querySelector('#stage canvas') as HTMLCanvasElement;
+                const res = await fetch(c.toDataURL('image/png'));
+                const bmp = await createImageBitmap(await res.blob());
+                const oc = new OffscreenCanvas(bmp.width, bmp.height);
+                const ctx = oc.getContext('2d')!;
+                ctx.drawImage(bmp, 0, 0);
+                const dpr = window.devicePixelRatio || 1;
+                const cx = Math.round(480 * dpr);
+                const cy = Math.round(300 * dpr);
+                const r = Math.round(14 * dpr);
+                const patch = ctx.getImageData(cx - r, cy - r, r * 2, r * 2).data;
+                let gold = 0;
+                for (let i = 0; i < patch.length; i += 4) {
+                    if (patch[i] > 180 && patch[i + 1] > 140 && patch[i + 2] < 110) gold++;
+                }
+                return gold;
+            });
+
+        const goldBeforeBrush = await countCenterGoldPixels();
+        expect(goldBeforeBrush).toBeGreaterThan(12);
+
+        await page.evaluate(() => (window as any).__s3.plot.setInteractionMode('brush'));
+        await page.mouse.move(Math.round(sx + 100), Math.round(sy + 100));
+        await page.mouse.down();
+        await page.mouse.move(Math.round(sx + 260), Math.round(sy + 220), { steps: 4 });
+        // Pause so the drag-move frame settles BEFORE pointerup (`dx = 0, dy = 0` on release)
+        await page.waitForTimeout(100);
+        await page.mouse.up();
+        // ZERO mouse movement after pointerup — gold ring at (480, 300) MUST vanish immediately!
+        await page.waitForTimeout(100);
+
+        const goldAfterBrushRelease = await countCenterGoldPixels();
+        expect(goldAfterBrushRelease).toBe(0);
+
+        const nullHoverAndDprCheck = await page.evaluate(async () => {
+            const { plot, diag } = (window as any).__s3;
+            plot.clearSelection();
+            plot.setInteractionMode('pan');
+
+            // Null decode during hover must clear `pendingDecode` hoverMarker
+            const unsubHover = plot.on('hover', () => {});
+            const session = (plot as any).session;
+            const origDecode = session.decodeTileRow.bind(session);
+            session.decodeTileRow = async () => null;
+            (plot as any).lastHoverDispatchMs = 0;
+            (plot as any).handleCanvasHover(480, 300);
+            await new Promise((r) => setTimeout(r, 120));
+            const hoverMarkerAfterNullDecode = diag.highlightOverlay.hoverMarker;
+            session.decodeTileRow = origDecode;
+            unsubHover();
+
+            // DPR change without container CSS resize must resize & reconfigure backing canvas
+            const origDpr = window.devicePixelRatio || 1;
+            const nextDpr = origDpr === 2 ? 1.5 : 2;
+            Object.defineProperty(window, 'devicePixelRatio', {
+                value: nextDpr,
+                configurable: true,
+            });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const canvas = document.querySelector('#stage canvas') as HTMLCanvasElement;
+            const resizedWidth = canvas.width;
+            const resizedHeight = canvas.height;
+            Object.defineProperty(window, 'devicePixelRatio', {
+                value: origDpr,
+                configurable: true,
+            });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            plot.fitView();
+            await new Promise((r) => setTimeout(r, 200));
+
+            return {
+                hoverMarkerAfterNullDecode,
+                expectedWidth: Math.floor(960 * nextDpr),
+                expectedHeight: Math.floor(600 * nextDpr),
+                resizedWidth,
+                resizedHeight,
+                restoredWidth: canvas.width,
+            };
+        });
+        console.log('[4f. Stale-Frame & DPR Check]', JSON.stringify(nullHoverAndDprCheck));
+        expect(nullHoverAndDprCheck.hoverMarkerAfterNullDecode).toBeNull();
+        expect(nullHoverAndDprCheck.resizedWidth).toBe(nullHoverAndDprCheck.expectedWidth);
+        expect(nullHoverAndDprCheck.resizedHeight).toBe(nullHoverAndDprCheck.expectedHeight);
+        expect(nullHoverAndDprCheck.restoredWidth).toBe(
+            Math.floor(960 * (await page.evaluate(() => window.devicePixelRatio || 1)))
+        );
+
         // =========================================================================
         // 5. WORKER 32 KiB BITMASK (`setFilteredRowIds`) + REAL `@uwdata/mosaic-core` E2E
         // =========================================================================

@@ -153,3 +153,30 @@ test('RenderLoop reports telemetry while idle and still draws when animation fra
         c.loop.stop();
     }
 });
+
+test('RenderLoop redraws once without a duplicate follow-up tick when devicePixelRatio resizes the canvas', async () => {
+    const prevDpr = (globalThis as any).devicePixelRatio;
+    (globalThis as any).devicePixelRatio = 1;
+    const c = setup();
+    c.renderer.updateCameraUniforms = () => {
+        const dpr = (globalThis as any).devicePixelRatio || 1;
+        c.renderer.canvas.width = 10 * dpr;
+        c.renderer.canvas.height = 10 * dpr;
+    };
+    try {
+        await c.tick();
+        const before: number = c.draws;
+        (globalThis as any).devicePixelRatio = 2;
+        for (let i = 0; i < 4; i++) await c.tick();
+        assert.equal(c.draws, before + 1, 'DPR resize draws once and settles cleanly');
+        assert.equal(c.renderer.canvas.width, 20);
+        assert.equal(c.renderer.canvas.height, 20);
+    } finally {
+        c.loop.stop();
+        if (prevDpr === undefined) {
+            delete (globalThis as any).devicePixelRatio;
+        } else {
+            (globalThis as any).devicePixelRatio = prevDpr;
+        }
+    }
+});

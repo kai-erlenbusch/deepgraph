@@ -769,6 +769,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 this.renderLoop.markDirty();
                 return;
             }
+            const hadLiveLasso = this.selectionOverlay.liveLassoCssPoints !== null;
             this.selectionOverlay.liveLassoCssPoints = null;
             const simpCss = simplifyRdpPolygon(this.dragLassoCssPath, MAX_LASSO_GPU_VERTICES);
             if (simpCss.length >= 3) {
@@ -783,6 +784,8 @@ export class ViewerLayer implements DeepgraphPlot {
                     rect: null,
                 };
                 this.filterResources.currentFilter = nextFilter;
+                this.renderLoop.markDirty();
+            } else if (hadLiveLasso) {
                 this.renderLoop.markDirty();
             }
         }
@@ -805,6 +808,7 @@ export class ViewerLayer implements DeepgraphPlot {
     ): boolean {
         const subMode = this.dragSubMode;
         const preSnap = this.dragPreFilterSnapshot;
+        const hadLiveLasso = this.selectionOverlay.liveLassoCssPoints !== null;
         this.dragSubMode = null;
         this.dragPreFilterSnapshot = null;
         this.dragTranslateBaseRect = null;
@@ -813,7 +817,10 @@ export class ViewerLayer implements DeepgraphPlot {
         this.selectionOverlay.liveLassoCssPoints = null;
         this.updateHoverCursorForBrush(cssX, cssY);
 
-        if (!this.session || this.destroyed || !subMode) return false;
+        if (!this.session || this.destroyed || !subMode) {
+            if (hadLiveLasso) this.renderLoop.markDirty();
+            return false;
+        }
 
         if (!committed) {
             this.filterResources.currentFilter = preSnap;
@@ -846,6 +853,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 });
                 return true;
             }
+            if (hadLiveLasso) this.renderLoop.markDirty();
             return false;
         }
 
@@ -867,6 +875,7 @@ export class ViewerLayer implements DeepgraphPlot {
             this.egoClickAbortController = null;
         }
         this.edgeOverlay.clearEgoEdges();
+        this.renderLoop.markDirty();
         this.emit('brush', clause);
 
         if (
@@ -1652,7 +1661,11 @@ export class ViewerLayer implements DeepgraphPlot {
             this.egoHoverAbortController = null;
         }
         this.activeHoverWinnerKey = null;
+        const hadHoverEdges = this.edgeOverlay.hoverEgoLayer.rawCount > 0;
         this.edgeOverlay.clearHoverEgoEdges();
+        if (hadHoverEdges) {
+            this.renderLoop.markDirty();
+        }
 
         const gen = this.loadGeneration;
         const controller = new AbortController();
@@ -1899,12 +1912,17 @@ export class ViewerLayer implements DeepgraphPlot {
                               controller.signal
                           );
                     if (
-                        !resolved ||
                         controller.signal.aborted ||
                         this.destroyed ||
                         gen !== this.loadGeneration ||
                         this.activeHoverWinnerKey !== winnerKey
                     ) {
+                        return;
+                    }
+                    if (!resolved) {
+                        this.highlightOverlay.hoverMarker = null;
+                        this.activeHoverWinnerKey = null;
+                        this.renderLoop.markDirty();
                         return;
                     }
                     this.highlightOverlay.hoverMarker = {
@@ -1923,6 +1941,8 @@ export class ViewerLayer implements DeepgraphPlot {
                     }
                     if (this.activeHoverWinnerKey === winnerKey) {
                         this.activeHoverWinnerKey = null;
+                        this.highlightOverlay.hoverMarker = null;
+                        this.renderLoop.markDirty();
                     }
                     const errorObj = err instanceof Error ? err : new Error(String(err));
                     this.emit('error', errorObj);

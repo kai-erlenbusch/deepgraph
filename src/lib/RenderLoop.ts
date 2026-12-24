@@ -265,6 +265,7 @@ export class RenderLoop {
                 const dtSec = Math.min(0.1, Math.max(0.0, sinceLastDrawMs * 0.001));
                 this.lastDrawTime = t0;
                 this.overlayDirty = false;
+                this.rendererWrapper.updateCameraUniforms();
                 this.lastViewKey = this.buildViewKey();
 
                 if (this.viewState.isFlowAnimated && this.tileStore.computeMode === 3) {
@@ -275,8 +276,6 @@ export class RenderLoop {
                     this.tileStore.trailTimeKyr =
                         this.viewState.snapshot().experimental.trailTimeKyr;
                 }
-
-                this.rendererWrapper.updateCameraUniforms();
 
                 const cam = this.rendererWrapper.camera;
                 const relZoom = cam.zoom / Math.max(1e-30, this.rendererWrapper.baseZoom);
