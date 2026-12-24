@@ -37,7 +37,6 @@ src/
 │   ├── Renderer.ts          # Plain-WebGPU adapter/device/swapchain, Camera2D & pointer/wheel input
 │   ├── TileGpuStore.ts      # Bounded LRU GPU storage-buffer slots + Float64 RTC coordinate uniforms
 │   ├── ComputeRasterizer.ts # Commutative 2×u32 atomic WGSL compute rasterizer + 2-subpass context dimming
-│   ├── LightField.ts        # Optional light file (`load(..., { light })`): glow for unloaded points, automatic levels, tone
 │   ├── FilterGpuResources.ts# GPU brush/64-vertex lasso uniforms & 32 KiB per-slot `row_id` bitmasks
 │   ├── SelectionOverlay.ts  # Plain-WebGPU interactive 2D brush & freehand lasso overlay
 │   ├── EdgeOverlay.ts       # Instanced quadratic Bézier graph & 1-hop ego-arc WebGPU pass
@@ -70,7 +69,6 @@ python/
 
 1. **Zero-Shimmer Commutative Accumulation (`ComputeRasterizer.ts`):**
    - Optical (`Mode 0`/`3`), Categorical/Numeric Points (`Mode 1`), and Density/KDE (`Mode 2`) accumulate into `2 × u32` per-pixel storage buffers using order-independent `atomicAdd` operations so stationary frames exhibit `0.0000%` pixel shimmer.
-   - With a light file, `Mode 0` uses `3 × u32` linear light instead. Points and glow must follow the same rule (stored in the file), and a tile's fade-in must equal its parent's glow fade-out, or brightness jumps while zooming.
 2. **Universal WebGPU Storage-Buffer Limit (`PickingLayer.ts`):**
    - Keep `PickingLayer` compute pipelines at **`<= 8` storage buffers per shader stage** (`1` dynamic uniform buffer + `8` storage buffers) so picking works on baseline WebGPU adapters without elevated limits.
 3. **Deterministic GPU Memory Teardown:**

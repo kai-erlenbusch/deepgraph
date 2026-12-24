@@ -7,7 +7,6 @@ import {
     SLOT_MASK_SLICE_BYTES,
     type AxisProjectionContext,
 } from './FilterGpuResources.ts';
-import { LIGHT_SCALE, lightRuleAtZoom, pointSoftening, type LightField } from './LightField.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
 import type { AnyColorScaleName, InternalAxisConfig, TileGpuStore } from './TileGpuStore.ts';
 
@@ -82,12 +81,10 @@ export class ComputeRasterizer {
     private accumBuffer: GPUBuffer | null = null;
     private resolveBindGroup: GPUBindGroup | null = null;
     private slotBindGroups: (CachedSlotBindGroup | null)[];
-    private lightField: LightField | null = null;
 
     private width = 0;
     private height = 0;
     private maxAccumPixels = 0;
-    private requestedAccumBytes = 0;
     private initialized = false;
     private disposed = false;
 
@@ -112,29 +109,6 @@ export class ComputeRasterizer {
         if (slot >= 0 && slot < this.slotBindGroups.length) {
             this.slotBindGroups[slot] = null;
         }
-    }
-
-    /** Takes ownership of `field`; the previous one is freed. */
-    public setLightField(field: LightField | null): void {
-        if (this.lightField === field) return;
-        this.lightField?.dispose();
-        this.lightField = field;
-    }
-
-    /** The light field, when the current view is the optical sky it was made for. */
-    public getActiveLight(tileStore: TileGpuStore): LightField | null {
-        const field = this.lightField;
-        if (
-            !field ||
-            tileStore.computeMode !== 0 ||
-            tileStore.lightBackground ||
-            tileStore.magnitudeField !== field.magnitudeField ||
-            tileStore.opticalColorField !== field.colorField
-        ) {
-            return null;
-        }
-        const { width, height } = this.rendererWrapper.canvas;
-        return width * height * 12 <= this.maxAccumBytes() ? field : null;
     }
 
     private maxAccumBytes(): number {
@@ -202,23 +176,14 @@ export class ComputeRasterizer {
         const w = Math.max(1, canvas.width);
         const h = Math.max(1, canvas.height);
 
-        // Two u32 per pixel, or three (linear r, g, b) when a light field is loaded
         const maxBind = this.maxAccumBytes();
-        const wantLight = this.lightField !== null && w * h * 12 <= maxBind;
-        const requestedBytes = w * h * (wantLight ? 12 : 8);
-        if (
-            w === this.width &&
-            h === this.height &&
-            this.accumBuffer &&
-            this.resolveBindGroup &&
-            requestedBytes === this.requestedAccumBytes
-        ) {
+        const requestedBytes = w * h * 8;
+        if (w === this.width && h === this.height && this.accumBuffer && this.resolveBindGroup) {
             return;
         }
 
         this.width = w;
         this.height = h;
-        this.requestedAccumBytes = requestedBytes;
 
         if (this.accumBuffer) {
             this.accumBuffer.destroy();
@@ -511,8 +476,6 @@ fn eval_ramp(t: f32, scaleId: u32) -> vec3<f32> {
         const computeShaderCode = /* wgsl */ `
 ${sharedUniformStructWGSL}
 
-override USE_LIGHT: bool = false;
-
 struct PaletteUniforms {
     colors: array<vec4<u32>, 16>,
 };
@@ -751,71 +714,6 @@ fn splat_optical_pixel(px: i32, py: i32, baseColor: vec3<f32>, safeAlpha: f32, e
     }
     if (bU > 0u) {
         atomicAdd(&accumBuf[base2 + 1u], bU);
-    }
-}
-
-// Light drawing (mode 0 with a light field): linear r, g, b in 3 x u32, no per-pixel limit.
-// The rule's numbers arrive in the axis-transition fields, which mode 0 never uses.
-fn add_light(px: i32, py: i32, light: vec3<f32>, dither: f32) {
-    if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight)) {
-        return;
-    }
-    let idx = u32(py) * u.screenWidth + u32(px);
-    let q = vec3<u32>(light * ${LIGHT_SCALE}.0 + fract(dither));
-    if (q.r > 0u) { atomicAdd(&accumBuf[idx * 3u], q.r); }
-    if (q.g > 0u) { atomicAdd(&accumBuf[idx * 3u + 1u], q.g); }
-    if (q.b > 0u) { atomicAdd(&accumBuf[idx * 3u + 2u], q.b); }
-}
-
-fn splat_light(pos: vec2<f32>, mag: f32, color: vec3<f32>, dither: f32) {
-    let cap = u.prevXDomMin;
-    let brightExponent = u.prevXDomMax;
-    let size0 = u.prevYDomMin;
-    let pxScale = u.prevYDomMax;
-    let tileAlpha = u.prevYRangeMin;
-
-    let over = cap - mag;
-    var f = exp2(1.3287713 * over);
-    if (over > 0.0) {
-        f = pow(f, brightExponent);
-    }
-    let size = min(u.prevXRangeMin + u.prevXRangeMax * max(over, 0.0), u.prevYRangeMax);
-    let total = f * (size / size0) * (size / size0) * tileAlpha * color;
-    // What is left after the per-pixel softening step (LightField)
-    let softened = u.prevRtcBaseX;
-    let sigma = sqrt(max(size * size * pxScale * pxScale - softened, size0 * size0));
-    let reach = 2.6 * sigma;
-    if (pos.x < -reach || pos.y < -reach ||
-        pos.x > f32(u.screenWidth) + reach || pos.y > f32(u.screenHeight) + reach) {
-        return;
-    }
-
-    if (sigma <= 0.5) {
-        let p = pos - 0.5;
-        let c = vec2<i32>(floor(p));
-        let t = fract(p);
-        add_light(c.x, c.y, total * (1.0 - t.x) * (1.0 - t.y), dither);
-        add_light(c.x + 1, c.y, total * t.x * (1.0 - t.y), dither + 0.7549);
-        add_light(c.x, c.y + 1, total * (1.0 - t.x) * t.y, dither + 0.5698);
-        add_light(c.x + 1, c.y + 1, total * t.x * t.y, dither + 0.3247);
-        return;
-    }
-
-    // Gaussian cut at 2.6 sigma, scaled so the light still adds up to the total
-    let inv = -0.5 / (sigma * sigma);
-    let norm = total / (6.0692 * sigma * sigma);
-    let lo = vec2<i32>(floor(pos - reach));
-    let hi = vec2<i32>(floor(pos + reach));
-    var d = dither;
-    for (var y = lo.y; y <= hi.y; y++) {
-        for (var x = lo.x; x <= hi.x; x++) {
-            let o = vec2<f32>(f32(x), f32(y)) + 0.5 - pos;
-            let r2 = dot(o, o);
-            if (r2 <= reach * reach) {
-                d += 0.6180;
-                add_light(x, y, norm * exp(r2 * inv), d);
-            }
-        }
     }
 }
 
@@ -1142,19 +1040,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
 
     let ndcX = relWorldX * u.invCamSpanX;
     let ndcY = fromTopY * u.invCamSpanY;
-    if (USE_LIGHT) {
-        var lightColor = 0.0;
-        if (hasColorBuf) {
-            lightColor = colorBuf[i];
-        }
-        splat_light(
-            vec2<f32>(ndcX * f32(u.screenWidth), ndcY * f32(u.screenHeight)),
-            rawSize,
-            eval_color(lightColor, globalX, globalY),
-            pcg_hash(i + 54321u)
-        );
-        return;
-    }
     let inScreen = (ndcX >= 0.0 && ndcX < 1.0 && ndcY >= 0.0 && ndcY < 1.0);
     if (!inScreen && u.mode != 3u) {
         return;
@@ -1981,14 +1866,13 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         });
     }
 
-    private splatDescriptor(entryPoint: SplatEntry, light: boolean): GPUComputePipelineDescriptor {
+    private splatDescriptor(entryPoint: SplatEntry): GPUComputePipelineDescriptor {
         return {
-            label: `ComputeRasterizer_${entryPoint}${light ? '_light' : ''}`,
+            label: `ComputeRasterizer_${entryPoint}`,
             layout: this.splatLayout,
             compute: {
                 module: this.splatModule,
                 entryPoint,
-                constants: { USE_LIGHT: light ? 1 : 0 },
             },
         };
     }
@@ -1997,26 +1881,26 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
      * These shaders take about a second each to compile on slow drivers. Only the one needed now
      * is compiled at once; the other two (used by filters) follow in the background.
      */
-    private getSplatPipeline(entryPoint: SplatEntry, light: boolean): GPUComputePipeline {
-        const key = `${entryPoint}/${light}`;
-        let pipeline = this.splatPipelines.get(key);
+    private getSplatPipeline(entryPoint: SplatEntry): GPUComputePipeline {
+        let pipeline = this.splatPipelines.get(entryPoint);
         if (!pipeline) {
-            pipeline = this.device.createComputePipeline(this.splatDescriptor(entryPoint, light));
-            this.splatPipelines.set(key, pipeline);
-            if (entryPoint === 'main') void this.prepareFilterPipelines(light);
+            pipeline = this.device.createComputePipeline(this.splatDescriptor(entryPoint));
+            this.splatPipelines.set(entryPoint, pipeline);
+            if (entryPoint === 'main') void this.prepareFilterPipelines();
         }
         return pipeline;
     }
 
-    private async prepareFilterPipelines(light: boolean): Promise<void> {
+    private async prepareFilterPipelines(): Promise<void> {
         for (const entryPoint of ['main_unselected', 'main_selected'] as const) {
-            const key = `${entryPoint}/${light}`;
-            if (this.disposed || this.splatPipelines.has(key)) continue;
+            if (this.disposed || this.splatPipelines.has(entryPoint)) continue;
             try {
                 const pipeline = await this.device.createComputePipelineAsync(
-                    this.splatDescriptor(entryPoint, light)
+                    this.splatDescriptor(entryPoint)
                 );
-                if (!this.splatPipelines.has(key)) this.splatPipelines.set(key, pipeline);
+                if (!this.splatPipelines.has(entryPoint)) {
+                    this.splatPipelines.set(entryPoint, pipeline);
+                }
             } catch {
                 return; // Compiled on first use instead, where an error is reported
             }
@@ -2254,7 +2138,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             (colorSrc << 14) |
             (sizeSrc << 16);
 
-        const light = this.getActiveLight(tileStore);
         const extraFlags =
             ((tileStore.lightBackground ? 1 : 0) |
                 (tileStore.invertColorScale ? 2 : 0) |
@@ -2275,7 +2158,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         const globalTime = tileStore.globalTimeSec;
         const zoomT = Math.max(0.0, Math.min(1.0, this.rendererWrapper.zoomT));
         const logZoom = Math.max(0.0, this.rendererWrapper.logZoom);
-        const maxMag = light ? 1e9 : tileStore.maxMagCutoff;
+        const maxMag = tileStore.maxMagCutoff;
         const dpr = this.rendererWrapper.dpr;
 
         const pointSizeScale = Math.max(0.1, tileStore.pointSize);
@@ -2398,7 +2281,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             colOrigins: tileStore.colOrigins,
         };
 
-        const { isFilterActive, useTwoPassDim } = this.filterResources.updateFrameUniforms(
+        const { useTwoPassDim } = this.filterResources.updateFrameUniforms(
             camera,
             tileStore,
             resolvedProjCtx,
@@ -2428,29 +2311,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
 
         writeCommonUniforms(0);
 
-        const softening = light ? pointSoftening(light.rule.size0, opticalPxScale) : null;
-        const lightRule = light ? lightRuleAtZoom(light.rule, logZoom) : null;
-        const shownTiles = light
-            ? light.update(
-                  tileStore.slots,
-                  logZoom,
-                  globalTime,
-                  this.width,
-                  this.height,
-                  // Glow counts every point, so it cannot stand in for a filtered subset
-                  !isFilterActive || useTwoPassDim,
-                  (slot, tu, tv) => {
-                      const { tileOffsetX: ox, tileOffsetY: oy, tileScale: s } = slot;
-                      const x = this.computeRtcAxis(xAxis, ox, oy, s, false, camLeft);
-                      const y = this.computeRtcAxis(yAxis, ox, oy, s, true, camTop);
-                      return [
-                          (x.base + tu * x.step) * invCamSpanX,
-                          (y.base + tv * y.step) * invCamSpanY,
-                      ];
-                  }
-              )
-            : null;
-
         const activeSlots: {
             uniformSlot: number;
             maskByteOffset: number;
@@ -2464,8 +2324,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         for (let slotIdx = 0; slotIdx < limitSlots; slotIdx++) {
             const slotObj = tileStore.slots[slotIdx];
             if (!slotObj || !slotObj.visible || slotObj.activeRows <= 0) continue;
-            const shown = shownTiles?.get(slotObj.key);
-            if (shownTiles && !shown) continue;
 
             const xyBuf = slotObj.buffers.get('xy_u16');
             if (!xyBuf) continue;
@@ -2575,23 +2433,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 this.uniformF32[base + 38] = rtcY.base;
                 this.uniformF32[base + 39] = rtcY.step;
 
-                if (lightRule && softening && shown) {
-                    this.uniformF32.set(
-                        [
-                            lightRule.cap,
-                            lightRule.brightExponent,
-                            lightRule.sizeBase,
-                            lightRule.sizeGrow,
-                            lightRule.size0,
-                            opticalPxScale * pointSizeScale,
-                            shown.alpha,
-                            lightRule.sizeMax,
-                            softening.variance,
-                        ],
-                        base + 44
-                    );
-                }
-
                 if (prevRtcX && prevRtcY) {
                     this.uniformF32[base + 52] = prevRtcX.base;
                     this.uniformF32[base + 53] = prevRtcX.step;
@@ -2623,17 +2464,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             ? { r: 0.975, g: 0.978, b: 0.985, a: 1.0 }
             : { r: 17 / 255, g: 17 / 255, b: 17 / 255, a: 1.0 };
 
-        light?.prepare({
-            width: this.width,
-            height: this.height,
-            pxScale: opticalPxScale,
-            softening: softening!.weights,
-            exposure: tileStore.exposure === 'auto' ? 1.0 : tileStore.exposure,
-            dimOpacity: this.filterResources.lastUnselectedOpacity,
-            accum: this.accumBuffer,
-            maxPixels: Math.floor(this.accumBuffer.size / 12),
-        });
-
         if (useTwoPassDim) {
             // Subpass 1: Splat !selected -> Resolve desaturated context cloud at `unselectedOpacity`
             encoder.clearBuffer(this.accumBuffer);
@@ -2641,7 +2471,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 const bgCompute = encoder.beginComputePass({
                     label: 'ComputeRasterizer_UnselectedPass',
                 });
-                bgCompute.setPipeline(this.getSplatPipeline('main_unselected', light !== null));
+                bgCompute.setPipeline(this.getSplatPipeline('main_unselected'));
                 for (let i = 0; i < activeSlots.length; i++) {
                     const item = activeSlots[i];
                     bgCompute.setBindGroup(0, item.bindGroup, [
@@ -2652,8 +2482,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 }
                 bgCompute.end();
             }
-            light?.encodeLight(encoder, true);
-            light?.encodeLevels(encoder, this.width, this.height);
 
             const bgResolve = encoder.beginRenderPass({
                 label: 'ComputeRasterizer_ResolveDimBgPass',
@@ -2666,13 +2494,9 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                     },
                 ],
             });
-            if (light) {
-                light.encodeTone(bgResolve, 'dim');
-            } else {
-                bgResolve.setPipeline(this.resolveDimBgPipeline);
-                bgResolve.setBindGroup(0, this.resolveBindGroup);
-                bgResolve.draw(3, 1, 0, 0);
-            }
+            bgResolve.setPipeline(this.resolveDimBgPipeline);
+            bgResolve.setBindGroup(0, this.resolveBindGroup);
+            bgResolve.draw(3, 1, 0, 0);
             bgResolve.end();
 
             // Subpass 2: Clear accumBuffer -> Splat selected (full ticket budget!) -> Premultiplied overlay resolve
@@ -2681,7 +2505,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 const fgCompute = encoder.beginComputePass({
                     label: 'ComputeRasterizer_SelectedPass',
                 });
-                fgCompute.setPipeline(this.getSplatPipeline('main_selected', light !== null));
+                fgCompute.setPipeline(this.getSplatPipeline('main_selected'));
                 for (let i = 0; i < activeSlots.length; i++) {
                     const item = activeSlots[i];
                     fgCompute.setBindGroup(0, item.bindGroup, [
@@ -2692,7 +2516,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 }
                 fgCompute.end();
             }
-            light?.encodeLight(encoder, false);
 
             const fgResolve = encoder.beginRenderPass({
                 label: 'ComputeRasterizer_ResolveFgOverlayPass',
@@ -2704,13 +2527,9 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                     },
                 ],
             });
-            if (light) {
-                light.encodeTone(fgResolve, 'overlay');
-            } else {
-                fgResolve.setPipeline(this.resolveFgOverlayPipeline);
-                fgResolve.setBindGroup(0, this.resolveBindGroup);
-                fgResolve.draw(3, 1, 0, 0);
-            }
+            fgResolve.setPipeline(this.resolveFgOverlayPipeline);
+            fgResolve.setBindGroup(0, this.resolveBindGroup);
+            fgResolve.draw(3, 1, 0, 0);
             fgResolve.end();
         } else {
             encoder.clearBuffer(this.accumBuffer);
@@ -2719,7 +2538,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 const computePass = encoder.beginComputePass({
                     label: 'ComputeRasterizer_SplatPass',
                 });
-                computePass.setPipeline(this.getSplatPipeline('main', light !== null));
+                computePass.setPipeline(this.getSplatPipeline('main'));
                 for (let i = 0; i < activeSlots.length; i++) {
                     const item = activeSlots[i];
                     computePass.setBindGroup(0, item.bindGroup, [
@@ -2730,8 +2549,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 }
                 computePass.end();
             }
-            light?.encodeLight(encoder, true);
-            light?.encodeLevels(encoder, this.width, this.height);
 
             const renderPass = encoder.beginRenderPass({
                 label: 'ComputeRasterizer_ResolvePass',
@@ -2744,13 +2561,9 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                     },
                 ],
             });
-            if (light) {
-                light.encodeTone(renderPass, 'main');
-            } else {
-                renderPass.setPipeline(this.resolvePipeline);
-                renderPass.setBindGroup(0, this.resolveBindGroup);
-                renderPass.draw(3, 1, 0, 0);
-            }
+            renderPass.setPipeline(this.resolvePipeline);
+            renderPass.setBindGroup(0, this.resolveBindGroup);
+            renderPass.draw(3, 1, 0, 0);
             renderPass.end();
         }
 
@@ -2768,7 +2581,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             (this.uniformBuffer?.size ?? 0) +
             (this.paletteBuffer?.size ?? 0) +
             (this.dummyStorageBuffer?.size ?? 0) +
-            (this.lightField?.getLiveGpuBytes() ?? 0) +
             (this.ownsFilterResources ? (this.filterResources?.getLiveGpuBytes() ?? 0) : 0)
         );
     }
@@ -2776,7 +2588,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
     public dispose(): void {
         if (this.disposed) return;
         this.disposed = true;
-        this.setLightField(null);
         if (this.accumBuffer) {
             this.accumBuffer.destroy();
             this.accumBuffer = null;

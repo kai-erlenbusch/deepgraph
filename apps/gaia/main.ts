@@ -60,7 +60,6 @@ async function initDemoApp() {
         try {
             const summary = await plot.load(source, {
                 preset: resolveDemoPreset,
-                light: source === DEFAULT_FILE ? '/gaia_full.light.pmtiles' : undefined,
             });
             controls.rebuild(summary, summary.presetName === 'gaia-dr3');
             hud.setStatus('WebGPU is supported!<br/>Streaming Quadtree Tiles...', true);

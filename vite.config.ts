@@ -100,7 +100,7 @@ function arrowtilesFastRangePlugin(): Plugin {
           return;
         }
 
-        if (!cleanUrl.endsWith('.arrowtiles') && !cleanUrl.endsWith('.light.pmtiles')) {
+        if (!cleanUrl.endsWith('.arrowtiles')) {
           return next();
         }
 

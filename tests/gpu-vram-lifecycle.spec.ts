@@ -140,11 +140,7 @@ test.describe('Phase 6 — Real-GPU WebGPU VRAM, GPUDevice & CPU Buffer Lifecycl
         const tm = v?.getTileManager?.();
         const activePts = v?.tileStore?.getActivePointsCount?.() ?? 0;
         const visCount = v?.tileStore?.slots?.filter((s: any) => s && s.visible)?.length ?? 0;
-        // The light file fades glow into points after the tiles have loaded
-        const light = v?.plot?.computeRasterizer?.lightField;
-        const lightSettled =
-          !light || (!light.isLoading && !light.isFading && v.plot.renderLoop.drewFineLevel);
-        return tm && tm.loadingTiles.size === 0 && visCount >= 20 && activePts > 0 && lightSettled;
+        return tm && tm.loadingTiles.size === 0 && visCount >= 20 && activePts > 0;
       },
       null,
       { timeout: 25000 }
