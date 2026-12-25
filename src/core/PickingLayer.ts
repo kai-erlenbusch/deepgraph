@@ -528,9 +528,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         max(u.halfWindowCssPx, rowRadiusCss + 1.0),
         u.mode == 1u && isDiscShape
     );
+    let dimmedHitRadiusCss = select(
+        max(u.halfWindowCssPx, min(rowRadiusCss + 0.5, 6.0)),
+        max(u.halfWindowCssPx, rowRadiusCss + 0.5),
+        u.mode == 1u && isDiscShape
+    );
     let hitRadiusCss = select(
         baseHitRadiusCss,
-        max(u.halfWindowCssPx, min(rowRadiusCss + 0.5, 6.0)),
+        dimmedHitRadiusCss,
         isDimmedFocusCandidate
     );
 

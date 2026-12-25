@@ -2487,4 +2487,200 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
             await ctx1x.close();
         }
     });
+
+    test('Commit 5 (M1): clicking at 80% radius on a 20 CSS px faded disc hub during isolate mode hops focus in 1 click', async ({
+        page,
+    }) => {
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+
+        await page.setViewportSize({ width: 960, height: 640 });
+        await page.route('**/__commit5_faded_disc_hop.html', (route) =>
+            route.fulfill({
+                status: 200,
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><html><body style="margin:0;background:#121621">
+                    <div id="stage" style="width:960px;height:640px;"></div>
+                </body></html>`,
+            })
+        );
+        await page.goto('/__commit5_faded_disc_hop.html');
+
+        const rows: SyntheticFixtureRow[] = [
+            { id: 101n, x: -45, y: 0, catIdx: 0, deg: 100, epochVal: 1, name: 'Hub A' },
+            { id: 102n, x: -45, y: 35, catIdx: 0, deg: 20, epochVal: 2, name: 'Leaf A' },
+            { id: 201n, x: 45, y: 0, catIdx: 1, deg: 100, epochVal: 3, name: 'Hub B' },
+            { id: 202n, x: 45, y: 35, catIdx: 1, deg: 20, epochVal: 4, name: 'Leaf B' },
+        ];
+        const b64 = buildSingleTileArchiveB64(rows, ['g0', 'g1']);
+
+        const result = await page.evaluate(
+            async ({ pref, b64Data }) => {
+                const { installGpuStatsInstrumentation, getGpuStats } = await import(
+                    '/tests/helpers/gpuStats.ts'
+                );
+                installGpuStatsInstrumentation();
+                const { Deepgraph } = await import('/src/index.ts');
+                const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+                const { projectDataToWorld64 } = await import('/src/core/FilterGpuResources.ts');
+
+                const bin = atob(b64Data);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const source = {
+                    key: 'commit5-faded-disc-hop',
+                    async getBytes(offset: number, length: number) {
+                        const s = Math.max(0, Math.min(bytes.byteLength, offset));
+                        const e = Math.max(s, Math.min(bytes.byteLength, s + length));
+                        return { data: bytes.slice(s, e).buffer };
+                    },
+                };
+
+                const stage = document.getElementById('stage')!;
+                const plot = await Deepgraph.create(stage, {
+                    url: source,
+                    powerPreference: pref,
+                    egoFocusMode: 'isolate',
+                    encoding: {
+                        color: { field: 'group_cat' },
+                        size: { field: 'deg', domain: [0, 100], range: [6.0, 20.0] },
+                        pointSize: 1.0,
+                        zoomBalance: 0.0,
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#121621',
+                    },
+                    resolveEdges: async (hit) => {
+                        if (hit.rowId === 101) {
+                            return [
+                                {
+                                    sourceRowId: 101,
+                                    targetRowId: 102,
+                                    source: { x: -45, y: 0 },
+                                    target: { x: -45, y: 35 },
+                                    weight: 5,
+                                },
+                            ];
+                        }
+                        if (hit.rowId === 201) {
+                            return [
+                                {
+                                    sourceRowId: 201,
+                                    targetRowId: 202,
+                                    source: { x: 45, y: 0 },
+                                    target: { x: 45, y: 35 },
+                                    weight: 5,
+                                },
+                            ];
+                        }
+                        return [];
+                    },
+                });
+                const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+
+                const dl = performance.now() + 5000;
+                while (performance.now() < dl) {
+                    const tm = diag.getTileManager();
+                    const shown = diag.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0
+                    );
+                    if (
+                        shown.length > 0 &&
+                        shown.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+                        tm.loadingTiles.size === 0
+                    ) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+
+                const canvas = stage.querySelector('canvas')!;
+                const { current } = (plot as any).buildProjectionContexts((plot as any).session);
+                const cam = (plot as any).rendererWrapper.camera;
+                const cl = cam.position.x + cam.left / cam.zoom;
+                const cr = cam.position.x + cam.right / cam.zoom;
+                const cb = cam.position.y + cam.bottom / cam.zoom;
+                const ct = cam.position.y + cam.top / cam.zoom;
+                const rect = canvas.getBoundingClientRect();
+                const toCss = (dx: number, dy: number) => {
+                    const w = projectDataToWorld64(dx, dy, current);
+                    return {
+                        x: ((w.worldX - cl) / (cr - cl)) * rect.width,
+                        y: ((ct - w.worldY) / (ct - cb)) * rect.height,
+                    };
+                };
+                const hubA = toCss(-45, 0);
+                const hubB = toCss(45, 0);
+
+                const waitForFocus = async (expectedId: number) => {
+                    const deadline = performance.now() + 3000;
+                    while (performance.now() < deadline) {
+                        if (
+                            diag.highlightOverlay.selectedMarkers[0]?.rowId === expectedId &&
+                            (plot as any).hasActiveEgoIsolation === true
+                        ) {
+                            break;
+                        }
+                        await new Promise((r) => setTimeout(r, 20));
+                    }
+                    await new Promise((r) =>
+                        requestAnimationFrame(() => requestAnimationFrame(r))
+                    );
+                };
+
+                // Test 5 distinct 80%-radius angles (`8.0 CSS px` off-center on a `10.0 CSS px` radius / `20 CSS px` diameter faded disc)
+                const hopResults: { angleDeg: number; offsetCssPx: number; selectedId: number | null }[] = [];
+                for (const angleDeg of [0, 72, 144, 216, 288]) {
+                    // Focus Hub A first so Hub B is a dimmed 0.12 focus candidate
+                    await (plot as any).handleCanvasClick(hubA.x, hubA.y);
+                    await waitForFocus(101);
+
+                    const rad = (angleDeg * Math.PI) / 180;
+                    const offsetCssPx = 7.8; // ~78% of 10 CSS px radius (well beyond the old 6.0 CSS px cap!)
+                    const clickX = hubB.x + Math.cos(rad) * offsetCssPx;
+                    const clickY = hubB.y + Math.sin(rad) * offsetCssPx;
+                    await (plot as any).handleCanvasClick(clickX, clickY);
+                    await waitForFocus(201);
+
+                    hopResults.push({
+                        angleDeg,
+                        offsetCssPx,
+                        selectedId: diag.highlightOverlay.selectedMarkers[0]?.rowId ?? null,
+                    });
+                }
+
+                // Boundary check: clicking outside rendered disc radius (`12.5 CSS px` off-center > `10.5 CSS px` hit radius) clears focus
+                await (plot as any).handleCanvasClick(hubB.x + 12.5, hubB.y);
+                await new Promise((r) => setTimeout(r, 60));
+                const afterOutsideClickSelectedId =
+                    diag.highlightOverlay.selectedMarkers[0]?.rowId ?? null;
+                const afterOutsideClickIsolated = Boolean((plot as any).hasActiveEgoIsolation);
+
+                plot.destroy();
+                return {
+                    hopResults,
+                    afterOutsideClickSelectedId,
+                    afterOutsideClickIsolated,
+                    gpuStats: getGpuStats(),
+                };
+            },
+            { pref: expectedPowerPref, b64Data: b64 }
+        );
+
+        expect(result.hopResults).toHaveLength(5);
+        for (const hop of result.hopResults) {
+            expect(hop.selectedId).toBe(201);
+        }
+        expect(result.afterOutsideClickSelectedId).toBeNull();
+        expect(result.afterOutsideClickIsolated).toBe(false);
+        expect(result.gpuStats.liveDevices).toBe(0);
+        expect(result.gpuStats.liveBuffers).toBe(0);
+        expect(result.gpuStats.liveBytes).toBe(0);
+        expect(pageErrors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+    });
 });
