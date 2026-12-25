@@ -768,54 +768,165 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
 
         cluster_labels: list[dict[str, object]] = []
         if has_clusters_28:
-            con_lbl = duckdb.connect(":memory:")
-            try:
-                n_esc = str(nodes_pq).replace("'", "''")
-                c_col = "clusters_28" if "clusters_28" in node_schema else "topic_cluster"
-                nx_med = (
-                    ", median(x_ncvis) AS mnx, median(y_ncvis) AS mny"
-                    if has_ncvis
-                    else ""
-                )
-                rows_lbl = con_lbl.execute(
-                    f"""
-                    SELECT
-                        CAST({c_col} AS VARCHAR) AS cname,
-                        count(*) AS cnt,
-                        median(x) AS mx,
-                        median(y) AS my{nx_med}
-                    FROM read_parquet('{n_esc}')
-                    WHERE {c_col} IS NOT NULL AND CAST({c_col} AS VARCHAR) <> 'umap'
-                    GROUP BY 1
-                    ORDER BY cnt DESC
-                    """
-                ).fetchall()
-                for r_lbl in rows_lbl:
-                    raw_c = str(r_lbl[0]).strip()
-                    if not raw_c:
-                        continue
-                    cnt_c = int(r_lbl[1] or 0)
-                    mx_c = float(r_lbl[2])
-                    my_c = float(r_lbl[3])
-                    pretty_c = raw_c.replace("_", " ").strip()
-                    attrs_c: dict[str, object] = {"clusters_28": raw_c}
-                    if has_ncvis and len(r_lbl) >= 6 and r_lbl[4] is not None and r_lbl[5] is not None:
-                        attrs_c["x_ncvis"] = round(float(r_lbl[4]), 4)
-                        attrs_c["y_ncvis"] = round(float(r_lbl[5]), 4)
-                    cluster_labels.append(
-                        {
-                            "id": f"topic_{raw_c}",
-                            "text": pretty_c,
-                            "x": round(mx_c, 4),
-                            "y": round(my_c, 4),
-                            "priority": float(cnt_c),
-                            "kind": "cluster",
-                            "zoomRange": [0.35, 6.5],
-                            "attributes": attrs_c,
-                        }
+            import json as _json
+
+            labels_cache_json = cdir / f"lmsys_labels_{nodes_cache_key}_v2.json"
+            if labels_cache_json.is_file():
+                try:
+                    cluster_labels = _json.loads(labels_cache_json.read_text(encoding="utf-8"))
+                except Exception:
+                    cluster_labels = []
+
+            if not cluster_labels:
+                con_lbl = duckdb.connect(":memory:")
+                try:
+                    n_esc = str(nodes_pq).replace("'", "''")
+                    c_col = "clusters_28" if "clusters_28" in node_schema else "topic_cluster"
+                    nx_med = (
+                        ", median(x_ncvis) AS mnx, median(y_ncvis) AS mny"
+                        if has_ncvis
+                        else ""
                     )
-            finally:
-                con_lbl.close()
+                    rows_lbl = con_lbl.execute(
+                        f"""
+                        SELECT
+                            CAST({c_col} AS VARCHAR) AS cname,
+                            count(*) AS cnt,
+                            median(x) AS mx,
+                            median(y) AS my{nx_med}
+                        FROM read_parquet('{n_esc}')
+                        WHERE {c_col} IS NOT NULL AND CAST({c_col} AS VARCHAR) <> 'umap'
+                        GROUP BY 1
+                        ORDER BY cnt DESC
+                        """
+                    ).fetchall()
+
+                    # When raw cluster values are integer IDs ("0".."27"), derive empirical
+                    # top-2 distinguishing terms (`c-TF-IDF`) directly from real dataset rows.
+                    all_numeric_ids = bool(rows_lbl) and all(
+                        str(r[0]).strip().lstrip("-").isdigit() for r in rows_lbl if str(r[0]).strip()
+                    )
+                    empirical_terms: dict[str, str] = {}
+                    if all_numeric_ids and "record_summary" in node_schema:
+                        _stopwords_sql = (
+                            "('the','and','for','that','this','with','you','are','from','your','have',"
+                            "'can','will','not','what','how','but','all','about','would','there','their',"
+                            "'which','when','make','like','just','into','more','some','than','them','then',"
+                            "'only','also','other','could','one','two','use','using','used','here','please',"
+                            "'write','give','provide','help','sure','know','need','want','does','should',"
+                            "'each','most','very','well','such','based','following','example','examples',"
+                            "'between','where','who','why','were','been','has','had','was','they','its',"
+                            "'may','any','new','first','time','way','good','many','much','out','see','get',"
+                            "'take','even','over','after','before','same','different','without','through',"
+                            "'being','those','these','while','both','must','let','say','said','tell','told',"
+                            "'ask','asked','answer','question','questions','response','information','text',"
+                            "'list','create','explain','describe','include','including','below','above',"
+                            "'given','name','number','data','world','hello','thank','thanks','sorry',"
+                            "'apologize','cannot','able','however','therefore','important','note','umap')"
+                        )
+                        n_clusters_tot = max(2.0, float(len(rows_lbl)))
+                        max_df_cap = max(2, int(round(0.68 * n_clusters_tot)))
+                        sample_stride = 16 if n_nodes >= 250_000 else 1
+                        term_rows = con_lbl.execute(
+                            f"""
+                            WITH sampled AS (
+                                SELECT
+                                    CAST({c_col} AS VARCHAR) AS cid,
+                                    lower(split_part(record_summary, ' | ', 5)) AS body
+                                FROM read_parquet('{n_esc}')
+                                WHERE row_id % {sample_stride} = 0
+                                  AND {c_col} IS NOT NULL
+                                  AND CAST({c_col} AS VARCHAR) <> 'umap'
+                            ),
+                            toks AS (
+                                SELECT cid, unnest(regexp_extract_all(body, '[a-z]{{4,15}}')) AS tok
+                                FROM sampled
+                                WHERE body <> '' AND NOT starts_with(body, 'umap=(')
+                            ),
+                            filtered AS (
+                                SELECT cid, tok, count(*) AS tf
+                                FROM toks
+                                WHERE tok NOT IN {_stopwords_sql}
+                                  AND tok NOT LIKE 'name%'
+                                GROUP BY cid, tok
+                                HAVING count(*) >= 6
+                            ),
+                            totals AS (
+                                SELECT cid, sum(tf) AS cid_total FROM filtered GROUP BY cid
+                            ),
+                            df AS (
+                                SELECT tok, count(DISTINCT cid) AS n_c, sum(tf) AS global_tf
+                                FROM filtered GROUP BY tok
+                            ),
+                            scored AS (
+                                SELECT
+                                    f.cid,
+                                    f.tok,
+                                    row_number() OVER (
+                                        PARTITION BY f.cid
+                                        ORDER BY
+                                            (CAST(f.tf AS DOUBLE) / greatest(1.0, t.cid_total))
+                                            * ln(1.0 + {n_clusters_tot} / greatest(1.0, CAST(d.n_c AS DOUBLE)))
+                                            * ln(1.0 + CAST(f.tf AS DOUBLE) / (1.0 + 0.08 * d.global_tf)) DESC,
+                                            f.tf DESC,
+                                            f.tok ASC
+                                    ) AS rk
+                                FROM filtered f
+                                JOIN totals t USING (cid)
+                                JOIN df d USING (tok)
+                                WHERE d.n_c <= {max_df_cap}
+                            )
+                            SELECT cid, string_agg(tok, ' / ' ORDER BY rk) AS terms
+                            FROM scored
+                            WHERE rk <= 2
+                            GROUP BY cid
+                            """
+                        ).fetchall()
+                        for tr in term_rows:
+                            if tr[0] is not None and tr[1]:
+                                empirical_terms[str(tr[0]).strip()] = str(tr[1]).strip()
+
+                    for r_lbl in rows_lbl:
+                        raw_c = str(r_lbl[0]).strip()
+                        if not raw_c:
+                            continue
+                        cnt_c = int(r_lbl[1] or 0)
+                        mx_c = float(r_lbl[2])
+                        my_c = float(r_lbl[3])
+                        if all_numeric_ids:
+                            emp = empirical_terms.get(raw_c)
+                            pretty_c = f"#{raw_c} · {emp}" if emp else f"Cluster #{raw_c}"
+                        else:
+                            pretty_c = raw_c.replace("_", " ").strip()
+                        attrs_c: dict[str, object] = {"clusters_28": raw_c}
+                        if (
+                            has_ncvis
+                            and len(r_lbl) >= 6
+                            and r_lbl[4] is not None
+                            and r_lbl[5] is not None
+                        ):
+                            attrs_c["x_ncvis"] = round(float(r_lbl[4]), 4)
+                            attrs_c["y_ncvis"] = round(float(r_lbl[5]), 4)
+                        cluster_labels.append(
+                            {
+                                "id": f"topic_{raw_c}",
+                                "text": pretty_c,
+                                "x": round(mx_c, 4),
+                                "y": round(my_c, 4),
+                                "priority": float(cnt_c),
+                                "kind": "cluster",
+                                "zoomRange": [0.35, 6.5],
+                                "attributes": attrs_c,
+                            }
+                        )
+                    try:
+                        labels_cache_json.write_text(
+                            _json.dumps(cluster_labels, ensure_ascii=False), encoding="utf-8"
+                        )
+                    except Exception:
+                        pass
+                finally:
+                    con_lbl.close()
 
         return (
             nodes_pq,

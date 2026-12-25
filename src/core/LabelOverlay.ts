@@ -255,7 +255,7 @@ export function cullScreenSpaceLabels(params: ScreenSpaceLabelCullParams): Culle
     const availW = cssW - 2 * VIEWPORT_MARGIN_PX;
     const availH = cssH - 2 * VIEWPORT_MARGIN_PX;
     const pillCapW = Math.min(MAX_PILL_WIDTH_PX, availW);
-    const pillH = Math.min(availH, Math.max(18, Math.ceil(fontSizePx * 1.82 + 2)));
+    const pillH = Math.min(availH, Math.max(20, Math.ceil(fontSizePx * 1.92 + 2)));
     if (pillCapW < 24 || pillH < 16) return [];
 
     const accepted: CulledLabelPill[] = [];
@@ -795,7 +795,7 @@ export class LabelOverlay {
                 'position:absolute;box-sizing:border-box;display:none;align-items:center;gap:5px;' +
                 'border-radius:999px;pointer-events:none;white-space:nowrap;overflow:hidden;' +
                 'font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;' +
-                'letter-spacing:0.01em;line-height:1;';
+                'letter-spacing:0.01em;line-height:1.28;';
 
             const swatch = document.createElement('span');
             swatch.style.cssText =
@@ -803,7 +803,8 @@ export class LabelOverlay {
 
             const label = document.createElement('span');
             label.style.cssText =
-                'display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;';
+                'display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
+                'min-width:0;line-height:1.28;padding-bottom:1px;';
 
             root.appendChild(swatch);
             root.appendChild(label);

@@ -928,6 +928,7 @@ def _(
         network.widget.set_viewport(x=cx, y=cy, zoom=target_zoom)
 
     def _on_reset(_: object) -> None:
+        network.widget.clear_selection()
         network.widget.fit_view()
 
     search_box = mo.ui.text(
