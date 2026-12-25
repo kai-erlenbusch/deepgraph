@@ -260,8 +260,13 @@ export class ViewerLayer implements DeepgraphPlot {
             this.filterResources.clearSingleSlotMask(slot);
         };
 
-        this.tileStore.onSlotMaskUploaded = (slot, slices) => {
-            this.filterResources.writeSlotMaskSlices(slot, slices);
+        this.tileStore.onSlotMaskUploaded = (slot, userSlices, egoSlices) => {
+            if (userSlices !== undefined) {
+                this.filterResources.writeUserSlotMaskSlices(slot, userSlices);
+            }
+            if (egoSlices !== undefined) {
+                this.filterResources.writeEgoSlotMaskSlices(slot, egoSlices);
+            }
         };
 
         this.rendererWrapper.onCanvasClick = (cssX, cssY) => {
@@ -487,32 +492,34 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!session) return true;
 
         const rowId64 = parseOptionalRowId64(marker.rowIdBigInt ?? marker.rowId);
-        if (hasBitmask) {
-            const userMaskActive = this.filterResources.hasUserSlotBitmask;
-            if (!userMaskActive && this.hasActiveEgoIsolation) {
-                if (marker.kind === 'selected' || (marker.kind === 'neighbor' && marker.rawRowIdx < 0)) {
-                    // Selected hub & 1-hop neighbor targets are always part of the focused ego set
-                } else if (marker.rawRowIdx >= 0) {
-                    const tileKey = `${marker.tileZ}/${marker.tileX}/${marker.tileY}`;
-                    const slotIdx = this.tileStore.tileKeyToSlot.get(tileKey);
-                    if (slotIdx !== undefined && !this.filterResources.isSlotRowSelected(slotIdx, marker.rawRowIdx)) {
-                        return false;
-                    }
-                }
-            } else if (marker.rawRowIdx >= 0) {
+        if (this.filterResources.hasUserSlotBitmask) {
+            if (marker.rawRowIdx >= 0) {
                 const tileKey = `${marker.tileZ}/${marker.tileX}/${marker.tileY}`;
                 const slotIdx = this.tileStore.tileKeyToSlot.get(tileKey);
                 if (slotIdx !== undefined) {
-                    if (!this.filterResources.isSlotRowSelected(slotIdx, marker.rawRowIdx)) {
+                    if (!this.filterResources.isUserSlotRowSelected(slotIdx, marker.rawRowIdx)) {
                         return false;
                     }
-                } else {
-                    if (rowId64 === null || this.probedMarkerRowIdAllowed.get(rowId64) !== true) {
-                        return false;
-                    }
+                } else if (rowId64 === null || this.probedMarkerRowIdAllowed.get(rowId64) !== true) {
+                    return false;
                 }
-            } else {
-                if (rowId64 === null || this.probedMarkerRowIdAllowed.get(rowId64) !== true) {
+            } else if (rowId64 === null || this.probedMarkerRowIdAllowed.get(rowId64) !== true) {
+                return false;
+            }
+        }
+        if (this.hasActiveEgoIsolation && this.filterResources.hasEgoSlotBitmask) {
+            if (
+                marker.kind === 'selected' ||
+                (marker.kind === 'neighbor' && marker.rawRowIdx < 0)
+            ) {
+                // Selected hub & 1-hop neighbor targets are always part of the focused ego set
+            } else if (marker.rawRowIdx >= 0) {
+                const tileKey = `${marker.tileZ}/${marker.tileX}/${marker.tileY}`;
+                const slotIdx = this.tileStore.tileKeyToSlot.get(tileKey);
+                if (
+                    slotIdx !== undefined &&
+                    !this.filterResources.isEgoSlotRowSelected(slotIdx, marker.rawRowIdx)
+                ) {
                     return false;
                 }
             }
@@ -1186,7 +1193,6 @@ export class ViewerLayer implements DeepgraphPlot {
     private async applyEgoFocusIsolation(egoIds: BigUint64Array | null): Promise<void> {
         if (this.destroyed) return;
         const egoSeq = ++this.egoFocusSeq;
-        const maskSeq = ++this.pointMaskApplySeq;
         const active = egoIds !== null;
         this.hasActiveEgoIsolation = active;
         this.filterResources.egoFocusUnselectedOpacity = active
@@ -1195,8 +1201,8 @@ export class ViewerLayer implements DeepgraphPlot {
         this.edgeOverlay.egoFocusStaticOpacityMul = active ? this.focusUnselectedOpacity : 1.0;
 
         if (!this.session) {
-            if (!active && !this.filterResources.hasUserSlotBitmask) {
-                this.filterResources.clearSlotBitmasks();
+            if (!active) {
+                this.filterResources.clearEgoSlotBitmasks();
             }
             this.renderLoop.markDirty();
             return;
@@ -1204,32 +1210,30 @@ export class ViewerLayer implements DeepgraphPlot {
 
         if (active) {
             this.enableRowIdIndex = true;
+        } else {
+            this.filterResources.clearEgoSlotBitmasks();
         }
 
         try {
             const { masks: maskMap, hasEffectiveMask } =
                 await this.session.setEgoRowIdFilter(egoIds);
-            if (
-                this.destroyed ||
-                egoSeq !== this.egoFocusSeq ||
-                maskSeq !== this.pointMaskApplySeq
-            ) {
+            if (this.destroyed || egoSeq !== this.egoFocusSeq) {
                 return;
             }
             if (hasEffectiveMask) {
-                this.filterResources.enableSlotBitmasks();
+                this.filterResources.enableEgoSlotBitmasks();
                 for (let slotIdx = 0; slotIdx < this.tileStore.maxSlots; slotIdx++) {
                     const slotObj = this.tileStore.slots[slotIdx];
                     if (!slotObj) continue;
                     const slices = maskMap.get(slotObj.key);
                     if (slices) {
-                        this.filterResources.writeSlotMaskSlices(slotIdx, slices);
+                        this.filterResources.writeEgoSlotMaskSlices(slotIdx, slices);
                     } else {
-                        this.filterResources.clearSingleSlotMask(slotIdx);
+                        this.filterResources.clearSingleEgoSlotMask(slotIdx);
                     }
                 }
             } else {
-                this.filterResources.clearSlotBitmasks();
+                this.filterResources.clearEgoSlotBitmasks();
             }
             this.renderLoop.markDirty();
         } catch {
@@ -1816,8 +1820,7 @@ export class ViewerLayer implements DeepgraphPlot {
             const { current: projCtx, previous: prevProjCtx } = this.buildProjectionContexts(
                 this.session
             );
-            const allowDimmedFocusHop =
-                this.hasActiveEgoIsolation && !this.filterResources.hasUserSlotBitmask;
+            const allowDimmedFocusHop = this.hasActiveEgoIsolation;
             const winner = await this.pickingLayer.pick(
                 cssX,
                 cssY,
@@ -2127,6 +2130,7 @@ export class ViewerLayer implements DeepgraphPlot {
             this.filterResources.currentFilter = null;
         } else {
             const cloned = cloneFilter(filter);
+            const hasClauses = hasAnyFilterClause(cloned);
             if (
                 cloned?.unselectedOpacity !== undefined &&
                 Number.isFinite(cloned.unselectedOpacity)
@@ -2135,8 +2139,10 @@ export class ViewerLayer implements DeepgraphPlot {
                     0,
                     Math.min(1, cloned.unselectedOpacity)
                 );
+            } else if (hasClauses) {
+                this.filterResources.baseUnselectedOpacity = 0;
             }
-            this.filterResources.currentFilter = hasAnyFilterClause(cloned) ? cloned : null;
+            this.filterResources.currentFilter = hasClauses ? cloned : null;
         }
         this.filterResources.bumpNonGeoFilterRevision();
         this.syncFilterExtraColumns();
@@ -2152,35 +2158,16 @@ export class ViewerLayer implements DeepgraphPlot {
     ): Promise<void> {
         if (this.destroyed) return;
         const seq = ++this.rowIdFilterSeq;
-        const maskSeq = ++this.pointMaskApplySeq;
 
         if (ids === null) {
             this.isRowIdFilterInFlight = false;
             this.activeRowIdFilterSeq = seq;
-            this.filterResources.hasUserSlotBitmask = false;
+            this.filterResources.clearUserSlotBitmasks();
             this.probedMarkerRowIdAllowed.clear();
             this.edgeOverlay.clearRowIdMasks(seq);
             if (this.session) {
-                const { masks: maskMap, hasEffectiveMask } =
-                    await this.session.setRowIdFilter(null);
-                if (this.destroyed || maskSeq !== this.pointMaskApplySeq) return;
-                if (hasEffectiveMask) {
-                    this.filterResources.enableSlotBitmasks();
-                    for (let slotIdx = 0; slotIdx < this.tileStore.maxSlots; slotIdx++) {
-                        const slotObj = this.tileStore.slots[slotIdx];
-                        if (!slotObj) continue;
-                        const slices = maskMap.get(slotObj.key);
-                        if (slices) {
-                            this.filterResources.writeSlotMaskSlices(slotIdx, slices);
-                        } else {
-                            this.filterResources.clearSingleSlotMask(slotIdx);
-                        }
-                    }
-                } else {
-                    this.filterResources.clearSlotBitmasks();
-                }
-            } else if (!this.hasActiveEgoIsolation) {
-                this.filterResources.clearSlotBitmasks();
+                await this.session.setRowIdFilter(null);
+                if (this.destroyed || seq !== this.rowIdFilterSeq) return;
             }
             this.renderLoop.markDirty();
             return;
@@ -2189,10 +2176,9 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!this.session) {
             this.isRowIdFilterInFlight = false;
             this.activeRowIdFilterSeq = seq;
-            this.filterResources.hasUserSlotBitmask = true;
             this.probedMarkerRowIdAllowed.clear();
             this.edgeOverlay.setActiveRowIdFilterSeq(seq);
-            this.filterResources.enableSlotBitmasks();
+            this.filterResources.enableUserSlotBitmasks();
             this.renderLoop.markDirty();
             return;
         }
@@ -2214,21 +2200,18 @@ export class ViewerLayer implements DeepgraphPlot {
 
             this.isRowIdFilterInFlight = false;
             this.activeRowIdFilterSeq = seq;
-            this.filterResources.hasUserSlotBitmask = true;
             this.edgeOverlay.setActiveRowIdFilterSeq(seq);
             this.applyCombinedProbeResponse(seq, probeReq, probeMatches, true);
 
-            if (maskSeq === this.pointMaskApplySeq) {
-                this.filterResources.enableSlotBitmasks();
-                for (let slotIdx = 0; slotIdx < this.tileStore.maxSlots; slotIdx++) {
-                    const slotObj = this.tileStore.slots[slotIdx];
-                    if (!slotObj) continue;
-                    const slices = maskMap.get(slotObj.key);
-                    if (slices) {
-                        this.filterResources.writeSlotMaskSlices(slotIdx, slices);
-                    } else {
-                        this.filterResources.clearSingleSlotMask(slotIdx);
-                    }
+            this.filterResources.enableUserSlotBitmasks();
+            for (let slotIdx = 0; slotIdx < this.tileStore.maxSlots; slotIdx++) {
+                const slotObj = this.tileStore.slots[slotIdx];
+                if (!slotObj) continue;
+                const slices = maskMap.get(slotObj.key);
+                if (slices) {
+                    this.filterResources.writeUserSlotMaskSlices(slotIdx, slices);
+                } else {
+                    this.filterResources.clearSingleUserSlotMask(slotIdx);
                 }
             }
 

@@ -826,7 +826,7 @@ fn vs_main(in: VSIn) -> VSOut {
         let edgeSelected = select(srcOk && dstOk, srcOk || dstOk, modeCode == 3u);
 
         if (!edgeSelected) {
-            let unselAlpha = select(0.0, filterU.styleParams.x, allowUnselectedDim);
+            let unselAlpha = select(0.0, filterU.styleParams.y, allowUnselectedDim);
             if (unselAlpha <= 0.001) {
                 return cull_vertex();
             }

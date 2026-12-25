@@ -37,43 +37,6 @@ let activeFilterU64: BigUint64Array | null = null;
 let hasActiveEgoFilter = false;
 let egoFilterU64: BigUint64Array | null = null;
 
-function resolveEffectivePointFilter(): {
-    hasFilter: boolean;
-    u32: Uint32Array | null;
-    u64: BigUint64Array | null;
-} {
-    if (!hasActiveEgoFilter) {
-        return {
-            hasFilter: hasActiveRowIdFilter,
-            u32: activeFilterU32,
-            u64: activeFilterU64,
-        };
-    }
-    const ego = egoFilterU64 ?? new BigUint64Array(0);
-    if (!hasActiveRowIdFilter) {
-        return {
-            hasFilter: true,
-            u32: null,
-            u64: ego,
-        };
-    }
-    const matches = testProbeRowIdsInFilter(ego, activeFilterU32, activeFilterU64);
-    let keep = 0;
-    for (let i = 0; i < matches.length; i++) {
-        if (matches[i]) keep++;
-    }
-    const intersected = new BigUint64Array(keep);
-    let dst = 0;
-    for (let i = 0; i < matches.length; i++) {
-        if (matches[i]) intersected[dst++] = ego[i];
-    }
-    return {
-        hasFilter: true,
-        u32: null,
-        u64: intersected,
-    };
-}
-
 function computeRetainedIndexBytes(): number {
     let total = 0;
     for (const entry of cachedTileRowIndex.values()) {
@@ -177,14 +140,17 @@ if (isWorkerScope) {
                     transfers.push(probeMaskBuffer);
                 }
 
-                const eff = resolveEffectivePointFilter();
-                if (eff.hasFilter) {
+                if (hasActiveRowIdFilter) {
                     for (const [tileKey, idxEntry] of cachedTileRowIndex.entries()) {
-                        const slices = compileSlotBitmaskSlices(idxEntry, eff.u32, eff.u64);
+                        const slices = compileSlotBitmaskSlices(
+                            idxEntry,
+                            activeFilterU32,
+                            activeFilterU64
+                        );
                         masks.push({ key: tileKey, slices });
                         for (const s of slices) transfers.push(s);
                     }
-                } else if (!retainRowIdsEnabled) {
+                } else if (!hasActiveEgoFilter && !retainRowIdsEnabled) {
                     cachedTileRowIndex.clear();
                 }
 
@@ -194,7 +160,8 @@ if (isWorkerScope) {
                         action: 'set_rowid_filter',
                         masks,
                         probeMaskBuffer,
-                        hasEffectiveMask: eff.hasFilter,
+                        hasEffectiveMask: hasActiveRowIdFilter,
+                        hasAnyActiveFilter: hasActiveRowIdFilter || hasActiveEgoFilter,
                         retainedIndexBytes: computeRetainedIndexBytes(),
                     },
                     { transfer: transfers } as any
@@ -222,14 +189,14 @@ if (isWorkerScope) {
 
                 const masks: { key: string; slices: ArrayBuffer[] }[] = [];
                 const transfers: ArrayBuffer[] = [];
-                const eff = resolveEffectivePointFilter();
-                if (eff.hasFilter) {
+                if (hasActiveEgoFilter) {
+                    const egoArr = egoFilterU64 ?? new BigUint64Array(0);
                     for (const [tileKey, idxEntry] of cachedTileRowIndex.entries()) {
-                        const slices = compileSlotBitmaskSlices(idxEntry, eff.u32, eff.u64);
+                        const slices = compileSlotBitmaskSlices(idxEntry, null, egoArr);
                         masks.push({ key: tileKey, slices });
                         for (const s of slices) transfers.push(s);
                     }
-                } else if (!retainRowIdsEnabled) {
+                } else if (!hasActiveRowIdFilter && !retainRowIdsEnabled) {
                     cachedTileRowIndex.clear();
                 }
 
@@ -238,7 +205,8 @@ if (isWorkerScope) {
                         id: data.id,
                         action: 'set_ego_rowid_filter',
                         masks,
-                        hasEffectiveMask: eff.hasFilter,
+                        hasEffectiveMask: hasActiveEgoFilter,
+                        hasAnyActiveFilter: hasActiveRowIdFilter || hasActiveEgoFilter,
                         retainedIndexBytes: computeRetainedIndexBytes(),
                     },
                     { transfer: transfers } as any
@@ -390,10 +358,17 @@ if (isWorkerScope) {
                         cachedTileRowIndex.set(key, idxEntry);
                     }
                 }
-                const effIdx = resolveEffectivePointFilter();
                 const slices =
-                    idxEntry && effIdx.hasFilter
-                        ? compileSlotBitmaskSlices(idxEntry, effIdx.u32, effIdx.u64)
+                    idxEntry && hasActiveRowIdFilter
+                        ? compileSlotBitmaskSlices(idxEntry, activeFilterU32, activeFilterU64)
+                        : [];
+                const egoSlices =
+                    idxEntry && hasActiveEgoFilter
+                        ? compileSlotBitmaskSlices(
+                              idxEntry,
+                              null,
+                              egoFilterU64 ?? new BigUint64Array(0)
+                          )
                         : [];
                 self.postMessage(
                     {
@@ -401,9 +376,10 @@ if (isWorkerScope) {
                         action: 'index_tile_rowids',
                         key,
                         slices,
+                        egoSlices,
                         rowIndexBytes: idxEntry?.byteLength ?? 0,
                     },
-                    { transfer: slices } as any
+                    { transfer: [...slices, ...egoSlices] } as any
                 );
             } catch (error: any) {
                 self.postMessage({
@@ -527,20 +503,35 @@ if (isWorkerScope) {
             );
 
             let rowMaskSlices: ArrayBuffer[] | undefined;
+            let egoRowMaskSlices: ArrayBuffer[] | undefined;
             let rowIndexBytes = 0;
-            const effDecode = resolveEffectivePointFilter();
-            if (retainRowIdsEnabled || effDecode.hasFilter || data.retainRowIds) {
+            if (
+                retainRowIdsEnabled ||
+                hasActiveRowIdFilter ||
+                hasActiveEgoFilter ||
+                data.retainRowIds
+            ) {
                 const idxEntry = extractTileRowIndexFromTables(tables);
                 if (idxEntry) {
                     cachedTileRowIndex.set(key, idxEntry);
                     rowIndexBytes = idxEntry.byteLength;
-                    if (effDecode.hasFilter) {
+                    if (hasActiveRowIdFilter) {
                         rowMaskSlices = compileSlotBitmaskSlices(
                             idxEntry,
-                            effDecode.u32,
-                            effDecode.u64
+                            activeFilterU32,
+                            activeFilterU64
                         );
                         for (const s of rowMaskSlices) {
+                            extracted.transferables.push(s);
+                        }
+                    }
+                    if (hasActiveEgoFilter) {
+                        egoRowMaskSlices = compileSlotBitmaskSlices(
+                            idxEntry,
+                            null,
+                            egoFilterU64 ?? new BigUint64Array(0)
+                        );
+                        for (const s of egoRowMaskSlices) {
                             extracted.transferables.push(s);
                         }
                     }
@@ -558,6 +549,7 @@ if (isWorkerScope) {
                     wasWarm,
                     dictionaries: extracted.dictionaries,
                     rowMaskSlices,
+                    egoRowMaskSlices,
                     rowIndexBytes,
                 },
                 { transfer: extracted.transferables }

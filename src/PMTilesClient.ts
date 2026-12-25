@@ -123,6 +123,7 @@ export interface TileData {
     needsUpdate?: boolean;
     uploadedToGpu?: boolean;
     rowMaskSlices?: ArrayBuffer[];
+    egoRowMaskSlices?: ArrayBuffer[];
 }
 
 export interface SchemaField {
@@ -526,6 +527,10 @@ export class PMTilesClient {
                                         const t = this.activeTiles.get(key);
                                         if (t) t.rowMaskSlices = res.slices;
                                     }
+                                    if (Array.isArray(res.egoSlices) && res.egoSlices.length > 0) {
+                                        const t = this.activeTiles.get(key);
+                                        if (t) t.egoRowMaskSlices = res.egoSlices;
+                                    }
                                 } else {
                                     this.notifyWorkersDropTile(key);
                                 }
@@ -567,15 +572,15 @@ export class PMTilesClient {
             for (const tile of this.activeTiles.values()) {
                 delete tile.rowMaskSlices;
             }
-            let hasEffectiveMask = false;
-            const clearResponses = await Promise.all(
+            let hasAnyActiveFilter = false;
+            await Promise.all(
                 this.allWorkers.map(
                     (worker) =>
                         new Promise<{ key: string; slices: ArrayBuffer[] }[]>((resolve, reject) => {
                             const id = `rowfilt_${++this.nextReqId}`;
                             this.workerRpcResolvers.set(id, {
                                 resolve: (res) => {
-                                    if (res?.hasEffectiveMask) hasEffectiveMask = true;
+                                    if (res?.hasAnyActiveFilter) hasAnyActiveFilter = true;
                                     resolve(res?.masks ?? []);
                                 },
                                 reject,
@@ -589,23 +594,13 @@ export class PMTilesClient {
                 )
             );
             if (this.destroyed || myGen !== this.rowIdFilterGen) {
-                return { masks: result, probeMatches: null, hasEffectiveMask };
+                return { masks: result, probeMatches: null, hasEffectiveMask: false };
             }
-            if (hasEffectiveMask) {
-                for (const masks of clearResponses) {
-                    for (const m of masks) {
-                        result.set(m.key, m.slices);
-                        const tile = this.activeTiles.get(m.key);
-                        if (tile && !tile.uploadedToGpu) {
-                            tile.rowMaskSlices = m.slices;
-                        }
-                    }
-                }
-            } else if (!this.retainRowIds) {
+            if (!hasAnyActiveFilter && !this.retainRowIds) {
                 this.indexedTileKeys.clear();
                 this.tileRowIndexBytes.clear();
             }
-            return { masks: result, probeMatches: null, hasEffectiveMask };
+            return { masks: result, probeMatches: null, hasEffectiveMask: false };
         }
 
         // Pack into raw Uint32Array or BigUint64Array WITHOUT main-thread .sort() —
@@ -738,17 +733,17 @@ export class PMTilesClient {
 
         if (egoIds === null) {
             for (const tile of this.activeTiles.values()) {
-                delete tile.rowMaskSlices;
+                delete tile.egoRowMaskSlices;
             }
-            let hasEffectiveMask = false;
-            const clearResponses = await Promise.all(
+            let hasAnyActiveFilter = false;
+            await Promise.all(
                 this.allWorkers.map(
                     (worker) =>
                         new Promise<{ key: string; slices: ArrayBuffer[] }[]>((resolve, reject) => {
                             const id = `egofilt_${++this.nextReqId}`;
                             this.workerRpcResolvers.set(id, {
                                 resolve: (res) => {
-                                    if (res?.hasEffectiveMask) hasEffectiveMask = true;
+                                    if (res?.hasAnyActiveFilter) hasAnyActiveFilter = true;
                                     resolve(res?.masks ?? []);
                                 },
                                 reject,
@@ -762,23 +757,13 @@ export class PMTilesClient {
                 )
             );
             if (this.destroyed || myGen !== this.rowIdFilterGen) {
-                return { masks: result, hasEffectiveMask };
+                return { masks: result, hasEffectiveMask: false };
             }
-            if (hasEffectiveMask) {
-                for (const masks of clearResponses) {
-                    for (const m of masks) {
-                        result.set(m.key, m.slices);
-                        const tile = this.activeTiles.get(m.key);
-                        if (tile && !tile.uploadedToGpu) {
-                            tile.rowMaskSlices = m.slices;
-                        }
-                    }
-                }
-            } else if (!this.retainRowIds && !this.hasActiveRowIdFilter) {
+            if (!hasAnyActiveFilter && !this.retainRowIds && !this.hasActiveRowIdFilter) {
                 this.indexedTileKeys.clear();
                 this.tileRowIndexBytes.clear();
             }
-            return { masks: result, hasEffectiveMask };
+            return { masks: result, hasEffectiveMask: false };
         }
 
         this.setRetainRowIds(true);
@@ -818,7 +803,7 @@ export class PMTilesClient {
                 result.set(m.key, m.slices);
                 const tile = this.activeTiles.get(m.key);
                 if (tile && !tile.uploadedToGpu) {
-                    tile.rowMaskSlices = m.slices;
+                    tile.egoRowMaskSlices = m.slices;
                 }
             }
         }
@@ -1003,6 +988,7 @@ export class PMTilesClient {
             tile.columns = {};
         }
         delete tile.rowMaskSlices;
+        delete tile.egoRowMaskSlices;
         tile.uploadedToGpu = true;
     }
 
@@ -1604,6 +1590,9 @@ export class PMTilesClient {
                     uploadedToGpu: false,
                     ...(Array.isArray(data.rowMaskSlices) && data.rowMaskSlices.length > 0
                         ? { rowMaskSlices: data.rowMaskSlices }
+                        : {}),
+                    ...(Array.isArray(data.egoRowMaskSlices) && data.egoRowMaskSlices.length > 0
+                        ? { egoRowMaskSlices: data.egoRowMaskSlices }
                         : {}),
                 };
                 req.resolve(tileData);

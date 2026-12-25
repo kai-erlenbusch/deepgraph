@@ -1173,4 +1173,358 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
         expect(pageErrors).toEqual([]);
         expect(consoleErrors).toEqual([]);
     });
+
+    test('Commit 1: hidden points and edges stay 0% hidden during ego click focus while faded search matches hop cleanly', async ({
+        page,
+    }) => {
+        test.setTimeout(90000);
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+
+        // Two communities ('alpha', 'beta'):
+        // - Row 10: alpha Hub A at (-55, 0) connected to Row 11 at (-55, 45)
+        // - Row 12: alpha Hub B at (0, 0) connected to Row 13 at (0, 45)
+        // - Row 20: beta node at (55, 0) connected to Row 21 at (55, 45)
+        const archiveB64 = buildSingleTileArchiveB64(
+            [
+                { id: 10n, x: -55, y: 0, catIdx: 0, deg: 90, epochVal: 1, name: 'Alpha Hub A' },
+                { id: 11n, x: -55, y: 45, catIdx: 0, deg: 60, epochVal: 2, name: 'Alpha Nbr A' },
+                { id: 12n, x: 0, y: 0, catIdx: 0, deg: 90, epochVal: 3, name: 'Alpha Hub B' },
+                { id: 13n, x: 0, y: 45, catIdx: 0, deg: 60, epochVal: 4, name: 'Alpha Nbr B' },
+                { id: 20n, x: 55, y: 0, catIdx: 1, deg: 90, epochVal: 5, name: 'Beta Node 1' },
+                { id: 21n, x: 55, y: 45, catIdx: 1, deg: 90, epochVal: 6, name: 'Beta Node 2' },
+            ],
+            ['alpha', 'beta']
+        );
+
+        await page.route('**/__commit1_filter_focus.html', (route) =>
+            route.fulfill({
+                status: 200,
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><html><body style="margin:0;background:#000">
+                    <div id="stage" style="width:640px;height:420px;"></div>
+                </body></html>`,
+            })
+        );
+        await page.goto('/__commit1_filter_focus.html');
+
+        const res = await page.evaluate(
+            async ({ pref, b64 }) => {
+                const { installGpuStatsInstrumentation, getGpuStats } = await import(
+                    '/tests/helpers/gpuStats.ts'
+                );
+                installGpuStatsInstrumentation();
+                const { Deepgraph } = await import('/src/index.ts');
+                const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+                const { projectDataToWorld64 } = await import('/src/core/FilterGpuResources.ts');
+
+                const bin = atob(b64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const source = {
+                    key: 'commit1-filter-focus',
+                    async getBytes(offset: number, length: number) {
+                        const s = Math.max(0, Math.min(bytes.byteLength, offset));
+                        const e = Math.max(s, Math.min(bytes.byteLength, s + length));
+                        return { data: bytes.slice(s, e).buffer };
+                    },
+                };
+
+                const stage = document.getElementById('stage')!;
+                let clickedId: number | null = null;
+                const staticEdges = [
+                    {
+                        sourceRowId: 10,
+                        targetRowId: 11,
+                        source: { x: -55, y: 0 },
+                        target: { x: -55, y: 45 },
+                        sourceAttributes: { group_cat: 'alpha' },
+                        targetAttributes: { group_cat: 'alpha' },
+                        colorHex: 0x38bdf8,
+                        directed: false,
+                        curvature: 0,
+                    },
+                    {
+                        sourceRowId: 12,
+                        targetRowId: 13,
+                        source: { x: 0, y: 0 },
+                        target: { x: 0, y: 45 },
+                        sourceAttributes: { group_cat: 'alpha' },
+                        targetAttributes: { group_cat: 'alpha' },
+                        colorHex: 0x38bdf8,
+                        directed: false,
+                        curvature: 0,
+                    },
+                    {
+                        sourceRowId: 20,
+                        targetRowId: 21,
+                        source: { x: 55, y: 0 },
+                        target: { x: 55, y: 45 },
+                        sourceAttributes: { group_cat: 'beta' },
+                        targetAttributes: { group_cat: 'beta' },
+                        colorHex: 0xff4466,
+                        directed: false,
+                        curvature: 0,
+                    },
+                ];
+
+                const plot = await Deepgraph.create(stage, {
+                    url: source,
+                    powerPreference: pref,
+                    egoFocusMode: 'isolate',
+                    focusUnselectedOpacity: 0.12,
+                    encoding: {
+                        color: { field: 'group_cat' },
+                        size: { field: 'deg', domain: [0, 100], range: [12.0, 16.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#000000',
+                    },
+                    edges: staticEdges,
+                    edgeStyle: {
+                        layer: 'below',
+                        colorMode: 'uniform',
+                        width: 4.0,
+                        opacity: 1.0,
+                        curvature: 0,
+                        directed: false,
+                    },
+                    pinnedEdgeStyle: {
+                        layer: 'below',
+                        colorMode: 'uniform',
+                        width: 3.0,
+                        opacity: 0.95,
+                        curvature: 0,
+                        directed: false,
+                    },
+                    resolveEdges: async (hit) => {
+                        if (hit.rowId === 10) return [staticEdges[0]];
+                        if (hit.rowId === 12) return [staticEdges[1]];
+                        if (hit.rowId === 20) return [staticEdges[2]];
+                        return [];
+                    },
+                });
+                plot.on('click', (h) => {
+                    clickedId = h ? h.rowId : null;
+                });
+
+                const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+                const settle = async () => {
+                    const dl = performance.now() + 5000;
+                    while (performance.now() < dl) {
+                        const tm = diag.getTileManager();
+                        const shown = diag.tileStore.slots.filter(
+                            (s: any) => s?.visible && s.activeRows > 0
+                        );
+                        if (
+                            shown.length > 0 &&
+                            shown.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+                            tm.loadingTiles.size === 0
+                        ) {
+                            break;
+                        }
+                        await new Promise((r) => setTimeout(r, 25));
+                    }
+                    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                };
+                await settle();
+
+                const canvas = stage.querySelector('canvas')!;
+                const toCss = (dx: number, dy: number) => {
+                    const { current } = (plot as any).buildProjectionContexts((plot as any).session);
+                    const cam = (plot as any).rendererWrapper.camera;
+                    const cl = cam.position.x + cam.left / cam.zoom;
+                    const cr = cam.position.x + cam.right / cam.zoom;
+                    const cb = cam.position.y + cam.bottom / cam.zoom;
+                    const ct = cam.position.y + cam.top / cam.zoom;
+                    const w = projectDataToWorld64(dx, dy, current);
+                    const rect = canvas.getBoundingClientRect();
+                    return {
+                        x: ((w.worldX - cl) / (cr - cl)) * rect.width,
+                        y: ((ct - w.worldY) / (ct - cb)) * rect.height,
+                    };
+                };
+                const readImg = async () => {
+                    const resp = await fetch(canvas.toDataURL('image/png'));
+                    const bmp = await createImageBitmap(await resp.blob());
+                    const oc = new OffscreenCanvas(bmp.width, bmp.height);
+                    const ctx = oc.getContext('2d')!;
+                    ctx.drawImage(bmp, 0, 0);
+                    bmp.close();
+                    return ctx.getImageData(0, 0, oc.width, oc.height);
+                };
+                const sampleRgb = (img: ImageData, pt: { x: number; y: number }) => {
+                    const rect = canvas.getBoundingClientRect();
+                    const px = Math.max(
+                        0,
+                        Math.min(img.width - 1, Math.round((pt.x / rect.width) * img.width))
+                    );
+                    const py = Math.max(
+                        0,
+                        Math.min(img.height - 1, Math.round((pt.y / rect.height) * img.height))
+                    );
+                    const idx = (py * img.width + px) * 4;
+                    return [img.data[idx], img.data[idx + 1], img.data[idx + 2]];
+                };
+                const diffPixels = (a: ImageData, b: ImageData) => {
+                    let diffs = 0;
+                    for (let i = 0; i < a.data.length; i += 4) {
+                        if (
+                            a.data[i] !== b.data[i] ||
+                            a.data[i + 1] !== b.data[i + 1] ||
+                            a.data[i + 2] !== b.data[i + 2]
+                        ) {
+                            diffs++;
+                        }
+                    }
+                    return diffs;
+                };
+                const clickAt = async (pt: { x: number; y: number }) => {
+                    const rect = canvas.getBoundingClientRect();
+                    for (const type of ['pointerdown', 'pointerup'] as const) {
+                        canvas.dispatchEvent(
+                            new PointerEvent(type, {
+                                pointerId: 1,
+                                button: 0,
+                                buttons: type === 'pointerdown' ? 1 : 0,
+                                clientX: rect.left + pt.x,
+                                clientY: rect.top + pt.y,
+                                bubbles: true,
+                            })
+                        );
+                    }
+                };
+
+                const pHubA = toCss(-55, 0);
+                const pHubB = toCss(0, 0);
+                const pBetaNode = toCss(55, 0);
+                const pBetaEdgeMid = toCss(55, 22.5);
+
+                // 1. Category filter ('alpha', default 0% unselectedOpacity) -> click Hub A -> clear
+                plot.setFilter({ categories: { group_cat: ['alpha'] } });
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const catPreClick = await readImg();
+
+                clickedId = null;
+                await clickAt(pHubA);
+                const dl1 = performance.now() + 3000;
+                while (
+                    (clickedId !== 10 || !diag.filterResources.hasEgoSlotBitmask) &&
+                    performance.now() < dl1
+                ) {
+                    await new Promise((r) => setTimeout(r, 15));
+                }
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const catDuringClick = await readImg();
+                const catBetaNodeRgb = sampleRgb(catDuringClick, pBetaNode);
+                const catBetaEdgeRgb = sampleRgb(catDuringClick, pBetaEdgeMid);
+                const catHubAFocusedMax = Math.max(...sampleRgb(catDuringClick, pHubA));
+                const catHubBFadedMax = Math.max(...sampleRgb(catDuringClick, pHubB));
+
+                // Clicking hidden Beta node MUST miss (clearing focus rather than picking hidden row 20)!
+                plot.clearSelection();
+                while (diag.filterResources.hasEgoSlotBitmask) {
+                    await new Promise((r) => setTimeout(r, 10));
+                }
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const catPostClear = await readImg();
+                const catPreVsPostDiffs = diffPixels(catPreClick, catPostClear);
+                plot.setFilter(null);
+
+                // 2. `setFilteredRowIds([10, 11, 12, 13])` -> click Hub A -> click faded Hub B (1-click hop!) -> clear
+                await plot.setFilteredRowIds([10, 11, 12, 13]);
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const rowPreClick = await readImg();
+                const rowHubBPreMax = Math.max(...sampleRgb(rowPreClick, pHubB));
+
+                clickedId = null;
+                await clickAt(pHubA);
+                const dl2 = performance.now() + 3000;
+                while (
+                    (clickedId !== 10 || !diag.filterResources.hasEgoSlotBitmask) &&
+                    performance.now() < dl2
+                ) {
+                    await new Promise((r) => setTimeout(r, 15));
+                }
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const rowDuringHubA = await readImg();
+                const rowBetaNodeRgb = sampleRgb(rowDuringHubA, pBetaNode);
+                const rowBetaEdgeRgb = sampleRgb(rowDuringHubA, pBetaEdgeMid);
+                const rowHubBFadedMax = Math.max(...sampleRgb(rowDuringHubA, pHubB));
+
+                // Now 1-click hop directly onto faded search match Hub B (row 12)!
+                await clickAt(pHubB);
+                const dl3 = performance.now() + 3000;
+                while (clickedId !== 12 && performance.now() < dl3) {
+                    await new Promise((r) => setTimeout(r, 15));
+                }
+                await new Promise((r) => setTimeout(r, 40));
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const rowAfterHopToB = await readImg();
+                const rowHubBAfterHopMax = Math.max(...sampleRgb(rowAfterHopToB, pHubB));
+                const rowHubAAfterHopMax = Math.max(...sampleRgb(rowAfterHopToB, pHubA));
+                const rowBetaAfterHopRgb = sampleRgb(rowAfterHopToB, pBetaNode);
+
+                plot.clearSelection();
+                while (diag.filterResources.hasEgoSlotBitmask) {
+                    await new Promise((r) => setTimeout(r, 10));
+                }
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const rowPostClear = await readImg();
+                const rowPreVsPostDiffs = diffPixels(rowPreClick, rowPostClear);
+
+                plot.destroy();
+                return {
+                    catBetaNodeRgb,
+                    catBetaEdgeRgb,
+                    catHubAFocusedMax,
+                    catHubBFadedMax,
+                    catPreVsPostDiffs,
+                    rowHubBPreMax,
+                    rowBetaNodeRgb,
+                    rowBetaEdgeRgb,
+                    rowHubBFadedMax,
+                    hoppedId: clickedId,
+                    rowHubBAfterHopMax,
+                    rowHubAAfterHopMax,
+                    rowBetaAfterHopRgb,
+                    rowPreVsPostDiffs,
+                    gpuStats: getGpuStats(),
+                };
+            },
+            { pref: expectedPowerPref, b64: archiveB64 }
+        );
+
+        console.log('[Commit 1 Filter + Focus Summary]', JSON.stringify(res));
+        // Category filter: Beta node & edge stay 100% black ([0,0,0]); Alpha Hub B fades (>0 and <25% of focused); clear matches pre-click identically!
+        expect(res.catBetaNodeRgb).toEqual([0, 0, 0]);
+        expect(res.catBetaEdgeRgb).toEqual([0, 0, 0]);
+        expect(res.catHubAFocusedMax).toBeGreaterThanOrEqual(160);
+        expect(res.catHubAFocusedMax).toBe(res.rowHubBPreMax);
+        expect(res.catHubBFadedMax).toBeGreaterThan(10);
+        expect(res.catHubBFadedMax).toBeLessThan(res.catHubAFocusedMax * 0.25);
+        expect(res.catPreVsPostDiffs).toBe(0);
+
+        // Row ID filter: Beta node & edge stay 100% black ([0,0,0]); Alpha Hub B fades and hops cleanly in 1 click!
+        expect(res.rowBetaNodeRgb).toEqual([0, 0, 0]);
+        expect(res.rowBetaEdgeRgb).toEqual([0, 0, 0]);
+        expect(res.rowHubBFadedMax).toBeGreaterThan(10);
+        expect(res.rowHubBFadedMax).toBeLessThan(res.rowHubBPreMax * 0.25);
+        expect(res.hoppedId).toBe(12);
+        expect(res.rowHubBAfterHopMax).toBe(res.rowHubBPreMax);
+        expect(res.rowHubAAfterHopMax).toBeGreaterThan(10);
+        expect(res.rowHubAAfterHopMax).toBeLessThan(res.rowHubBAfterHopMax * 0.25);
+        expect(res.rowBetaAfterHopRgb).toEqual([0, 0, 0]);
+        expect(res.rowPreVsPostDiffs).toBe(0);
+
+        expect(res.gpuStats.liveDevices).toBe(0);
+        expect(res.gpuStats.liveBuffers).toBe(0);
+        expect(res.gpuStats.liveBytes).toBe(0);
+        expect(pageErrors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+    });
 });

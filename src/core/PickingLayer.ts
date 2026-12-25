@@ -39,6 +39,7 @@ interface CachedPickBindGroup {
     prevYBuf: GPUBuffer;
     globalFilterBuf: GPUBuffer;
     maskBuf: GPUBuffer;
+    egoMaskBuf: GPUBuffer;
 }
 
 /**
@@ -239,7 +240,7 @@ struct PickSlotUniforms {
 @group(0) @binding(6) var<storage, read> prevXBuf: array<f32>;
 @group(0) @binding(7) var<storage, read> prevYBuf: array<f32>;
 @group(0) @binding(8) var<storage, read_write> slotBestHit: array<atomic<u32>>;
-${buildSharedFilterWGSL(9, 10)}
+${buildSharedFilterWGSL(9, 10, 11)}
 
 fn pcg_hash(v_in: u32) -> f32 {
     let state = v_in * 747796405u + 2891336453u;
@@ -423,7 +424,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (hasXBuf) { filtXVal = xBuf[i]; }
         var filtYVal = 0.0;
         if (hasYBuf) { filtYVal = yBuf[i]; }
-        if (!eval_global_filter_clauses(
+        if (!eval_user_filter_selected(
+            localIdx,
             relWorldX,
             fromTopY,
             globalX,
@@ -435,7 +437,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         )) {
             return;
         }
-        if (!eval_slot_mask_selected(localIdx)) {
+        if (!eval_ego_slot_mask_selected(localIdx)) {
             let allowDimmedSlotPick = (u.extraFlags & 16u) != 0u;
             if (!allowDimmedSlotPick || filterU.styleParams.x <= 1e-4) {
                 return;
@@ -554,7 +556,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-        // 1 dynamic uniform buffer (0) + 8 storage buffers (1..8) <= universal WebGPU baseline!
+        // 4 uniform buffers (0, 9, 10, 11; 3 dynamic <= 8) + 8 storage buffers (1..8) <= universal WebGPU baseline!
         this.bindGroupLayout = this.device.createBindGroupLayout({
             label: 'PickingLayer_ComputeBGL',
             entries: [
@@ -582,6 +584,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 },
                 {
                     binding: 10,
+                    visibility: GPUShaderStage.COMPUTE,
+                    buffer: {
+                        type: 'uniform',
+                        hasDynamicOffset: true,
+                        minBindingSize: SLOT_MASK_SLICE_BYTES,
+                    },
+                },
+                {
+                    binding: 11,
                     visibility: GPUShaderStage.COMPUTE,
                     buffer: {
                         type: 'uniform',
@@ -663,7 +674,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         prevXBuf: GPUBuffer,
         prevYBuf: GPUBuffer,
         globalFilterBuf: GPUBuffer,
-        maskBuf: GPUBuffer
+        maskBuf: GPUBuffer,
+        egoMaskBuf: GPUBuffer
     ): GPUBindGroup {
         const cached = this.slotBindGroups[slot];
         if (
@@ -676,7 +688,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             cached.prevXBuf === prevXBuf &&
             cached.prevYBuf === prevYBuf &&
             cached.globalFilterBuf === globalFilterBuf &&
-            cached.maskBuf === maskBuf
+            cached.maskBuf === maskBuf &&
+            cached.egoMaskBuf === egoMaskBuf
         ) {
             return cached.bindGroup;
         }
@@ -716,6 +729,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         size: SLOT_MASK_SLICE_BYTES,
                     },
                 },
+                {
+                    binding: 11,
+                    resource: {
+                        buffer: egoMaskBuf,
+                        offset: 0,
+                        size: SLOT_MASK_SLICE_BYTES,
+                    },
+                },
             ],
         });
 
@@ -730,6 +751,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             prevYBuf,
             globalFilterBuf,
             maskBuf,
+            egoMaskBuf,
         };
         return bindGroup;
     }
@@ -902,7 +924,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             yOrExtra2Field,
         ]);
         const globalFilterBuf = this.filterResources.globalFilterBuffer!;
-        const activeMaskBuf = this.filterResources.getActiveMaskBuffer()!;
+        const activeUserMaskBuf = this.filterResources.getActiveUserMaskBuffer()!;
+        const activeEgoMaskBuf = this.filterResources.getActiveEgoMaskBuffer()!;
 
         // Determine maximum chunk count across visible slots (1 for all standard <= 262,144-row tiles)
         let maxChunks = 1;
@@ -933,7 +956,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             const rowBaseOffset = chunkIdx * MAX_ROWS_PER_CHUNK;
             const dispatches: {
                 slot: number;
-                maskByteOffset: number;
+                userMaskByteOffset: number;
+                egoMaskByteOffset: number;
                 bindGroup: GPUBindGroup;
                 workgroups: number;
             }[] = [];
@@ -1130,11 +1154,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     prevXBuf,
                     prevYBuf,
                     globalFilterBuf,
-                    activeMaskBuf
+                    activeUserMaskBuf,
+                    activeEgoMaskBuf
                 );
                 dispatches.push({
                     slot: slotIdx,
-                    maskByteOffset: this.filterResources.getMaskDynamicOffset(slotIdx, chunkIdx),
+                    userMaskByteOffset: this.filterResources.getUserMaskDynamicOffset(
+                        slotIdx,
+                        chunkIdx
+                    ),
+                    egoMaskByteOffset: this.filterResources.getEgoMaskDynamicOffset(
+                        slotIdx,
+                        chunkIdx
+                    ),
                     bindGroup,
                     workgroups: Math.ceil(chunkRows / 256),
                 });
@@ -1168,7 +1200,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 const item = dispatches[i];
                 pass.setBindGroup(0, item.bindGroup, [
                     item.slot * SLOT_UNIFORM_STRIDE,
-                    item.maskByteOffset,
+                    item.userMaskByteOffset,
+                    item.egoMaskByteOffset,
                 ]);
                 pass.dispatchWorkgroups(item.workgroups);
             }

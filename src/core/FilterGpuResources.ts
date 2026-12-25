@@ -14,6 +14,7 @@ export const FILTER_FLAG_HAS_RECT = 4;
 export const FILTER_FLAG_HAS_LASSO = 8;
 export const FILTER_FLAG_HAS_CAT0 = 16;
 export const FILTER_FLAG_HAS_CAT1 = 32;
+export const FILTER_FLAG_HAS_EGO_MASK = 64;
 
 export interface AxisProjectionContext {
     xAxis: InternalAxisConfig;
@@ -552,6 +553,7 @@ export function planGpuFilterExecution(
 export interface PackFilterUniformParams {
     filter: DeepgraphFilter | null;
     hasSlotBitmask: boolean;
+    hasEgoSlotBitmask?: boolean;
     camLeft: number;
     camTop: number;
     projCtx: AxisProjectionContext;
@@ -559,16 +561,24 @@ export interface PackFilterUniformParams {
     boundChannelCols: [string, string, string, string];
     categories: Record<string, string[]>;
     fallbackUnselectedOpacity?: number;
+    egoFocusUnselectedOpacity?: number | null;
 }
 
 /**
  * Packs the 1,024-byte `GlobalFilterUniforms` buffer in exact Float64 camera-relative `(relWorldX, fromTopY)`
  * and `1D RTO`-shifted column space.
+ * - `styleParams.x` (`f32[12]`): effective 2-subpass background dim opacity (`focus` opacity when ego isolation is active, or `user` opacity when > 0).
+ * - `styleParams.y` (`f32[13]`): user-filter unselected opacity (`0.0` default, or `filter.unselectedOpacity` / `fallbackUnselectedOpacity`).
  */
 export function packGlobalFilterUniforms(
     outBuffer: ArrayBuffer,
     params: PackFilterUniformParams
-): { activeFlags: number; unselectedOpacity: number; simplifiedLasso: [number, number][] | null } {
+): {
+    activeFlags: number;
+    unselectedOpacity: number;
+    userUnselectedOpacity: number;
+    simplifiedLasso: [number, number][] | null;
+} {
     const u32 = new Uint32Array(outBuffer, 0, GLOBAL_FILTER_UNIFORM_BYTES / 4);
     const f32 = new Float32Array(outBuffer, 0, GLOBAL_FILTER_UNIFORM_BYTES / 4);
     u32.fill(0);
@@ -576,20 +586,22 @@ export function packGlobalFilterUniforms(
     const { filter, hasSlotBitmask, camLeft, camTop, projCtx, boundChannelCols, categories } =
         params;
 
-    let activeFlags = hasSlotBitmask ? FILTER_FLAG_HAS_SLOT_MASK : 0;
+    let activeFlags =
+        (hasSlotBitmask ? FILTER_FLAG_HAS_SLOT_MASK : 0) |
+        (params.hasEgoSlotBitmask ? FILTER_FLAG_HAS_EGO_MASK : 0);
     let rangeActiveMask = 0;
     let lassoVertCount = 0;
     let catChannels = 0;
     let simplifiedLasso: [number, number][] | null = null;
 
-    const rawUnselected =
+    const rawUserUnselected =
         filter?.unselectedOpacity !== undefined && Number.isFinite(filter.unselectedOpacity)
             ? filter.unselectedOpacity
             : params.fallbackUnselectedOpacity !== undefined &&
                 Number.isFinite(params.fallbackUnselectedOpacity)
               ? params.fallbackUnselectedOpacity
               : 0.0;
-    const unselectedOpacity = Math.max(0.0, Math.min(1.0, rawUnselected));
+    const userUnselectedOpacity = Math.max(0.0, Math.min(1.0, rawUserUnselected));
 
     if (filter) {
         // 1. 2D Rectangle Brush in active data coordinates -> target camera-relative world bounds
@@ -737,13 +749,29 @@ export function packGlobalFilterUniforms(
         }
     }
 
+    const hasAnyUserFilter =
+        (activeFlags & (FILTER_FLAG_HAS_GLOBAL | FILTER_FLAG_HAS_SLOT_MASK)) !== 0;
+    const egoOp =
+        params.egoFocusUnselectedOpacity !== undefined &&
+        params.egoFocusUnselectedOpacity !== null &&
+        Number.isFinite(params.egoFocusUnselectedOpacity)
+            ? Math.max(0.0, Math.min(1.0, params.egoFocusUnselectedOpacity))
+            : null;
+    const unselectedOpacity =
+        egoOp !== null
+            ? hasAnyUserFilter && userUnselectedOpacity > 1e-4
+                ? userUnselectedOpacity
+                : egoOp
+            : userUnselectedOpacity;
+
     u32[0] = activeFlags >>> 0;
     u32[1] = lassoVertCount >>> 0;
     u32[2] = rangeActiveMask >>> 0;
     u32[3] = catChannels >>> 0;
     f32[12] = unselectedOpacity;
+    f32[13] = userUnselectedOpacity;
 
-    return { activeFlags, unselectedOpacity, simplifiedLasso };
+    return { activeFlags, unselectedOpacity, userUnselectedOpacity, simplifiedLasso };
 }
 
 /** Parses an optional numeric, `BigInt`, or decimal integer `string` `row_id` into exact signed/unsigned 64-bit `BigInt` (`[-2^63, 2^64 - 1]`). */
@@ -996,9 +1024,13 @@ fn eval_lasso_contains(px: f32, py: f32, nVerts: u32) -> bool {
 
 /**
  * Shared WGSL struct definitions & predicates injected into both `ComputeRasterizer`
- * (`@binding(10)`, `@binding(11)`) and `PickingLayer` (`@binding(9)`, `@binding(10)`).
+ * (`@binding(10..12)`) and `PickingLayer` (`@binding(9..11)`).
  */
-export function buildSharedFilterWGSL(filterBinding: number, maskBinding: number): string {
+export function buildSharedFilterWGSL(
+    filterBinding: number,
+    userMaskBinding: number,
+    egoMaskBinding = userMaskBinding + 1
+): string {
     return /* wgsl */ `
 ${buildGlobalFilterUniformsAndLassoWGSL(filterBinding)}
 
@@ -1006,7 +1038,8 @@ struct SlotVisibilityMask {
     words: array<vec4<u32>, 2048>,
 };
 
-@group(0) @binding(${maskBinding}) var<uniform> rowMaskU: SlotVisibilityMask;
+@group(0) @binding(${userMaskBinding}) var<uniform> rowMaskU: SlotVisibilityMask;
+@group(0) @binding(${egoMaskBinding}) var<uniform> egoRowMaskU: SlotVisibilityMask;
 
 fn eval_cat_channel_val(
     ch: u32,
@@ -1023,7 +1056,7 @@ fn eval_cat_channel_val(
     return hasY;
 }
 
-fn eval_slot_mask_selected(localMaskIdx: u32) -> bool {
+fn eval_user_slot_mask_selected(localMaskIdx: u32) -> bool {
     let activeFlags = filterU.header.x;
     if ((activeFlags & 2u) == 0u) {
         return true;
@@ -1033,6 +1066,22 @@ fn eval_slot_mask_selected(localMaskIdx: u32) -> bool {
     }
     let w = rowMaskU.words[localMaskIdx >> 7u][(localMaskIdx >> 5u) & 3u];
     return ((w >> (localMaskIdx & 31u)) & 1u) != 0u;
+}
+
+fn eval_ego_slot_mask_selected(localMaskIdx: u32) -> bool {
+    let activeFlags = filterU.header.x;
+    if ((activeFlags & 64u) == 0u) {
+        return true;
+    }
+    if (localMaskIdx >= 262144u) {
+        return false;
+    }
+    let w = egoRowMaskU.words[localMaskIdx >> 7u][(localMaskIdx >> 5u) & 3u];
+    return ((w >> (localMaskIdx & 31u)) & 1u) != 0u;
+}
+
+fn eval_slot_mask_selected(localMaskIdx: u32) -> bool {
+    return eval_user_slot_mask_selected(localMaskIdx) && eval_ego_slot_mask_selected(localMaskIdx);
 }
 
 fn eval_global_filter_clauses(
@@ -1142,7 +1191,7 @@ fn eval_global_filter_clauses(
     return true;
 }
 
-fn eval_filter_selected(
+fn eval_user_filter_selected(
     localMaskIdx: u32,
     targetRelX: f32,
     targetFromTopY: f32,
@@ -1153,7 +1202,7 @@ fn eval_filter_selected(
     xVal: f32, hasX: bool,
     yVal: f32, hasY: bool
 ) -> bool {
-    if (!eval_slot_mask_selected(localMaskIdx)) {
+    if (!eval_user_slot_mask_selected(localMaskIdx)) {
         return false;
     }
     return eval_global_filter_clauses(
@@ -1167,12 +1216,242 @@ fn eval_filter_selected(
         yVal, hasY
     );
 }
+
+fn eval_filter_selected(
+    localMaskIdx: u32,
+    targetRelX: f32,
+    targetFromTopY: f32,
+    globalX: f32,
+    globalY: f32,
+    cVal: f32, hasC: bool,
+    sVal: f32, hasS: bool,
+    xVal: f32, hasX: bool,
+    yVal: f32, hasY: bool
+) -> bool {
+    if (!eval_ego_slot_mask_selected(localMaskIdx)) {
+        return false;
+    }
+    return eval_user_filter_selected(
+        localMaskIdx,
+        targetRelX,
+        targetFromTopY,
+        globalX,
+        globalY,
+        cVal, hasC,
+        sVal, hasS,
+        xVal, hasX,
+        yVal, hasY
+    );
+}
 `;
 }
 
+class GpuSlotMaskChannel {
+    public active = false;
+    public buffer: GPUBuffer | null = null;
+    public allocatedSlices = 0;
+    public overflowSlices = new Map<number, number[]>();
+    public freeExtraIndices: number[] = [];
+    public cpuMaskWords = new Map<number, Uint32Array[]>();
+    public nextExtraIdx = 0;
+
+    private readonly label: string;
+    private readonly maxSlots: number;
+
+    constructor(label: string, maxSlots: number) {
+        this.label = label;
+        this.maxSlots = maxSlots;
+    }
+
+    public getDynamicOffset(slotIdx: number, chunkIdx = 0): number {
+        if (!this.active || !this.buffer) {
+            return 0;
+        }
+        if (chunkIdx === 0) {
+            return slotIdx * SLOT_MASK_SLICE_BYTES;
+        }
+        const extras = this.overflowSlices.get(slotIdx);
+        const sliceIdx = extras?.[chunkIdx - 1] ?? slotIdx;
+        return sliceIdx * SLOT_MASK_SLICE_BYTES;
+    }
+
+    public ensureCapacity(device: GPUDevice, requiredSlices: number): boolean {
+        if (this.buffer && this.allocatedSlices >= requiredSlices) {
+            return false;
+        }
+        const targetSlices = Math.max(this.maxSlots, requiredSlices);
+        const maxBuf = Number(device.limits?.maxBufferSize ?? 268_435_456);
+        const alignedMaxBuf = Math.floor(maxBuf / 256) * 256;
+        const byteSize = Math.max(
+            SLOT_MASK_SLICE_BYTES,
+            Math.min(alignedMaxBuf, targetSlices * SLOT_MASK_SLICE_BYTES)
+        );
+        const nextBuf = device.createBuffer({
+            label: this.label,
+            size: byteSize,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+        if (this.buffer) {
+            const copyBytes = Math.min(this.buffer.size, byteSize);
+            const enc = device.createCommandEncoder({
+                label: `${this.label}_GrowCopy`,
+            });
+            enc.copyBufferToBuffer(this.buffer, 0, nextBuf, 0, copyBytes);
+            device.queue.submit([enc.finish()]);
+            this.buffer.destroy();
+        }
+        this.buffer = nextBuf;
+        this.allocatedSlices = Math.floor(byteSize / SLOT_MASK_SLICE_BYTES);
+        return true;
+    }
+
+    public enable(device: GPUDevice): boolean {
+        const grew = this.ensureCapacity(device, this.maxSlots);
+        let toggled = false;
+        if (!this.active) {
+            this.active = true;
+            toggled = true;
+        }
+        return grew || toggled;
+    }
+
+    public clearAll(): boolean {
+        const hadBuf = this.buffer !== null || this.active;
+        this.active = false;
+        this.overflowSlices.clear();
+        this.freeExtraIndices.length = 0;
+        this.cpuMaskWords.clear();
+        this.nextExtraIdx = 0;
+        if (this.buffer) {
+            this.buffer.destroy();
+            this.buffer = null;
+            this.allocatedSlices = 0;
+        }
+        return hadBuf;
+    }
+
+    private releaseOverflow(slotIdx: number): void {
+        const existing = this.overflowSlices.get(slotIdx);
+        if (existing) {
+            for (let i = existing.length - 1; i >= 0; i--) {
+                this.freeExtraIndices.push(existing[i]);
+            }
+            this.overflowSlices.delete(slotIdx);
+        }
+    }
+
+    public clearSingleSlot(device: GPUDevice, slotIdx: number, zeroSlice: Uint32Array): void {
+        this.releaseOverflow(slotIdx);
+        this.cpuMaskWords.delete(slotIdx);
+        if (
+            this.active &&
+            this.buffer &&
+            (slotIdx + 1) * SLOT_MASK_SLICE_BYTES <= this.buffer.size
+        ) {
+            device.queue.writeBuffer(
+                this.buffer,
+                slotIdx * SLOT_MASK_SLICE_BYTES,
+                zeroSlice.buffer,
+                zeroSlice.byteOffset,
+                zeroSlice.byteLength
+            );
+        }
+    }
+
+    public isRowSelected(slotIdx: number, rawRowIdx: number): boolean {
+        if (!this.active) return true;
+        if (rawRowIdx < 0) return false;
+        const slices = this.cpuMaskWords.get(slotIdx);
+        if (!slices || slices.length === 0) return false;
+        const sliceIdx = Math.floor(rawRowIdx / SLOT_MASK_ROWS_PER_SLICE);
+        const localIdx = rawRowIdx - sliceIdx * SLOT_MASK_ROWS_PER_SLICE;
+        const words = slices[sliceIdx];
+        if (!words || localIdx >>> 5 >= words.length) return false;
+        return ((words[localIdx >>> 5] >>> (localIdx & 31)) & 1) !== 0;
+    }
+
+    public writeSlotSlices(
+        device: GPUDevice,
+        slotIdx: number,
+        slices: ReadonlyArray<ArrayBuffer>,
+        zeroSlice: Uint32Array
+    ): boolean {
+        if (slotIdx < 0 || slotIdx >= this.maxSlots) return false;
+        if (slices.length === 0) {
+            if (this.active) {
+                this.clearSingleSlot(device, slotIdx, zeroSlice);
+            }
+            return false;
+        }
+        let changedBuf = this.enable(device);
+        if (!this.buffer) return changedBuf;
+
+        const extraCount = Math.max(0, slices.length - 1);
+        let extraIndices: number[] | undefined;
+        if (extraCount > 0) {
+            extraIndices = this.overflowSlices.get(slotIdx);
+            if (!extraIndices) {
+                extraIndices = [];
+                this.overflowSlices.set(slotIdx, extraIndices);
+            }
+            while (extraIndices.length > extraCount) {
+                this.freeExtraIndices.push(extraIndices.pop()!);
+            }
+            while (extraIndices.length < extraCount) {
+                const reused = this.freeExtraIndices.pop();
+                extraIndices.push(
+                    reused !== undefined ? reused : this.maxSlots + this.nextExtraIdx++
+                );
+            }
+            let maxSliceIdx = slotIdx;
+            for (const idx of extraIndices) {
+                if (idx > maxSliceIdx) maxSliceIdx = idx;
+            }
+            if (this.ensureCapacity(device, maxSliceIdx + 1)) {
+                changedBuf = true;
+            }
+        } else {
+            this.releaseOverflow(slotIdx);
+        }
+
+        const cpuMirrors: Uint32Array[] = [];
+        for (let c = 0; c < slices.length; c++) {
+            const targetSlice = c === 0 ? slotIdx : extraIndices![c - 1];
+            const byteOffset = targetSlice * SLOT_MASK_SLICE_BYTES;
+            const buf = slices[c];
+            if (buf.byteLength === SLOT_MASK_SLICE_BYTES) {
+                // Keep a compact CPU copy (`32 KiB`) so `releaseTileCpuBuffers` can drop `tile.rowMaskSlices`
+                const cpuCopy = new Uint32Array(buf.slice(0));
+                cpuMirrors.push(cpuCopy);
+                if (byteOffset + SLOT_MASK_SLICE_BYTES <= this.buffer.size) {
+                    device.queue.writeBuffer(
+                        this.buffer,
+                        byteOffset,
+                        cpuCopy.buffer,
+                        0,
+                        SLOT_MASK_SLICE_BYTES
+                    );
+                }
+            } else {
+                const padded = new Uint32Array(SLOT_MASK_SLICE_BYTES / 4);
+                new Uint8Array(padded.buffer).set(
+                    new Uint8Array(buf, 0, Math.min(buf.byteLength, SLOT_MASK_SLICE_BYTES))
+                );
+                cpuMirrors.push(padded);
+                if (byteOffset + SLOT_MASK_SLICE_BYTES <= this.buffer.size) {
+                    device.queue.writeBuffer(this.buffer, byteOffset, padded);
+                }
+            }
+        }
+        this.cpuMaskWords.set(slotIdx, cpuMirrors);
+        return changedBuf;
+    }
+}
+
 /**
- * Shared owner of `@binding(10)` (`GlobalFilterUniforms`, `1 KiB`) and `@binding(11)`
- * (`SlotVisibilityMask`, `32 KiB` idle / lazy `maxSlots * 32 KiB` when `setFilteredRowIds` is active).
+ * Shared owner of `@binding(10)` (`GlobalFilterUniforms`, `1 KiB`), `@binding(11)`
+ * (`user` `SlotVisibilityMask`, `32 KiB`/slot lazy), and `@binding(12)` (`ego` `SlotVisibilityMask`,
+ * `32 KiB`/slot lazy; `32 KiB` shared `dummyAllOnesMaskBuffer` when idle).
  */
 export class FilterGpuResources {
     private device: GPUDevice;
@@ -1180,23 +1459,18 @@ export class FilterGpuResources {
 
     public globalFilterBuffer: GPUBuffer | null = null;
     public dummyAllOnesMaskBuffer: GPUBuffer | null = null;
-    private slotMaskBuffer: GPUBuffer | null = null;
-    private allocatedMaskSlices = 0;
+    private userMaskChannel: GpuSlotMaskChannel;
+    private egoMaskChannel: GpuSlotMaskChannel;
 
     private stagingBuffer = new ArrayBuffer(GLOBAL_FILTER_UNIFORM_BYTES);
     private zeroSlice = new Uint32Array(SLOT_MASK_SLICE_BYTES / 4);
-    private slotOverflowSlices = new Map<number, number[]>(); // slotIdx -> extra slice indices (> 0)
-    private freeExtraSliceIndices: number[] = [];
-    private slotCpuMaskWords = new Map<number, Uint32Array[]>();
-    private nextExtraSliceIdx = 0;
 
     public currentFilter: DeepgraphFilter | null = null;
     public baseUnselectedOpacity = 0.0;
     public egoFocusUnselectedOpacity: number | null = null;
-    public hasSlotBitmask = false;
-    public hasUserSlotBitmask = false;
     public lastActiveFlags = 0;
     public lastUnselectedOpacity = 0.0;
+    public lastUserUnselectedOpacity = 0.0;
     public maskBufferGeneration = 1;
     public nonGeoFilterRevision = 0;
 
@@ -1206,6 +1480,34 @@ export class FilterGpuResources {
     constructor(device: GPUDevice, maxSlots: number) {
         this.device = device;
         this.maxSlots = Math.max(64, maxSlots);
+        this.userMaskChannel = new GpuSlotMaskChannel(
+            'FilterGpuResources_UserSlotVisibilityMasks',
+            this.maxSlots
+        );
+        this.egoMaskChannel = new GpuSlotMaskChannel(
+            'FilterGpuResources_EgoSlotVisibilityMasks',
+            this.maxSlots
+        );
+    }
+
+    public get hasUserSlotBitmask(): boolean {
+        return this.userMaskChannel.active;
+    }
+
+    public set hasUserSlotBitmask(val: boolean) {
+        this.userMaskChannel.active = val;
+    }
+
+    public get hasEgoSlotBitmask(): boolean {
+        return this.egoMaskChannel.active;
+    }
+
+    public set hasEgoSlotBitmask(val: boolean) {
+        this.egoMaskChannel.active = val;
+    }
+
+    public get hasSlotBitmask(): boolean {
+        return this.userMaskChannel.active || this.egoMaskChannel.active;
     }
 
     public init(): boolean {
@@ -1230,195 +1532,147 @@ export class FilterGpuResources {
         return true;
     }
 
-    /** Active GPUBuffer to bind at the dynamic `SlotVisibilityMask` uniform binding. */
-    public getActiveMaskBuffer(): GPUBuffer | null {
+    /** Active GPUBuffer to bind at the user `SlotVisibilityMask` uniform binding. */
+    public getActiveUserMaskBuffer(): GPUBuffer | null {
         if (!this.init()) return null;
-        return this.hasSlotBitmask && this.slotMaskBuffer
-            ? this.slotMaskBuffer
+        return this.userMaskChannel.active && this.userMaskChannel.buffer
+            ? this.userMaskChannel.buffer
             : this.dummyAllOnesMaskBuffer;
     }
 
-    /** Dynamic byte offset into `getActiveMaskBuffer()` for `(slotIdx, chunkIdx)`. */
-    public getMaskDynamicOffset(slotIdx: number, chunkIdx = 0): number {
-        if (!this.hasSlotBitmask || !this.slotMaskBuffer) {
-            return 0;
-        }
-        if (chunkIdx === 0) {
-            return slotIdx * SLOT_MASK_SLICE_BYTES;
-        }
-        const extras = this.slotOverflowSlices.get(slotIdx);
-        const sliceIdx = extras?.[chunkIdx - 1] ?? slotIdx;
-        return sliceIdx * SLOT_MASK_SLICE_BYTES;
+    /** Active GPUBuffer to bind at the ego-focus `SlotVisibilityMask` uniform binding. */
+    public getActiveEgoMaskBuffer(): GPUBuffer | null {
+        if (!this.init()) return null;
+        return this.egoMaskChannel.active && this.egoMaskChannel.buffer
+            ? this.egoMaskChannel.buffer
+            : this.dummyAllOnesMaskBuffer;
     }
 
-    private ensureSlotMaskBufferCapacity(requiredSlices: number): void {
-        if (this.disposed) return;
-        this.init();
-        if (this.slotMaskBuffer && this.allocatedMaskSlices >= requiredSlices) {
-            return;
-        }
-        const targetSlices = Math.max(this.maxSlots, requiredSlices);
-        const maxBuf = Number(this.device.limits?.maxBufferSize ?? 268_435_456);
-        const alignedMaxBuf = Math.floor(maxBuf / 256) * 256;
-        const byteSize = Math.max(
-            SLOT_MASK_SLICE_BYTES,
-            Math.min(alignedMaxBuf, targetSlices * SLOT_MASK_SLICE_BYTES)
-        );
-        const nextBuf = this.device.createBuffer({
-            label: 'FilterGpuResources_SlotVisibilityMasks',
-            size: byteSize,
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
-        if (this.slotMaskBuffer) {
-            const copyBytes = Math.min(this.slotMaskBuffer.size, byteSize);
-            const enc = this.device.createCommandEncoder({
-                label: 'FilterGpuResources_GrowSlotMaskCopy',
-            });
-            enc.copyBufferToBuffer(this.slotMaskBuffer, 0, nextBuf, 0, copyBytes);
-            this.device.queue.submit([enc.finish()]);
-            this.slotMaskBuffer.destroy();
-        }
-        this.slotMaskBuffer = nextBuf;
-        this.allocatedMaskSlices = Math.floor(byteSize / SLOT_MASK_SLICE_BYTES);
-        this.maskBufferGeneration++;
+    /** Backwards-compatible alias for `getActiveUserMaskBuffer()`. */
+    public getActiveMaskBuffer(): GPUBuffer | null {
+        return this.getActiveUserMaskBuffer();
+    }
+
+    public getUserMaskDynamicOffset(slotIdx: number, chunkIdx = 0): number {
+        return this.userMaskChannel.getDynamicOffset(slotIdx, chunkIdx);
+    }
+
+    public getEgoMaskDynamicOffset(slotIdx: number, chunkIdx = 0): number {
+        return this.egoMaskChannel.getDynamicOffset(slotIdx, chunkIdx);
+    }
+
+    public getMaskDynamicOffset(slotIdx: number, chunkIdx = 0): number {
+        return this.userMaskChannel.getDynamicOffset(slotIdx, chunkIdx);
     }
 
     public bumpNonGeoFilterRevision(): void {
         this.nonGeoFilterRevision++;
     }
 
-    public enableSlotBitmasks(): void {
+    public enableUserSlotBitmasks(): void {
         if (this.disposed) return;
-        this.ensureSlotMaskBufferCapacity(this.maxSlots);
-        if (!this.hasSlotBitmask) {
-            this.hasSlotBitmask = true;
+        this.init();
+        if (this.userMaskChannel.enable(this.device)) {
+            this.maskBufferGeneration++;
+        }
+        this.nonGeoFilterRevision++;
+    }
+
+    public enableEgoSlotBitmasks(): void {
+        if (this.disposed) return;
+        this.init();
+        if (this.egoMaskChannel.enable(this.device)) {
+            this.maskBufferGeneration++;
+        }
+        this.nonGeoFilterRevision++;
+    }
+
+    public enableSlotBitmasks(): void {
+        this.enableUserSlotBitmasks();
+    }
+
+    public clearUserSlotBitmasks(): void {
+        if (this.userMaskChannel.clearAll()) {
+            this.maskBufferGeneration++;
+        }
+        this.nonGeoFilterRevision++;
+    }
+
+    public clearEgoSlotBitmasks(): void {
+        if (this.egoMaskChannel.clearAll()) {
             this.maskBufferGeneration++;
         }
         this.nonGeoFilterRevision++;
     }
 
     public clearSlotBitmasks(): void {
-        this.hasSlotBitmask = false;
-        this.slotOverflowSlices.clear();
-        this.freeExtraSliceIndices.length = 0;
-        this.slotCpuMaskWords.clear();
-        this.nextExtraSliceIdx = 0;
-        if (this.slotMaskBuffer) {
-            this.slotMaskBuffer.destroy();
-            this.slotMaskBuffer = null;
-            this.allocatedMaskSlices = 0;
+        const uCleared = this.userMaskChannel.clearAll();
+        const eCleared = this.egoMaskChannel.clearAll();
+        if (uCleared || eCleared) {
             this.maskBufferGeneration++;
         }
         this.nonGeoFilterRevision++;
     }
 
-    private releaseOverflowIndices(slotIdx: number): void {
-        const existing = this.slotOverflowSlices.get(slotIdx);
-        if (existing) {
-            for (let i = existing.length - 1; i >= 0; i--) {
-                this.freeExtraSliceIndices.push(existing[i]);
-            }
-            this.slotOverflowSlices.delete(slotIdx);
-        }
+    public clearSingleUserSlotMask(slotIdx: number): void {
+        this.userMaskChannel.clearSingleSlot(this.device, slotIdx, this.zeroSlice);
+    }
+
+    public clearSingleEgoSlotMask(slotIdx: number): void {
+        this.egoMaskChannel.clearSingleSlot(this.device, slotIdx, this.zeroSlice);
     }
 
     public clearSingleSlotMask(slotIdx: number): void {
-        this.releaseOverflowIndices(slotIdx);
-        this.slotCpuMaskWords.delete(slotIdx);
-        if (
-            this.hasSlotBitmask &&
-            this.slotMaskBuffer &&
-            (slotIdx + 1) * SLOT_MASK_SLICE_BYTES <= this.slotMaskBuffer.size
-        ) {
-            this.device.queue.writeBuffer(
-                this.slotMaskBuffer,
-                slotIdx * SLOT_MASK_SLICE_BYTES,
-                this.zeroSlice
-            );
-        }
+        this.clearSingleUserSlotMask(slotIdx);
+        this.clearSingleEgoSlotMask(slotIdx);
     }
 
-    /** $O(1)$ CPU bit-test against the slot's active `32 KiB` visibility mask (zero `Set<bigint>` retention). */
+    /** $O(1)$ CPU bit-test against the slot's active `32 KiB` user visibility mask. */
+    public isUserSlotRowSelected(slotIdx: number, rawRowIdx: number): boolean {
+        return this.userMaskChannel.isRowSelected(slotIdx, rawRowIdx);
+    }
+
+    /** $O(1)$ CPU bit-test against the slot's active `32 KiB` ego-focus visibility mask. */
+    public isEgoSlotRowSelected(slotIdx: number, rawRowIdx: number): boolean {
+        return this.egoMaskChannel.isRowSelected(slotIdx, rawRowIdx);
+    }
+
+    /** $O(1)$ CPU bit-test against both user and ego visibility masks. */
     public isSlotRowSelected(slotIdx: number, rawRowIdx: number): boolean {
-        if (!this.hasSlotBitmask) return true;
-        if (rawRowIdx < 0) return false;
-        const slices = this.slotCpuMaskWords.get(slotIdx);
-        if (!slices || slices.length === 0) return false;
-        const sliceIdx = Math.floor(rawRowIdx / SLOT_MASK_ROWS_PER_SLICE);
-        const localIdx = rawRowIdx - sliceIdx * SLOT_MASK_ROWS_PER_SLICE;
-        const words = slices[sliceIdx];
-        if (!words || localIdx >>> 5 >= words.length) return false;
-        return ((words[localIdx >>> 5] >>> (localIdx & 31)) & 1) !== 0;
+        return (
+            this.userMaskChannel.isRowSelected(slotIdx, rawRowIdx) &&
+            this.egoMaskChannel.isRowSelected(slotIdx, rawRowIdx)
+        );
     }
 
-    /** Writes 1 or more `32 KiB` `Uint32Array` bitmask slices for `slotIdx` (supporting `> 262,144`-row oversize leaves). */
+    public writeUserSlotMaskSlices(slotIdx: number, slices: ReadonlyArray<ArrayBuffer>): void {
+        if (this.disposed) return;
+        this.init();
+        if (this.userMaskChannel.writeSlotSlices(this.device, slotIdx, slices, this.zeroSlice)) {
+            this.maskBufferGeneration++;
+        }
+    }
+
+    public writeEgoSlotMaskSlices(slotIdx: number, slices: ReadonlyArray<ArrayBuffer>): void {
+        if (this.disposed) return;
+        this.init();
+        if (this.egoMaskChannel.writeSlotSlices(this.device, slotIdx, slices, this.zeroSlice)) {
+            this.maskBufferGeneration++;
+        }
+    }
+
     public writeSlotMaskSlices(slotIdx: number, slices: ReadonlyArray<ArrayBuffer>): void {
-        if (this.disposed || slotIdx < 0 || slotIdx >= this.maxSlots) return;
-        if (slices.length === 0) {
-            if (this.hasSlotBitmask) {
-                this.clearSingleSlotMask(slotIdx);
-            }
-            return;
-        }
-        this.enableSlotBitmasks();
-        if (!this.slotMaskBuffer) return;
+        this.writeUserSlotMaskSlices(slotIdx, slices);
+    }
 
-        const extraCount = Math.max(0, slices.length - 1);
-        let extraIndices: number[] | undefined;
-        if (extraCount > 0) {
-            extraIndices = this.slotOverflowSlices.get(slotIdx);
-            if (!extraIndices) {
-                extraIndices = [];
-                this.slotOverflowSlices.set(slotIdx, extraIndices);
-            }
-            while (extraIndices.length > extraCount) {
-                this.freeExtraSliceIndices.push(extraIndices.pop()!);
-            }
-            while (extraIndices.length < extraCount) {
-                const reused = this.freeExtraSliceIndices.pop();
-                extraIndices.push(
-                    reused !== undefined ? reused : this.maxSlots + this.nextExtraSliceIdx++
-                );
-            }
-            let maxSliceIdx = slotIdx;
-            for (const idx of extraIndices) {
-                if (idx > maxSliceIdx) maxSliceIdx = idx;
-            }
-            this.ensureSlotMaskBufferCapacity(maxSliceIdx + 1);
-        } else {
-            this.releaseOverflowIndices(slotIdx);
-        }
-
-        const cpuMirrors: Uint32Array[] = [];
-        for (let c = 0; c < slices.length; c++) {
-            const targetSlice = c === 0 ? slotIdx : extraIndices![c - 1];
-            const byteOffset = targetSlice * SLOT_MASK_SLICE_BYTES;
-            const buf = slices[c];
-            if (buf.byteLength === SLOT_MASK_SLICE_BYTES) {
-                // Keep a compact CPU copy (`32 KiB`) so `releaseTileCpuBuffers` can drop `tile.rowMaskSlices`
-                const cpuCopy = new Uint32Array(buf.slice(0));
-                cpuMirrors.push(cpuCopy);
-                if (byteOffset + SLOT_MASK_SLICE_BYTES <= this.slotMaskBuffer.size) {
-                    this.device.queue.writeBuffer(
-                        this.slotMaskBuffer,
-                        byteOffset,
-                        cpuCopy.buffer,
-                        0,
-                        SLOT_MASK_SLICE_BYTES
-                    );
-                }
-            } else {
-                const padded = new Uint32Array(SLOT_MASK_SLICE_BYTES / 4);
-                new Uint8Array(padded.buffer).set(
-                    new Uint8Array(buf, 0, Math.min(buf.byteLength, SLOT_MASK_SLICE_BYTES))
-                );
-                cpuMirrors.push(padded);
-                if (byteOffset + SLOT_MASK_SLICE_BYTES <= this.slotMaskBuffer.size) {
-                    this.device.queue.writeBuffer(this.slotMaskBuffer, byteOffset, padded);
-                }
-            }
-        }
-        this.slotCpuMaskWords.set(slotIdx, cpuMirrors);
+    /** Effective user-filter `unselectedOpacity` (`0..1`), independent of click ego-focus dimming. */
+    public getEffectiveUserUnselectedOpacity(): number {
+        const f = this.currentFilter;
+        const raw =
+            f?.unselectedOpacity !== undefined && Number.isFinite(f.unselectedOpacity)
+                ? f.unselectedOpacity
+                : this.baseUnselectedOpacity;
+        return Math.max(0.0, Math.min(1.0, raw));
     }
 
     /** Updates `globalFilterBuffer` for the current camera & encoding frame. */
@@ -1437,20 +1691,20 @@ export class FilterGpuResources {
 
         const packed = packGlobalFilterUniforms(this.stagingBuffer, {
             filter: this.currentFilter,
-            hasSlotBitmask: this.hasSlotBitmask,
+            hasSlotBitmask: this.userMaskChannel.active,
+            hasEgoSlotBitmask: this.egoMaskChannel.active,
             camLeft,
             camTop,
             projCtx,
             boundChannelCols,
             categories: tileStore.categoricalDictionaries,
-            fallbackUnselectedOpacity:
-                this.egoFocusUnselectedOpacity !== null
-                    ? this.egoFocusUnselectedOpacity
-                    : this.baseUnselectedOpacity,
+            fallbackUnselectedOpacity: this.baseUnselectedOpacity,
+            egoFocusUnselectedOpacity: this.egoFocusUnselectedOpacity,
         });
 
         this.lastActiveFlags = packed.activeFlags;
         this.lastUnselectedOpacity = packed.unselectedOpacity;
+        this.lastUserUnselectedOpacity = packed.userUnselectedOpacity;
         this.device.queue.writeBuffer(
             this.globalFilterBuffer,
             0,
@@ -1471,7 +1725,8 @@ export class FilterGpuResources {
         return (
             (this.globalFilterBuffer?.size ?? 0) +
             (this.dummyAllOnesMaskBuffer?.size ?? 0) +
-            (this.slotMaskBuffer?.size ?? 0)
+            (this.userMaskChannel.buffer?.size ?? 0) +
+            (this.egoMaskChannel.buffer?.size ?? 0)
         );
     }
 
@@ -1486,14 +1741,8 @@ export class FilterGpuResources {
             this.dummyAllOnesMaskBuffer.destroy();
             this.dummyAllOnesMaskBuffer = null;
         }
-        if (this.slotMaskBuffer) {
-            this.slotMaskBuffer.destroy();
-            this.slotMaskBuffer = null;
-        }
-        this.allocatedMaskSlices = 0;
-        this.slotOverflowSlices.clear();
-        this.freeExtraSliceIndices.length = 0;
-        this.slotCpuMaskWords.clear();
+        this.userMaskChannel.clearAll();
+        this.egoMaskChannel.clearAll();
         this.initialized = false;
     }
 }

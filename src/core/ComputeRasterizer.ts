@@ -37,6 +37,7 @@ interface CachedSlotBindGroup {
     prevYBuf: GPUBuffer;
     globalFilterBuf: GPUBuffer;
     maskBuf: GPUBuffer;
+    egoMaskBuf: GPUBuffer;
 }
 
 /**
@@ -482,7 +483,7 @@ ${sharedPaletteStructWGSL}
 @group(0) @binding(7) var<storage, read_write> accumBuf: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read> prevXBuf: array<f32>;
 @group(0) @binding(9) var<storage, read> prevYBuf: array<f32>;
-${buildSharedFilterWGSL(10, 11)}
+${buildSharedFilterWGSL(10, 11, 12)}
 
 fn pcg_hash(v_in: u32) -> f32 {
     let state = v_in * 747796405u + 2891336453u;
@@ -873,7 +874,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         if (hasXBuf) { filtXVal = xBuf[i]; }
         var filtYVal = 0.0;
         if (hasYBuf) { filtYVal = yBuf[i]; }
-        let isSelected = eval_filter_selected(
+        let userSelected = eval_user_filter_selected(
             localI,
             relWorldX,
             fromTopY,
@@ -884,8 +885,12 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
             filtXVal, hasXBuf,
             filtYVal, hasYBuf
         );
+        let isSelected = userSelected && eval_ego_slot_mask_selected(localI);
         if (passKind == 1u) {
             if (isSelected) {
+                return;
+            }
+            if (!userSelected && filterU.styleParams.y <= 0.001) {
                 return;
             }
         } else {
@@ -1529,7 +1534,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
 }
 `;
 
-        // 4 uniform buffers (0, 6, 10, 11; 2 dynamic) and 8 storage buffers (1..5, 7..9) <= universal WebGPU baseline!
+        // 5 uniform buffers (0, 6, 10, 11, 12; 3 dynamic <= 8) and 8 storage buffers (1..5, 7..9 <= 8) <= universal WebGPU baseline!
         this.computeBindGroupLayout = this.device.createBindGroupLayout({
             label: 'ComputeRasterizer_ComputeBGL',
             entries: [
@@ -1554,6 +1559,11 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 },
                 {
                     binding: 11,
+                    visibility: GPUShaderStage.COMPUTE,
+                    buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: SLOT_MASK_SLICE_BYTES },
+                },
+                {
+                    binding: 12,
                     visibility: GPUShaderStage.COMPUTE,
                     buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: SLOT_MASK_SLICE_BYTES },
                 },
@@ -1723,7 +1733,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         prevXBuf: GPUBuffer,
         prevYBuf: GPUBuffer,
         globalFilterBuf: GPUBuffer,
-        maskBuf: GPUBuffer
+        maskBuf: GPUBuffer,
+        egoMaskBuf: GPUBuffer
     ): GPUBindGroup {
         const uniformBuf = this.uniformBuffer!;
         const cached = this.slotBindGroups[slot];
@@ -1738,7 +1749,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             cached.prevXBuf === prevXBuf &&
             cached.prevYBuf === prevYBuf &&
             cached.globalFilterBuf === globalFilterBuf &&
-            cached.maskBuf === maskBuf
+            cached.maskBuf === maskBuf &&
+            cached.egoMaskBuf === egoMaskBuf
         ) {
             return cached.bindGroup;
         }
@@ -1779,6 +1791,14 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                         size: SLOT_MASK_SLICE_BYTES,
                     },
                 },
+                {
+                    binding: 12,
+                    resource: {
+                        buffer: egoMaskBuf,
+                        offset: 0,
+                        size: SLOT_MASK_SLICE_BYTES,
+                    },
+                },
             ],
         });
 
@@ -1794,6 +1814,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             prevYBuf,
             globalFilterBuf,
             maskBuf,
+            egoMaskBuf,
         };
         return bindGroup;
     }
@@ -2144,7 +2165,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             ]
         );
         const globalFilterBuf = this.filterResources.globalFilterBuffer!;
-        const activeMaskBuf = this.filterResources.getActiveMaskBuffer()!;
+        const activeUserMaskBuf = this.filterResources.getActiveUserMaskBuffer()!;
+        const activeEgoMaskBuf = this.filterResources.getActiveEgoMaskBuffer()!;
         const chunkOversizeLeaves = this.filterResources.hasSlotBitmask;
 
         if (chunkOversizeLeaves) {
@@ -2164,7 +2186,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
 
         const activeSlots: {
             uniformSlot: number;
-            maskByteOffset: number;
+            userMaskByteOffset: number;
+            egoMaskByteOffset: number;
             bindGroup: GPUBindGroup;
             workgroups: number;
         }[] = [];
@@ -2247,7 +2270,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 prevXBuf,
                 prevYBuf,
                 globalFilterBuf,
-                activeMaskBuf
+                activeUserMaskBuf,
+                activeEgoMaskBuf
             );
 
             const numChunks =
@@ -2289,7 +2313,14 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
 
                 activeSlots.push({
                     uniformSlot,
-                    maskByteOffset: this.filterResources.getMaskDynamicOffset(slotIdx, chunkIdx),
+                    userMaskByteOffset: this.filterResources.getUserMaskDynamicOffset(
+                        slotIdx,
+                        chunkIdx
+                    ),
+                    egoMaskByteOffset: this.filterResources.getEgoMaskDynamicOffset(
+                        slotIdx,
+                        chunkIdx
+                    ),
                     bindGroup,
                     workgroups: Math.ceil(chunkCount / 256),
                 });
@@ -2321,7 +2352,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                     const item = activeSlots[i];
                     bgCompute.setBindGroup(0, item.bindGroup, [
                         item.uniformSlot * SLOT_UNIFORM_STRIDE,
-                        item.maskByteOffset,
+                        item.userMaskByteOffset,
+                        item.egoMaskByteOffset,
                     ]);
                     bgCompute.dispatchWorkgroups(item.workgroups);
                 }
@@ -2359,7 +2391,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                     const item = activeSlots[i];
                     fgCompute.setBindGroup(0, item.bindGroup, [
                         item.uniformSlot * SLOT_UNIFORM_STRIDE,
-                        item.maskByteOffset,
+                        item.userMaskByteOffset,
+                        item.egoMaskByteOffset,
                     ]);
                     fgCompute.dispatchWorkgroups(item.workgroups);
                 }
@@ -2392,7 +2425,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                     const item = activeSlots[i];
                     computePass.setBindGroup(0, item.bindGroup, [
                         item.uniformSlot * SLOT_UNIFORM_STRIDE,
-                        item.maskByteOffset,
+                        item.userMaskByteOffset,
+                        item.egoMaskByteOffset,
                     ]);
                     computePass.dispatchWorkgroups(item.workgroups);
                 }

@@ -391,7 +391,11 @@ export class TileGpuStore {
     private onReleaseCpuTileBuffers?: (tile: TileData) => void;
     public onSlotBindingsInvalidated?: (slot: number) => void;
     public onSlotDisposed?: (slot: number) => void;
-    public onSlotMaskUploaded?: (slot: number, maskSlices: ReadonlyArray<ArrayBuffer>) => void;
+    public onSlotMaskUploaded?: (
+        slot: number,
+        userMaskSlices: ReadonlyArray<ArrayBuffer> | undefined,
+        egoMaskSlices: ReadonlyArray<ArrayBuffer> | undefined
+    ) => void;
 
     /** @internal Diagnostic flag used strictly by the Phase 6 negative-control VRAM leak test. */
     public debugSkipBufferDestroy = false;
@@ -792,10 +796,16 @@ export class TileGpuStore {
                     }
                 }
 
-                if (tile.rowMaskSlices && this.onSlotMaskUploaded) {
-                    this.onSlotMaskUploaded(slotIdx, tile.rowMaskSlices);
-                } else if (isNewSlot && this.onSlotMaskUploaded) {
-                    this.onSlotMaskUploaded(slotIdx, []);
+                if (this.onSlotMaskUploaded) {
+                    if (isNewSlot) {
+                        this.onSlotMaskUploaded(
+                            slotIdx,
+                            tile.rowMaskSlices ?? [],
+                            tile.egoRowMaskSlices ?? []
+                        );
+                    } else if (tile.rowMaskSlices || tile.egoRowMaskSlices) {
+                        this.onSlotMaskUploaded(slotIdx, tile.rowMaskSlices, tile.egoRowMaskSlices);
+                    }
                 }
 
                 tile.needsUpdate = false;

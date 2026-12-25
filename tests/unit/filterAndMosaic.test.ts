@@ -20,6 +20,7 @@ import {
     evaluatePointMatchesFilterCpu,
     FILTER_FLAG_HAS_CAT0,
     FILTER_FLAG_HAS_CAT1,
+    FILTER_FLAG_HAS_EGO_MASK,
     FILTER_FLAG_HAS_GLOBAL,
     FILTER_FLAG_HAS_LASSO,
     FILTER_FLAG_HAS_RECT,
@@ -320,6 +321,69 @@ describe('FilterGpuResources — RDP Lasso, Float64 Projection, Idle-Slot Planne
             ),
             false
         );
+    });
+
+    it('separates user-filter vs ego-focus opacities and mask flags in GlobalFilterUniforms', () => {
+        const buf = new ArrayBuffer(GLOBAL_FILTER_UNIFORM_BYTES);
+        const f32 = new Float32Array(buf);
+        const projCtx: AxisProjectionContext = {
+            xAxis: { field: 'x_u16', transform: 'linear', domain: [0, 1], range: [0, 1] },
+            yAxis: { field: 'y_u16', transform: 'linear', domain: [0, 1], range: [0, 1] },
+            rootBounds: { minX: 0, maxX: 100, minY: 0, maxY: 100 },
+            effectiveFlipY: false,
+            colOrigins: {},
+        };
+
+        const zeroUserPlusEgo = packGlobalFilterUniforms(buf, {
+            filter: { categories: { cat_a: ['cat_0'] } },
+            hasSlotBitmask: true,
+            hasEgoSlotBitmask: true,
+            camLeft: 0.0,
+            camTop: 1.0,
+            projCtx,
+            boundChannelCols: ['cat_a', '', '', ''],
+            categories: { cat_a: ['cat_0', 'cat_1'] },
+            fallbackUnselectedOpacity: 0.0,
+            egoFocusUnselectedOpacity: 0.12,
+        });
+        assert.equal(
+            zeroUserPlusEgo.activeFlags & (FILTER_FLAG_HAS_SLOT_MASK | FILTER_FLAG_HAS_EGO_MASK),
+            FILTER_FLAG_HAS_SLOT_MASK | FILTER_FLAG_HAS_EGO_MASK
+        );
+        assert.ok(Math.abs(f32[12] - 0.12) < 1e-6);
+        assert.ok(Math.abs(f32[13] - 0.0) < 1e-6);
+
+        const nonZeroUserPlusEgo = packGlobalFilterUniforms(buf, {
+            filter: { categories: { cat_a: ['cat_0'] }, unselectedOpacity: 0.10 },
+            hasSlotBitmask: false,
+            hasEgoSlotBitmask: true,
+            camLeft: 0.0,
+            camTop: 1.0,
+            projCtx,
+            boundChannelCols: ['cat_a', '', '', ''],
+            categories: { cat_a: ['cat_0', 'cat_1'] },
+            fallbackUnselectedOpacity: 0.10,
+            egoFocusUnselectedOpacity: 0.12,
+        });
+        assert.ok(Math.abs(nonZeroUserPlusEgo.unselectedOpacity - 0.10) < 1e-6);
+        assert.ok(Math.abs(f32[12] - 0.10) < 1e-6);
+        assert.ok(Math.abs(f32[13] - 0.10) < 1e-6);
+
+        const egoOnly = packGlobalFilterUniforms(buf, {
+            filter: null,
+            hasSlotBitmask: false,
+            hasEgoSlotBitmask: true,
+            camLeft: 0.0,
+            camTop: 1.0,
+            projCtx,
+            boundChannelCols: ['', '', '', ''],
+            categories: {},
+            fallbackUnselectedOpacity: 0.0,
+            egoFocusUnselectedOpacity: 0.12,
+        });
+        assert.equal(egoOnly.activeFlags, FILTER_FLAG_HAS_EGO_MASK);
+        assert.ok(Math.abs(f32[12] - 0.12) < 1e-6);
+        assert.ok(Math.abs(f32[13] - 0.0) < 1e-6);
     });
 });
 
