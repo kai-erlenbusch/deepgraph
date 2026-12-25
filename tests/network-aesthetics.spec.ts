@@ -1527,4 +1527,437 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
         expect(pageErrors).toEqual([]);
         expect(consoleErrors).toEqual([]);
     });
+
+    test('Commit 2: concurrent set/clear of setFilteredRowIds and ego focus preserves exact rows across all 11 orderings', async ({
+        page,
+    }) => {
+        test.setTimeout(90000);
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+
+        // 1,000 rows (`row_id` 0..999):
+        // - Row 0 at (-60, 0): in user500 AND in ego3
+        // - Row 1 at (-60, 45): in user500 AND in ego3
+        // - Row 2 at (0, 0): in user500, OUTSIDE ego3
+        // - Row 700 at (60, 0): OUTSIDE user500, IN ego3
+        // Remaining rows 3..699, 701..999 placed cleanly off sentinel sample centers at y = -65.
+        const rows1k: SyntheticFixtureRow[] = [];
+        for (let i = 0; i < 1000; i++) {
+            let x = -90 + (i % 180);
+            let y = -65 - (Math.floor(i / 180) * 4);
+            let deg = 25;
+            if (i === 0) {
+                x = -60;
+                y = 0;
+                deg = 95;
+            } else if (i === 1) {
+                x = -60;
+                y = 45;
+                deg = 95;
+            } else if (i === 2) {
+                x = 0;
+                y = 0;
+                deg = 95;
+            } else if (i === 700) {
+                x = 60;
+                y = 0;
+                deg = 95;
+            }
+            rows1k.push({
+                id: BigInt(i),
+                x,
+                y,
+                catIdx: 0,
+                deg,
+                epochVal: i,
+                name: `Node ${i}`,
+            });
+        }
+        const archive1kB64 = buildSingleTileArchiveB64(rows1k, ['g0']);
+
+        await page.route('**/__commit2_concurrent_filters.html', (route) =>
+            route.fulfill({
+                status: 200,
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><html><body style="margin:0;background:#000">
+                    <div id="stage" style="width:640px;height:420px;"></div>
+                </body></html>`,
+            })
+        );
+        await page.goto('/__commit2_concurrent_filters.html');
+
+        const outcomes = await page.evaluate(
+            async ({ pref, b64 }) => {
+                const { installGpuStatsInstrumentation, getGpuStats } = await import(
+                    '/tests/helpers/gpuStats.ts'
+                );
+                installGpuStatsInstrumentation();
+                const { Deepgraph } = await import('/src/index.ts');
+                const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+                const { projectDataToWorld64 } = await import('/src/core/FilterGpuResources.ts');
+
+                const bin = atob(b64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const source = {
+                    key: 'commit2-1k',
+                    async getBytes(offset: number, length: number) {
+                        const s = Math.max(0, Math.min(bytes.byteLength, offset));
+                        const e = Math.max(s, Math.min(bytes.byteLength, s + length));
+                        return { data: bytes.slice(s, e).buffer };
+                    },
+                };
+
+                const stage = document.getElementById('stage')!;
+                const staticEdges = [
+                    {
+                        sourceRowId: 0,
+                        targetRowId: 1,
+                        source: { x: -60, y: 0 },
+                        target: { x: -60, y: 45 },
+                        directed: false,
+                        curvature: 0,
+                    },
+                    {
+                        sourceRowId: 0,
+                        targetRowId: 700,
+                        source: { x: -60, y: 0 },
+                        target: { x: 60, y: 0 },
+                        directed: false,
+                        curvature: 0,
+                    },
+                ];
+
+                // Use static edges without async `resolveEdges` so clicking Hub 0 triggers `applyEgoFocusIsolation` synchronously!
+                const plot = await Deepgraph.create(stage, {
+                    url: source,
+                    powerPreference: pref,
+                    egoFocusMode: 'isolate',
+                    focusUnselectedOpacity: 0.12,
+                    encoding: {
+                        color: { field: 'deg', scale: [0x38bdf8, 0xff3366], domain: [0, 100] },
+                        size: { field: 'deg', domain: [0, 100], range: [3.0, 14.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#000000',
+                    },
+                    edges: staticEdges,
+                    edgeStyle: { opacity: 0.0, width: 0.5, curvature: 0, directed: false },
+                    pinnedEdgeStyle: { opacity: 0.0, width: 0.5, curvature: 0, directed: false },
+                });
+
+                const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+                const dl = performance.now() + 5000;
+                while (performance.now() < dl) {
+                    const tm = diag.getTileManager();
+                    const shown = diag.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0
+                    );
+                    if (
+                        shown.length > 0 &&
+                        shown.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+                        tm.loadingTiles.size === 0
+                    ) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 25));
+                }
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+                const canvas = stage.querySelector('canvas')!;
+                const toCss = (dx: number, dy: number) => {
+                    const { current } = (plot as any).buildProjectionContexts((plot as any).session);
+                    const cam = (plot as any).rendererWrapper.camera;
+                    const cl = cam.position.x + cam.left / cam.zoom;
+                    const cr = cam.position.x + cam.right / cam.zoom;
+                    const cb = cam.position.y + cam.bottom / cam.zoom;
+                    const ct = cam.position.y + cam.top / cam.zoom;
+                    const w = projectDataToWorld64(dx, dy, current);
+                    const rect = canvas.getBoundingClientRect();
+                    return {
+                        x: ((w.worldX - cl) / (cr - cl)) * rect.width,
+                        y: ((ct - w.worldY) / (ct - cb)) * rect.height,
+                    };
+                };
+                const readImg = async () => {
+                    const resp = await fetch(canvas.toDataURL('image/png'));
+                    const bmp = await createImageBitmap(await resp.blob());
+                    const oc = new OffscreenCanvas(bmp.width, bmp.height);
+                    const ctx = oc.getContext('2d')!;
+                    ctx.drawImage(bmp, 0, 0);
+                    bmp.close();
+                    return ctx.getImageData(0, 0, oc.width, oc.height);
+                };
+                const sampleMax = (img: ImageData, pt: { x: number; y: number }) => {
+                    const rect = canvas.getBoundingClientRect();
+                    const px = Math.max(
+                        0,
+                        Math.min(img.width - 1, Math.round((pt.x / rect.width) * img.width))
+                    );
+                    const py = Math.max(
+                        0,
+                        Math.min(img.height - 1, Math.round((pt.y / rect.height) * img.height))
+                    );
+                    const idx = (py * img.width + px) * 4;
+                    return Math.max(img.data[idx], img.data[idx + 1], img.data[idx + 2]);
+                };
+
+                const pRow0 = toCss(-60, 0);
+                const pRow2 = toCss(0, 0);
+                const pRow700 = toCss(60, 0);
+
+                const user500 = new Uint32Array(500);
+                for (let i = 0; i < 500; i++) user500[i] = i;
+                const user100 = new Uint32Array(100);
+                for (let i = 0; i < 100; i++) user100[i] = i;
+                const ego3 = new BigUint64Array([0n, 1n, 700n]);
+
+                const setEgo = (): Promise<void> => (plot as any).applyEgoFocusIsolation(ego3);
+                const clearEgo = (): Promise<void> => (plot as any).applyEgoFocusIsolation(null);
+
+                const resetClean = async (initUser: boolean, initEgo: boolean) => {
+                    await plot.setFilteredRowIds(initUser ? user500 : null);
+                    await (plot as any).applyEgoFocusIsolation(initEgo ? ego3 : null);
+                    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                };
+
+                const inspectState = async (name: string) => {
+                    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                    const slotIdx = diag.tileStore.tileKeyToSlot.get('0/0/0')!;
+                    let fgSelected = 0;
+                    let userSelected = 0;
+                    for (let r = 0; r < 1000; r++) {
+                        if (diag.filterResources.isSlotRowSelected(slotIdx, r)) fgSelected++;
+                        if (diag.filterResources.isUserSlotRowSelected(slotIdx, r)) userSelected++;
+                    }
+                    const img = await readImg();
+                    return {
+                        name,
+                        fgSelected,
+                        userSelected,
+                        hasUserMask: Boolean(diag.filterResources.hasUserSlotBitmask),
+                        hasEgoMask: Boolean(diag.filterResources.hasEgoSlotBitmask),
+                        hasActiveEgoIsolation: Boolean((plot as any).hasActiveEgoIsolation),
+                        row0Px: sampleMax(img, pRow0),
+                        row2Px: sampleMax(img, pRow2),
+                        row700Px: sampleMax(img, pRow700),
+                    };
+                };
+
+                const cases = [];
+
+                // 1. Set user (500), Set ego (3) -> 2 fg, 500 user
+                await resetClean(false, false);
+                await Promise.all([plot.setFilteredRowIds(user500), setEgo()]);
+                cases.push(await inspectState('1_setUser_setEgo'));
+
+                // 2. Set ego (3), Set user (500) -> 2 fg, 500 user
+                await resetClean(false, false);
+                await Promise.all([setEgo(), plot.setFilteredRowIds(user500)]);
+                cases.push(await inspectState('2_setEgo_setUser'));
+
+                // 3. (ego active) Set user (500), Clear ego -> 500 fg, 500 user
+                await resetClean(false, true);
+                await Promise.all([plot.setFilteredRowIds(user500), clearEgo()]);
+                cases.push(await inspectState('3_setUser_clearEgo'));
+
+                // 4. (ego active) Clear ego, Set user (500) -> 500 fg, 500 user
+                await resetClean(false, true);
+                await Promise.all([clearEgo(), plot.setFilteredRowIds(user500)]);
+                cases.push(await inspectState('4_clearEgo_setUser'));
+
+                // 5. (user active) Set ego (3), Clear user -> 3 fg, 1000 user
+                await resetClean(true, false);
+                await Promise.all([setEgo(), plot.setFilteredRowIds(null)]);
+                cases.push(await inspectState('5_setEgo_clearUser'));
+
+                // 6. (user active) Clear user, Set ego (3) -> 3 fg, 1000 user
+                await resetClean(true, false);
+                await Promise.all([plot.setFilteredRowIds(null), setEgo()]);
+                cases.push(await inspectState('6_clearUser_setEgo'));
+
+                // 7. (both active) Clear user, Clear ego -> 1000 fg, 1000 user
+                await resetClean(true, true);
+                await Promise.all([plot.setFilteredRowIds(null), clearEgo()]);
+                cases.push(await inspectState('7_clearUser_clearEgo'));
+
+                // 8. (both active) Clear ego, Clear user -> 1000 fg, 1000 user
+                await resetClean(true, true);
+                await Promise.all([clearEgo(), plot.setFilteredRowIds(null)]);
+                cases.push(await inspectState('8_clearEgo_clearUser'));
+
+                // 9. Set user (500), Set ego (3), Clear ego -> 500 fg, 500 user
+                await resetClean(false, false);
+                await Promise.all([plot.setFilteredRowIds(user500), setEgo(), clearEgo()]);
+                cases.push(await inspectState('9_setUser_setEgo_clearEgo'));
+
+                // 10. Set ego (3), Set user (500), Clear user -> 3 fg, 1000 user
+                await resetClean(false, false);
+                await Promise.all([setEgo(), plot.setFilteredRowIds(user500), plot.setFilteredRowIds(null)]);
+                cases.push(await inspectState('10_setEgo_setUser_clearUser'));
+
+                // 11. Set user (500), Set ego (3), Set user (100) -> 2 fg, 100 user (same-kind coalescing)
+                await resetClean(false, false);
+                await Promise.all([
+                    plot.setFilteredRowIds(user500),
+                    setEgo(),
+                    plot.setFilteredRowIds(user100),
+                ]);
+                cases.push(await inspectState('11_setUser500_setEgo_setUser100'));
+
+                plot.destroy();
+                return { cases, gpuStats: getGpuStats() };
+            },
+            { pref: expectedPowerPref, b64: archive1kB64 }
+        );
+
+        console.log('[Commit 2 11-Orderings Summary]', JSON.stringify(outcomes.cases));
+
+        const expected: Record<
+            string,
+            {
+                fg: number;
+                user: number;
+                hasUser: boolean;
+                hasEgo: boolean;
+                r0Bright: boolean;
+                r2State: 'bright' | 'faded';
+                r700State: 'bright' | 'faded' | 'hidden';
+            }
+        > = {
+            '1_setUser_setEgo': {
+                fg: 2,
+                user: 500,
+                hasUser: true,
+                hasEgo: true,
+                r0Bright: true,
+                r2State: 'faded',
+                r700State: 'hidden',
+            },
+            '2_setEgo_setUser': {
+                fg: 2,
+                user: 500,
+                hasUser: true,
+                hasEgo: true,
+                r0Bright: true,
+                r2State: 'faded',
+                r700State: 'hidden',
+            },
+            '3_setUser_clearEgo': {
+                fg: 500,
+                user: 500,
+                hasUser: true,
+                hasEgo: false,
+                r0Bright: true,
+                r2State: 'bright',
+                r700State: 'hidden',
+            },
+            '4_clearEgo_setUser': {
+                fg: 500,
+                user: 500,
+                hasUser: true,
+                hasEgo: false,
+                r0Bright: true,
+                r2State: 'bright',
+                r700State: 'hidden',
+            },
+            '5_setEgo_clearUser': {
+                fg: 3,
+                user: 1000,
+                hasUser: false,
+                hasEgo: true,
+                r0Bright: true,
+                r2State: 'faded',
+                r700State: 'bright',
+            },
+            '6_clearUser_setEgo': {
+                fg: 3,
+                user: 1000,
+                hasUser: false,
+                hasEgo: true,
+                r0Bright: true,
+                r2State: 'faded',
+                r700State: 'bright',
+            },
+            '7_clearUser_clearEgo': {
+                fg: 1000,
+                user: 1000,
+                hasUser: false,
+                hasEgo: false,
+                r0Bright: true,
+                r2State: 'bright',
+                r700State: 'bright',
+            },
+            '8_clearEgo_clearUser': {
+                fg: 1000,
+                user: 1000,
+                hasUser: false,
+                hasEgo: false,
+                r0Bright: true,
+                r2State: 'bright',
+                r700State: 'bright',
+            },
+            '9_setUser_setEgo_clearEgo': {
+                fg: 500,
+                user: 500,
+                hasUser: true,
+                hasEgo: false,
+                r0Bright: true,
+                r2State: 'bright',
+                r700State: 'hidden',
+            },
+            '10_setEgo_setUser_clearUser': {
+                fg: 3,
+                user: 1000,
+                hasUser: false,
+                hasEgo: true,
+                r0Bright: true,
+                r2State: 'faded',
+                r700State: 'bright',
+            },
+            '11_setUser500_setEgo_setUser100': {
+                fg: 2,
+                user: 100,
+                hasUser: true,
+                hasEgo: true,
+                r0Bright: true,
+                r2State: 'faded',
+                r700State: 'hidden',
+            },
+        };
+
+        expect(outcomes.cases).toHaveLength(11);
+        for (const c of outcomes.cases) {
+            const exp = expected[c.name];
+            expect(c.fgSelected, `${c.name} fgSelected`).toBe(exp.fg);
+            expect(c.userSelected, `${c.name} userSelected`).toBe(exp.user);
+            expect(c.hasUserMask, `${c.name} hasUserMask`).toBe(exp.hasUser);
+            expect(c.hasEgoMask, `${c.name} hasEgoMask`).toBe(exp.hasEgo);
+            expect(c.hasActiveEgoIsolation, `${c.name} hasActiveEgoIsolation`).toBe(exp.hasEgo);
+            if (exp.r0Bright) {
+                expect(c.row0Px, `${c.name} row0Px`).toBeGreaterThanOrEqual(200);
+            }
+            if (exp.r2State === 'bright') {
+                expect(c.row2Px, `${c.name} row2Px bright`).toBeGreaterThanOrEqual(200);
+            } else {
+                expect(c.row2Px, `${c.name} row2Px faded`).toBeGreaterThan(10);
+                expect(c.row2Px, `${c.name} row2Px faded`).toBeLessThan(60);
+            }
+            if (exp.r700State === 'bright') {
+                expect(c.row700Px, `${c.name} row700Px bright`).toBeGreaterThanOrEqual(200);
+            } else if (exp.r700State === 'hidden') {
+                expect(c.row700Px, `${c.name} row700Px hidden`).toBe(0);
+            }
+        }
+
+        expect(outcomes.gpuStats.liveDevices).toBe(0);
+        expect(outcomes.gpuStats.liveBuffers).toBe(0);
+        expect(outcomes.gpuStats.liveBytes).toBe(0);
+        expect(pageErrors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+    });
 });

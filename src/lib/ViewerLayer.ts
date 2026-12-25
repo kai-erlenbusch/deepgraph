@@ -129,7 +129,6 @@ export class ViewerLayer implements DeepgraphPlot {
     private focusUnselectedOpacity = 0.12;
     private hasActiveEgoIsolation = false;
     private egoFocusSeq = 0;
-    private pointMaskApplySeq = 0;
     private enableRowIdIndex: boolean;
     private maxSelectedRowIds?: number;
     private probedMarkerRowIdAllowed = new Map<bigint, boolean>();
@@ -1372,7 +1371,6 @@ export class ViewerLayer implements DeepgraphPlot {
         }
         const resetSeq = ++this.rowIdFilterSeq;
         this.egoFocusSeq++;
-        this.pointMaskApplySeq++;
         this.activeRowIdFilterSeq = resetSeq;
         this.isRowIdFilterInFlight = false;
         this.hasActiveEgoIsolation = false;
@@ -2168,6 +2166,7 @@ export class ViewerLayer implements DeepgraphPlot {
             if (this.session) {
                 await this.session.setRowIdFilter(null);
                 if (this.destroyed || seq !== this.rowIdFilterSeq) return;
+                this.filterResources.clearUserSlotBitmasks();
             }
             this.renderLoop.markDirty();
             return;

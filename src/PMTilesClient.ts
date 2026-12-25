@@ -189,7 +189,10 @@ export class PMTilesClient {
     >();
     private retainRowIds = false;
     private hasActiveRowIdFilter = false;
-    private rowIdFilterGen = 0;
+    private hasActiveEgoRowIdFilter = false;
+    private userRowIdFilterGen = 0;
+    private egoRowIdFilterGen = 0;
+    private rowIdFilterQueue: Promise<void> = Promise.resolve();
     private retainedFilterBufferBytes = 0;
     private indexedTileKeys = new Set<string>();
     private tileRowIndexBytes = new Map<string, number>();
@@ -437,10 +440,12 @@ export class PMTilesClient {
         this.rawPickTileCacheBytes = 0;
         this.workerCachedRowKey.clear();
         if (clearRowIds) {
-            this.rowIdFilterGen++;
+            this.userRowIdFilterGen++;
+            this.egoRowIdFilterGen++;
             this.indexedTileKeys.clear();
             this.tileRowIndexBytes.clear();
             this.hasActiveRowIdFilter = false;
+            this.hasActiveEgoRowIdFilter = false;
             this.retainedFilterBufferBytes = 0;
         }
         for (const inflight of this.inFlightPickTileFetches.values()) {
@@ -466,7 +471,7 @@ export class PMTilesClient {
     public setRetainRowIds(enabled: boolean): void {
         if (this.destroyed || this.retainRowIds === enabled) return;
         this.retainRowIds = enabled;
-        if (!enabled && !this.hasActiveRowIdFilter) {
+        if (!enabled && !this.hasActiveRowIdFilter && !this.hasActiveEgoRowIdFilter) {
             this.indexedTileKeys.clear();
             this.tileRowIndexBytes.clear();
         }
@@ -523,11 +528,19 @@ export class PMTilesClient {
                                     ) {
                                         this.tileRowIndexBytes.set(key, res.rowIndexBytes);
                                     }
-                                    if (Array.isArray(res.slices) && res.slices.length > 0) {
+                                    if (
+                                        this.hasActiveRowIdFilter &&
+                                        Array.isArray(res.slices) &&
+                                        res.slices.length > 0
+                                    ) {
                                         const t = this.activeTiles.get(key);
                                         if (t) t.rowMaskSlices = res.slices;
                                     }
-                                    if (Array.isArray(res.egoSlices) && res.egoSlices.length > 0) {
+                                    if (
+                                        this.hasActiveEgoRowIdFilter &&
+                                        Array.isArray(res.egoSlices) &&
+                                        res.egoSlices.length > 0
+                                    ) {
                                         const t = this.activeTiles.get(key);
                                         if (t) t.egoRowMaskSlices = res.egoSlices;
                                     }
@@ -548,11 +561,20 @@ export class PMTilesClient {
         );
     }
 
+    private enqueueRowIdFilterOp<T>(fn: () => Promise<T>): Promise<T> {
+        const run = this.rowIdFilterQueue.then(fn, fn);
+        this.rowIdFilterQueue = run.then(
+            () => undefined,
+            () => undefined
+        );
+        return run;
+    }
+
     /**
-     * Compiles `32 KiB` (`262,144`-bit) per-slot visibility masks across all workers off the main thread.
-     * Returns a map of `tileKey -> ArrayBuffer[]` slices for currently resident tiles.
+     * Compiles `32 KiB` (`262,144`-bit) per-slot user visibility masks across all workers off the main thread.
+     * Serialized with `setEgoRowIdFilter` through a single coalescing queue so concurrent calls never lose filters.
      */
-    public async setRowIdFilter(
+    public setRowIdFilter(
         ids: Iterable<number | bigint | string> | Uint32Array | BigUint64Array | null,
         probeRowIds?: BigUint64Array | null
     ): Promise<{
@@ -560,11 +582,61 @@ export class PMTilesClient {
         probeMatches: Uint8Array | null;
         hasEffectiveMask: boolean;
     }> {
-        const result = new Map<string, ArrayBuffer[]>();
         if (this.destroyed) {
+            return Promise.resolve({
+                masks: new Map(),
+                probeMatches: null,
+                hasEffectiveMask: false,
+            });
+        }
+        const myGen = ++this.userRowIdFilterGen;
+        if (ids === null) {
+            this.hasActiveRowIdFilter = false;
+            for (const tile of this.activeTiles.values()) {
+                delete tile.rowMaskSlices;
+            }
+        }
+        return this.enqueueRowIdFilterOp(() =>
+            this.executeSetRowIdFilter(ids, probeRowIds, myGen)
+        );
+    }
+
+    private async broadcastWorkerFilterClear(
+        action: 'set_rowid_filter' | 'set_ego_rowid_filter'
+    ): Promise<boolean> {
+        let hasAnyActiveFilter = false;
+        await Promise.all(
+            this.allWorkers.map(
+                (worker) =>
+                    new Promise<void>((resolve, reject) => {
+                        const id = `filtclr_${++this.nextReqId}`;
+                        this.workerRpcResolvers.set(id, {
+                            resolve: (res) => {
+                                if (res?.hasAnyActiveFilter) hasAnyActiveFilter = true;
+                                resolve();
+                            },
+                            reject,
+                        });
+                        worker.postMessage({ action, id, hasFilter: false });
+                    })
+            )
+        );
+        return hasAnyActiveFilter;
+    }
+
+    private async executeSetRowIdFilter(
+        ids: Iterable<number | bigint | string> | Uint32Array | BigUint64Array | null,
+        probeRowIds: BigUint64Array | null | undefined,
+        myGen: number
+    ): Promise<{
+        masks: Map<string, ArrayBuffer[]>;
+        probeMatches: Uint8Array | null;
+        hasEffectiveMask: boolean;
+    }> {
+        const result = new Map<string, ArrayBuffer[]>();
+        if (this.destroyed || myGen !== this.userRowIdFilterGen) {
             return { masks: result, probeMatches: null, hasEffectiveMask: false };
         }
-        const myGen = ++this.rowIdFilterGen;
 
         if (ids === null) {
             this.hasActiveRowIdFilter = false;
@@ -572,31 +644,14 @@ export class PMTilesClient {
             for (const tile of this.activeTiles.values()) {
                 delete tile.rowMaskSlices;
             }
-            let hasAnyActiveFilter = false;
-            await Promise.all(
-                this.allWorkers.map(
-                    (worker) =>
-                        new Promise<{ key: string; slices: ArrayBuffer[] }[]>((resolve, reject) => {
-                            const id = `rowfilt_${++this.nextReqId}`;
-                            this.workerRpcResolvers.set(id, {
-                                resolve: (res) => {
-                                    if (res?.hasAnyActiveFilter) hasAnyActiveFilter = true;
-                                    resolve(res?.masks ?? []);
-                                },
-                                reject,
-                            });
-                            worker.postMessage({
-                                action: 'set_rowid_filter',
-                                id,
-                                hasFilter: false,
-                            });
-                        })
-                )
-            );
-            if (this.destroyed || myGen !== this.rowIdFilterGen) {
+            const hasAnyActiveFilter = await this.broadcastWorkerFilterClear('set_rowid_filter');
+            if (this.destroyed || myGen !== this.userRowIdFilterGen) {
                 return { masks: result, probeMatches: null, hasEffectiveMask: false };
             }
-            if (!hasAnyActiveFilter && !this.retainRowIds) {
+            for (const tile of this.activeTiles.values()) {
+                delete tile.rowMaskSlices;
+            }
+            if (!hasAnyActiveFilter && !this.retainRowIds && !this.hasActiveEgoRowIdFilter) {
                 this.indexedTileKeys.clear();
                 this.tileRowIndexBytes.clear();
             }
@@ -656,7 +711,7 @@ export class PMTilesClient {
 
         this.setRetainRowIds(true);
         await this.ensureResidentTilesIndexed();
-        if (this.destroyed || myGen !== this.rowIdFilterGen) {
+        if (this.destroyed || myGen !== this.userRowIdFilterGen) {
             return { masks: result, probeMatches: null, hasEffectiveMask: false };
         }
         this.hasActiveRowIdFilter = true;
@@ -704,7 +759,7 @@ export class PMTilesClient {
                     })
             )
         );
-        if (this.destroyed || myGen !== this.rowIdFilterGen) {
+        if (this.destroyed || myGen !== this.userRowIdFilterGen) {
             return { masks: result, probeMatches: null, hasEffectiveMask: false };
         }
 
@@ -722,42 +777,45 @@ export class PMTilesClient {
 
     /**
      * Updates or clears the lightweight 1-hop ego-focus `row_id` slot inside all workers
-     * (`0 B` main-thread retention of `userFilter`, intersecting with any active `userFilter` in-worker).
+     * (`0 B` main-thread retention of `userFilter`, serialized with `setRowIdFilter`).
      */
-    public async setEgoRowIdFilter(
+    public setEgoRowIdFilter(
         egoIds: BigUint64Array | null
     ): Promise<{ masks: Map<string, ArrayBuffer[]>; hasEffectiveMask: boolean }> {
-        const result = new Map<string, ArrayBuffer[]>();
-        if (this.destroyed) return { masks: result, hasEffectiveMask: false };
-        const myGen = ++this.rowIdFilterGen;
-
+        if (this.destroyed) {
+            return Promise.resolve({ masks: new Map(), hasEffectiveMask: false });
+        }
+        const myGen = ++this.egoRowIdFilterGen;
         if (egoIds === null) {
+            this.hasActiveEgoRowIdFilter = false;
             for (const tile of this.activeTiles.values()) {
                 delete tile.egoRowMaskSlices;
             }
-            let hasAnyActiveFilter = false;
-            await Promise.all(
-                this.allWorkers.map(
-                    (worker) =>
-                        new Promise<{ key: string; slices: ArrayBuffer[] }[]>((resolve, reject) => {
-                            const id = `egofilt_${++this.nextReqId}`;
-                            this.workerRpcResolvers.set(id, {
-                                resolve: (res) => {
-                                    if (res?.hasAnyActiveFilter) hasAnyActiveFilter = true;
-                                    resolve(res?.masks ?? []);
-                                },
-                                reject,
-                            });
-                            worker.postMessage({
-                                action: 'set_ego_rowid_filter',
-                                id,
-                                hasFilter: false,
-                            });
-                        })
-                )
-            );
-            if (this.destroyed || myGen !== this.rowIdFilterGen) {
+        }
+        return this.enqueueRowIdFilterOp(() => this.executeSetEgoRowIdFilter(egoIds, myGen));
+    }
+
+    private async executeSetEgoRowIdFilter(
+        egoIds: BigUint64Array | null,
+        myGen: number
+    ): Promise<{ masks: Map<string, ArrayBuffer[]>; hasEffectiveMask: boolean }> {
+        const result = new Map<string, ArrayBuffer[]>();
+        if (this.destroyed || myGen !== this.egoRowIdFilterGen) {
+            return { masks: result, hasEffectiveMask: false };
+        }
+
+        if (egoIds === null) {
+            this.hasActiveEgoRowIdFilter = false;
+            for (const tile of this.activeTiles.values()) {
+                delete tile.egoRowMaskSlices;
+            }
+            const hasAnyActiveFilter =
+                await this.broadcastWorkerFilterClear('set_ego_rowid_filter');
+            if (this.destroyed || myGen !== this.egoRowIdFilterGen) {
                 return { masks: result, hasEffectiveMask: false };
+            }
+            for (const tile of this.activeTiles.values()) {
+                delete tile.egoRowMaskSlices;
             }
             if (!hasAnyActiveFilter && !this.retainRowIds && !this.hasActiveRowIdFilter) {
                 this.indexedTileKeys.clear();
@@ -768,9 +826,10 @@ export class PMTilesClient {
 
         this.setRetainRowIds(true);
         await this.ensureResidentTilesIndexed();
-        if (this.destroyed || myGen !== this.rowIdFilterGen) {
+        if (this.destroyed || myGen !== this.egoRowIdFilterGen) {
             return { masks: result, hasEffectiveMask: false };
         }
+        this.hasActiveEgoRowIdFilter = true;
 
         const workerResponses = await Promise.all(
             this.allWorkers.map(
@@ -795,7 +854,7 @@ export class PMTilesClient {
                     })
             )
         );
-        if (this.destroyed || myGen !== this.rowIdFilterGen) {
+        if (this.destroyed || myGen !== this.egoRowIdFilterGen) {
             return { masks: result, hasEffectiveMask: false };
         }
         for (const masks of workerResponses) {
@@ -1450,10 +1509,12 @@ export class PMTilesClient {
             rpcReq.reject(new Error('PMTilesClient destroyed'));
         }
         this.workerRpcResolvers.clear();
-        this.rowIdFilterGen++;
+        this.userRowIdFilterGen++;
+        this.egoRowIdFilterGen++;
         this.indexedTileKeys.clear();
         this.tileRowIndexBytes.clear();
         this.hasActiveRowIdFilter = false;
+        this.hasActiveEgoRowIdFilter = false;
         this.retainedFilterBufferBytes = 0;
         for (const worker of this.allWorkers) {
             worker.terminate();
@@ -1588,10 +1649,14 @@ export class PMTilesClient {
                     numRows,
                     needsUpdate: true,
                     uploadedToGpu: false,
-                    ...(Array.isArray(data.rowMaskSlices) && data.rowMaskSlices.length > 0
+                    ...(this.hasActiveRowIdFilter &&
+                    Array.isArray(data.rowMaskSlices) &&
+                    data.rowMaskSlices.length > 0
                         ? { rowMaskSlices: data.rowMaskSlices }
                         : {}),
-                    ...(Array.isArray(data.egoRowMaskSlices) && data.egoRowMaskSlices.length > 0
+                    ...(this.hasActiveEgoRowIdFilter &&
+                    Array.isArray(data.egoRowMaskSlices) &&
+                    data.egoRowMaskSlices.length > 0
                         ? { egoRowMaskSlices: data.egoRowMaskSlices }
                         : {}),
                 };
@@ -1933,7 +1998,10 @@ export class PMTilesClient {
                 requestedColumns: this.requestedColumns,
                 pooledColumns,
                 colOrigins: this.colOrigins,
-                retainRowIds: this.retainRowIds || this.hasActiveRowIdFilter,
+                retainRowIds:
+                    this.retainRowIds ||
+                    this.hasActiveRowIdFilter ||
+                    this.hasActiveEgoRowIdFilter,
             };
             this.dispatchToWorker(payload, transferables, signal);
         });
