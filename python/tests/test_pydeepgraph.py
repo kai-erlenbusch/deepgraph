@@ -1562,3 +1562,95 @@ def test_priority2_ego_focus_mode_hover_vs_click_limits_and_disc_kwargs(
         assert w.label_style == {"maxVisible": 16}
         w.set_labels(None)
         assert w.labels == []
+
+
+def test_arxiv_research_network_atlas_layout_and_computed_groups_wording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 3: Peripheral small groups in `marimo_research_network.py` stay cohesive, non-overlapping,
+    and under 1% median map-width link length, with honest `'24 computed groups'` wording."""
+    nb_path = Path(__file__).resolve().parents[1] / "examples" / "marimo_research_network.py"
+    src_text = nb_path.read_text(encoding="utf-8")
+    assert '"24 computed groups"' in src_text
+    assert '"24 Research Communities"' not in src_text
+    assert "p2_arxiv_net_v3" in src_text
+
+    monkeypatch.setenv("PYDEEPGRAPH_CACHE_DIR", str(tmp_path))
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_marimo_research_network_check", nb_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Execute the first two Marimo cells (imports -> asset builder) to materialize `nodes_pq`
+    cells = list(mod.app._cell_manager.cell_data())
+    _, defs0 = cells[0].cell.run()
+    cell1_kwargs = {k: v for k, v in defs0.items() if k in cells[1].cell._cell.refs}
+    _, defs1 = cells[1].cell.run(**cell1_kwargs)
+    nodes_tbl = pq.read_table(defs1["net_nodes_pq"])
+    raw_tbl = pq.read_table(defs1["network_input_pq"])
+
+    x = nodes_tbl["x"].to_numpy()
+    y = nodes_tbl["y"].to_numpy()
+    x_atlas = nodes_tbl["x_atlas"].to_numpy()
+    y_atlas = nodes_tbl["y_atlas"].to_numpy()
+    communities = nodes_tbl["community"].to_pylist()
+    n_nodes = len(x)
+
+    u_raw = raw_tbl["source_id"].to_numpy()
+    v_raw = raw_tbl["target_id"].to_numpy()
+    w_raw = raw_tbl["weight"].to_numpy()
+    valid = (u_raw != v_raw) & np.isfinite(w_raw) & (w_raw > 0)
+    u = np.minimum(u_raw[valid], v_raw[valid]).astype(np.int32)
+    v = np.maximum(u_raw[valid], v_raw[valid]).astype(np.int32)
+
+    is_periph = np.array([c == "Independent Groups" for c in communities], dtype=bool)
+    assert int(is_periph.sum()) == 2865
+
+    parent = np.arange(n_nodes, dtype=np.int32)
+
+    def _find(idx: int) -> int:
+        while parent[idx] != idx:
+            parent[idx] = parent[parent[idx]]
+            idx = int(parent[idx])
+        return idx
+
+    p_edges = is_periph[u] & is_periph[v]
+    for eu, ev in zip(u[p_edges].tolist(), v[p_edges].tolist(), strict=False):
+        ru, rv = _find(int(eu)), _find(int(ev))
+        if ru != rv:
+            parent[rv] = ru
+
+    groups: dict[int, list[int]] = {}
+    for nid in np.flatnonzero(is_periph).tolist():
+        groups.setdefault(_find(int(nid)), []).append(int(nid))
+    assert len(groups) == 1187
+
+    centers: list[tuple[float, float]] = []
+    radii: list[float] = []
+    for members in groups.values():
+        idx_arr = np.asarray(members, dtype=np.int32)
+        rel_orig_x = (x[idx_arr] - float(np.mean(x[idx_arr]))) * 0.78
+        rel_orig_y = (y[idx_arr] - float(np.mean(y[idx_arr]))) * 0.78
+        cx_g = float(np.mean(x_atlas[idx_arr]))
+        cy_g = float(np.mean(y_atlas[idx_arr]))
+        rel_atlas_x = x_atlas[idx_arr] - cx_g
+        rel_atlas_y = y_atlas[idx_arr] - cy_g
+        np.testing.assert_allclose(rel_atlas_x, rel_orig_x, atol=1e-9)
+        np.testing.assert_allclose(rel_atlas_y, rel_orig_y, atol=1e-9)
+        centers.append((cx_g, cy_g))
+        radii.append(float(np.hypot(rel_atlas_x, rel_atlas_y).max()) if len(idx_arr) > 1 else 0.0)
+
+    c_xy = np.asarray(centers, dtype=np.float64)
+    r_arr = np.asarray(radii, dtype=np.float64)
+    overlap_pairs = 0
+    for i in range(len(r_arr)):
+        dists = np.hypot(c_xy[i + 1 :, 0] - c_xy[i, 0], c_xy[i + 1 :, 1] - c_xy[i, 1])
+        overlap_pairs += int(np.sum(dists <= r_arr[i] + r_arr[i + 1 :] + 1e-6))
+    assert overlap_pairs == 0
+
+    atlas_width = float(max(x_atlas.max() - x_atlas.min(), y_atlas.max() - y_atlas.min()))
+    periph_link_lengths = np.hypot(x_atlas[u[p_edges]] - x_atlas[v[p_edges]], y_atlas[u[p_edges]] - y_atlas[v[p_edges]])
+    median_pct = float(np.median(periph_link_lengths) / atlas_width * 100.0)
+    assert median_pct < 1.0

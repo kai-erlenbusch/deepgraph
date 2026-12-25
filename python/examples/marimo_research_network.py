@@ -254,7 +254,7 @@ def _(Path, dg, duckdb, get_cache_dir, hashlib, json, math, np, os, pa, pq, uuid
     def _load_or_build_research_network_assets(input_pq: Path):
         st = input_pq.stat()
         cache_tag = hashlib.sha256(
-            f"{input_pq.name}:{st.st_size}:{st.st_mtime_ns}:p2_arxiv_net_v2".encode()
+            f"{input_pq.name}:{st.st_size}:{st.st_mtime_ns}:p2_arxiv_net_v3".encode()
         ).hexdigest()[:20]
         cdir = get_cache_dir()
         nodes_pq = cdir / f"net_nodes_{cache_tag}.parquet"
@@ -444,27 +444,87 @@ def _(Path, dg, duckdb, get_cache_dir, hashlib, json, math, np, os, pa, pq, uuid
 
             periph_nodes = np.flatnonzero(~giant_mask)
             if len(periph_nodes) > 0:
-                g_rad_atlas = (
-                    float(
-                        np.percentile(
-                            np.hypot(x_atlas[giant_mask] - cx_global, y_atlas[giant_mask] - cy_global),
-                            98.5,
-                        )
-                    )
+                giant_radii = (
+                    np.hypot(x_atlas[giant_mask] - cx_global, y_atlas[giant_mask] - cy_global)
                     if np.any(giant_mask)
-                    else 30.0
+                    else np.asarray([30.0], dtype=np.float64)
                 )
-                ring_r0 = g_rad_atlas * 1.12
-                golden = math.pi * (3.0 - math.sqrt(5.0))
-                # Keep connected pairs in peripheral components adjacent along the orbital ring
-                p_order = periph_nodes[
-                    np.argsort(np.arctan2(y_pos[periph_nodes] - cy_global, x_pos[periph_nodes] - cx_global))
-                ]
-                for idx_p, nid in enumerate(p_order.tolist()):
-                    ang = idx_p * golden
-                    rad_p = ring_r0 + (idx_p / max(1, len(p_order))) * (g_rad_atlas * 0.14)
-                    x_atlas[nid] = cx_global + rad_p * math.cos(ang)
-                    y_atlas[nid] = cy_global + rad_p * math.sin(ang)
+                g_rad_p985 = float(np.percentile(giant_radii, 98.5))
+                g_rad_max = float(np.max(giant_radii))
+
+                # Group peripheral nodes into connected co-authorship components so every small group
+                # moves onto the outer rings as one cohesive piece with its internal sfdp geometry intact.
+                uf_parent = np.arange(n_nodes, dtype=np.int32)
+
+                def _uf_find(node_idx: int) -> int:
+                    cur = node_idx
+                    while uf_parent[cur] != cur:
+                        uf_parent[cur] = uf_parent[uf_parent[cur]]
+                        cur = int(uf_parent[cur])
+                    return cur
+
+                periph_edge_mask = (~giant_mask[u]) & (~giant_mask[v])
+                for eu, ev in zip(
+                    u[periph_edge_mask].tolist(), v[periph_edge_mask].tolist(), strict=False
+                ):
+                    ru = _uf_find(int(eu))
+                    rv = _uf_find(int(ev))
+                    if ru != rv:
+                        uf_parent[rv] = ru
+
+                comp_members: dict[int, list[int]] = {}
+                for nid in periph_nodes.tolist():
+                    comp_members.setdefault(_uf_find(int(nid)), []).append(int(nid))
+
+                intra_scale = 0.78
+                min_clear = max(1e-3, g_rad_p985 * 0.0045)
+                periph_groups: list[tuple[float, np.ndarray, np.ndarray, np.ndarray, float]] = []
+                for members_list in comp_members.values():
+                    m_arr = np.asarray(members_list, dtype=np.int32)
+                    gx0 = float(np.mean(x_pos[m_arr]))
+                    gy0 = float(np.mean(y_pos[m_arr]))
+                    rel_dx = (x_pos[m_arr] - gx0) * intra_scale
+                    rel_dy = (y_pos[m_arr] - gy0) * intra_scale
+                    int_rad = float(np.hypot(rel_dx, rel_dy).max()) if len(m_arr) > 1 else 0.0
+                    orig_ang = math.atan2(gy0 - cy_global, gx0 - cx_global)
+                    periph_groups.append((orig_ang, m_arr, rel_dx, rel_dy, int_rad + min_clear))
+
+                periph_groups.sort(key=lambda item: item[0])
+                num_rings = min(5, max(1, len(periph_groups)))
+                cur_ring_r = g_rad_p985 * 1.12
+                prev_ring_pad_r = 0.0
+
+                for ring_idx in range(num_rings):
+                    ring_groups = periph_groups[ring_idx::num_rings]
+                    if not ring_groups:
+                        continue
+                    max_pad_r = max(g[4] for g in ring_groups)
+                    if ring_idx == 0:
+                        min_ring_r = max(cur_ring_r, g_rad_max + max_pad_r + min_clear)
+                    else:
+                        min_ring_r = cur_ring_r + prev_ring_pad_r + max_pad_r + min_clear
+                    ring_r = max(min_ring_r, sum(g[4] for g in ring_groups) * 1.06 / math.pi)
+                    while (
+                        sum(2.0 * math.asin(min(0.95, g[4] / ring_r)) for g in ring_groups)
+                        >= 2.0 * math.pi * 0.985
+                    ):
+                        ring_r *= 1.03
+
+                    alphas = [math.asin(g[4] / ring_r) for g in ring_groups]
+                    slack = (2.0 * math.pi - sum(2.0 * a for a in alphas)) / len(ring_groups)
+                    theta = ring_groups[0][0] - alphas[0]
+                    for (_ang0, m_arr, rel_dx, rel_dy, _pad_r), alpha in zip(
+                        ring_groups, alphas, strict=False
+                    ):
+                        center_ang = theta + alpha
+                        cx_g = cx_global + ring_r * math.cos(center_ang)
+                        cy_g = cy_global + ring_r * math.sin(center_ang)
+                        x_atlas[m_arr] = cx_g + rel_dx
+                        y_atlas[m_arr] = cy_g + rel_dy
+                        theta += 2.0 * alpha + slack
+
+                    cur_ring_r = ring_r
+                    prev_ring_pad_r = max_pad_r
 
             # Negative degree sort key (`neg_degree`) so `arrowtiles` places high-degree research hubs in root Z=0 tiles
             neg_deg = (-deg).astype(np.int32)
@@ -844,11 +904,11 @@ def _(
     )
     color_radio = mo.ui.radio(
         options={
-            "24 Research Communities": "community",
+            "24 computed groups": "community",
             "Co-Author Degree": "degree",
             "Collaboration Strength": "strength",
         },
-        value="24 Research Communities",
+        value="24 computed groups",
         label="Color By:",
         inline=True,
         on_change=_on_color,
@@ -1086,7 +1146,8 @@ def _(
 
     header = mo.md(
         f"## Deepgraph — {net_summary['title']}\n"
-        f"Rendering **`{int(net_summary['num_nodes']):,}`** named physicists and **`{int(net_summary['num_edges']):,}`** curved gradient co-authorship links (`layer='below'`, `pointShape='disc'`, `egoFocusMode='isolate'`, collision-culled `LabelOverlay`) on pure WebGPU."
+        f"Rendering **`{int(net_summary['num_nodes']):,}`** named physicists and **`{int(net_summary['num_edges']):,}`** curved gradient co-authorship links (`layer='below'`, `pointShape='disc'`, `egoFocusMode='isolate'`, collision-culled `LabelOverlay`) on pure WebGPU. "
+        f"*The 24 groups are computed from who co-authored papers together (named after each group's two most-connected authors), not official arXiv subject fields.*"
     )
     style_bar = mo.hstack(
         [theme_radio, shape_radio, focus_radio],
