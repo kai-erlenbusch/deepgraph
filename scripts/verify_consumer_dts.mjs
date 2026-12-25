@@ -73,6 +73,7 @@ import {
     type InteractionMode,
     type PointHitEvent,
     type PointSelectEvent,
+    type PointShape,
     type TelemetrySnapshot,
     type DatasetMetadataSummary,
 } from 'deepgraph';
@@ -110,6 +111,7 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     const toneCfg: OpticalToneMapping = {
         deepHighlightBoost: { logZoomRange: [5.2, 8.6], minT: 0.1, slope: 4.0 },
     };
+    const ptShape: PointShape = 'disc';
     const enc: DeepgraphEncoding = {
         pipeline: 'cartesian',
         x: { field: 'x_val', transform: 'literal' },
@@ -117,6 +119,8 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         size: { field: 'score', domain: [21, 0], range: [0.5, 2.5], zoomReveal: revealCfg },
         opticalTone: toneCfg,
         aggregation: 'points',
+        pointShape: ptShape,
+        backgroundColor: '#121621',
         pointSize: 1.1,
         zoomBalance: 0.22,
         pointOpacity: 'auto',
@@ -166,7 +170,12 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         },
     };
     const plot = await Deepgraph.create(el, opts);
-    plot.setViewOptions({ colorScale: customStops, sizeZoomReveal: null });
+    plot.setViewOptions({
+        colorScale: customStops,
+        sizeZoomReveal: null,
+        pointShape: 'soft',
+        backgroundColor: null,
+    });
     plot.setEdges(colBatch, { filterMode: 'either' });
     plot.setPinnedEdgeStyle({ width: [1.2, 2.8] });
     const meta: DatasetMetadataSummary | null = plot.getMetadata();

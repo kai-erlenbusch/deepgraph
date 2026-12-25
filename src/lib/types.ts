@@ -49,6 +49,9 @@ export type CustomColorStops = ReadonlyArray<number>;
 /** Spatial/pixel aggregation mode in the Cartesian pipeline. */
 export type AggregationStrategy = 'points' | 'mean_field';
 
+/** Rendered point profile in `Mode 1` (`'points'`): `'soft'` radial density kernel (`'soft'` default) or `'disc'` flat-core 1px SDF circle. */
+export type PointShape = 'soft' | 'disc';
+
 /** Rendering shader pipeline: standard Cartesian plot or calibrated optical flux. */
 export type RenderPipelineMode = 'cartesian' | 'optical';
 
@@ -281,7 +284,11 @@ export interface DeepgraphEncoding {
     size?: string | null | SizeChannelEncoding;
     flipY?: boolean;
     aggregation?: AggregationStrategy;
+    /** Point glyph profile in `'points'` mode (`'soft'` default, or `'disc'` for crisp circular node discs up to `20 CSS px`). */
+    pointShape?: PointShape;
     lightBackground?: boolean;
+    /** Optional explicit canvas clear color (`0xRRGGBB` integer or `'#RRGGBB'` CSS hex; `null` uses `lightBackground` default). */
+    backgroundColor?: number | string | null;
     smoothingKernel?: number;
     /** User multiplier on rendered point diameter (`1.0` default). */
     pointSize?: number;
@@ -346,7 +353,9 @@ export interface ViewOptionsPatch {
     colorMax?: number;
     colorScale?: ColorScaleName | CustomColorStops;
     invertScale?: boolean;
+    pointShape?: PointShape;
     lightBackground?: boolean;
+    backgroundColor?: number | string | null;
     smoothingKernel?: number;
     sizeField?: string;
     sizeMin?: number;
@@ -380,7 +389,9 @@ export interface ViewStateSnapshot {
     colorMax: number;
     colorScale: ColorScaleName | CustomColorStops;
     invertScale: boolean;
+    pointShape: PointShape;
     lightBackground: boolean;
+    backgroundColor: string | null;
     smoothingKernel: number;
     sizeField: string;
     sizeMin: number;

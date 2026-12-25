@@ -239,4 +239,43 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
         assert.equal(vs.snapshot().colorField, '');
         assert.equal(vs.snapshot().sizeField, '');
     });
+
+    it('round-trips pointShape and backgroundColor with idempotent sRGB luminance auto-derivation', () => {
+        const session = makeMockSession();
+        const vs = new ViewState();
+        vs.initFromSession(session);
+
+        // Default state: 'soft', null backgroundColor, dark background
+        assert.equal(vs.snapshot().pointShape, 'soft');
+        assert.equal(vs.snapshot().backgroundColor, null);
+        assert.equal(vs.snapshot().lightBackground, false);
+
+        // Paper-light background hex auto-derives lightBackground = true and stays idempotent across toEncoding()
+        vs.applyEncoding({ pointShape: 'disc', backgroundColor: '#F8F9FB' });
+        assert.equal(vs.snapshot().pointShape, 'disc');
+        assert.equal(vs.snapshot().backgroundColor, '#f8f9fb');
+        assert.equal(vs.snapshot().lightBackground, true);
+
+        const exportedLight = vs.toEncoding();
+        vs.applyEncoding(exportedLight);
+        assert.equal(vs.snapshot().pointShape, 'disc');
+        assert.equal(vs.snapshot().backgroundColor, '#f8f9fb');
+        assert.equal(vs.snapshot().lightBackground, true);
+
+        // Switching to deep slate-navy 0x121621 without lightBackground auto-flips lightBackground -> false
+        vs.patch({ backgroundColor: 0x121621 });
+        assert.equal(vs.snapshot().backgroundColor, '#121621');
+        assert.equal(vs.snapshot().lightBackground, false);
+
+        const exportedDark = vs.toEncoding();
+        vs.applyEncoding(exportedDark);
+        assert.equal(vs.snapshot().backgroundColor, '#121621');
+        assert.equal(vs.snapshot().lightBackground, false);
+
+        // Resetting backgroundColor to null without lightBackground resets to dark default
+        vs.patch({ backgroundColor: null, pointShape: 'soft' });
+        assert.equal(vs.snapshot().backgroundColor, null);
+        assert.equal(vs.snapshot().lightBackground, false);
+        assert.equal(vs.snapshot().pointShape, 'soft');
+    });
 });

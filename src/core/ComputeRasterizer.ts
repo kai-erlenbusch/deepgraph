@@ -7,13 +7,18 @@ import {
     type AxisProjectionContext,
 } from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
-import type { AnyColorScaleName, InternalAxisConfig, TileGpuStore } from './TileGpuStore.ts';
+import {
+    resolveBackgroundRgb,
+    type AnyColorScaleName,
+    type InternalAxisConfig,
+    type TileGpuStore,
+} from './TileGpuStore.ts';
 
 type SplatEntry = 'main' | 'main_unselected' | 'main_selected';
 
 const SLOT_UNIFORM_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment is 256 bytes
 const UNIFORM_BINDING_SIZE = 256; // 64 x 4-byte scalars (16-byte aligned, exact 256-byte slot stride)
-const PALETTE_UNIFORM_BYTES = 96 * 4; // 64 categorical + 16 custom color stops + vec4 stopCount + 3xvec4 optical tone = 384 B
+const PALETTE_UNIFORM_BYTES = 100 * 4; // 64 categorical + 16 custom stops + vec4 stopCount + 3xvec4 optical tone + vec4 bgColor = 400 B
 
 function smoothstepCpu(edge0: number, edge1: number, x: number): number {
     const t = Math.max(0.0, Math.min(1.0, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
@@ -81,6 +86,7 @@ export class ComputeRasterizer {
     private width = 0;
     private height = 0;
     private maxAccumPixels = 0;
+    private lastUploadedBgKey = '';
     private initialized = false;
     private disposed = false;
 
@@ -145,12 +151,13 @@ export class ComputeRasterizer {
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
 
-        // 96 x u32 = 384-byte uniform palette & optical-tone buffer so storage buffers stay <= 8
+        // 100 x u32 = 400-byte uniform palette, optical-tone & clear-color buffer so storage buffers stay <= 8
         this.paletteBuffer = this.device.createBuffer({
             label: 'ComputeRasterizer_PaletteUniform',
             size: PALETTE_UNIFORM_BYTES,
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
+        this.lastUploadedBgKey = '';
 
         this.createPipelines();
         this.ensureScreenBuffers();
@@ -362,6 +369,7 @@ struct PaletteUniforms {
     optSizeContrast: vec4<f32>,
     optOpacityContrast: vec4<f32>,
     optFeatherAndDeep: vec4<f32>,
+    bgColor: vec4<f32>,
 };
 `;
 
@@ -660,7 +668,7 @@ fn splat_optical_pixel(px: i32, py: i32, baseColor: vec3<f32>, safeAlpha: f32, e
 //     wRgbSum < 5120u (5120 * 12 = 61,440 < 65,535 -> 2,560 center hits, zero carry, 0.0000% shimmer)
 // - Numeric (isCat=false):
 //   - word0 = exact 32-bit weighted hit count, word1 = sum(tU * wVal) gated at prevW < 1048576u
-fn splat_log_density_pixel(px: i32, py: i32, baseColor: vec3<f32>, tNorm: f32, w: u32, isCat: bool) {
+fn splat_log_density_pixel(px: i32, py: i32, baseColor: vec3<f32>, tNorm: f32, w: u32, isCat: bool, isDiscShape: bool) {
     if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight) || w == 0u) {
         return;
     }
@@ -670,7 +678,7 @@ fn splat_log_density_pixel(px: i32, py: i32, baseColor: vec3<f32>, tNorm: f32, w
     }
     let base2 = idx * 2u;
     if (isCat) {
-        let wRgb = max(1u, (w + 1u) >> 1u);
+        let wRgb = select(max(1u, (w + 1u) >> 1u), w, isDiscShape);
         let preW0 = atomicLoad(&accumBuf[base2]);
         if ((preW0 >> 16u) >= 5120u) {
             return;
@@ -1089,20 +1097,49 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     let threshold = 1.0 / 255.0;
     let exposure = u.resolvedExposure;
 
-    // MODE 1 (Both Categorical AND Generic Numeric Points — D10 Resolve-Pass Log-Density):
+    // MODE 1 (Both Categorical AND Generic Numeric Points — D10 Resolve-Pass Log-Density & Priority 2 Crisp SDF Discs):
     if (u.mode == 1u) {
         if (fadeAlpha <= 0.02) {
             return;
         }
+        let isDiscShape = (u.extraFlags & 8u) != 0u;
         let numT = select(eval_numeric_t(colorVal, globalX, globalY), 0.0, isCatMode);
         let subPivot1 = 1.35 * u.dpr;
         if (diameterPx <= subPivot1) {
             let subW = clamp((diameterPx / subPivot1) * (diameterPx / subPivot1), 0.25, 1.0) * fadeAlpha;
             let w = clamp(u32(round(subW * 4.0)), 1u, 4u);
-            splat_log_density_pixel(cpx, cpy, baseColor, numT, w, isCatMode);
+            splat_log_density_pixel(cpx, cpy, baseColor, numT, w, isCatMode, isDiscShape);
             return;
         }
         let effDiamC = min(diameterPx, u.maxPointDiameterPx);
+        if (isDiscShape) {
+            let radPx = max(0.55, 0.5 * effDiamC);
+            let rPad = radPx + 0.5;
+            let minPxC = i32(floor(fx - rPad));
+            let maxPxC = i32(floor(fx + rPad));
+            let minPyC = i32(floor(fy - rPad));
+            let maxPyC = i32(floor(fy + rPad));
+            let invRadPx = 1.0 / max(1.0, radPx);
+            for (var pyC = minPyC; pyC <= maxPyC; pyC = pyC + 1) {
+                let dyC = (f32(pyC) + 0.5) - fy;
+                for (var pxC = minPxC; pxC <= maxPxC; pxC = pxC + 1) {
+                    let dxC = (f32(pxC) + 0.5) - fx;
+                    let distPx = sqrt(dxC * dxC + dyC * dyC);
+                    if (distPx < rPad) {
+                        let sdfCov = clamp(rPad - distPx, 0.0, 1.0);
+                        var rawW = sdfCov * 4.0;
+                        if (sdfCov >= 0.999) {
+                            rawW = 4.0 + 4.0 * (1.0 - clamp(distPx * invRadPx, 0.0, 1.0));
+                        }
+                        let wC = u32(round(rawW * fadeAlpha));
+                        if (wC > 0u) {
+                            splat_log_density_pixel(pxC, pyC, baseColor, numT, wC, isCatMode, true);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let rC = 0.5 * effDiamC;
         let minPxC = i32(floor(fx - rC));
         let maxPxC = i32(floor(fx + rC));
@@ -1118,7 +1155,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
                     let edgeW = (1.0 - smoothstep(0.0, 0.5, distC)) * fadeAlpha;
                     let wC = u32(round(edgeW * 4.0));
                     if (wC > 0u) {
-                        splat_log_density_pixel(pxC, pyC, baseColor, numT, wC, isCatMode);
+                        splat_log_density_pixel(pxC, pyC, baseColor, numT, wC, isCatMode, false);
                     }
                 }
             }
@@ -1221,7 +1258,8 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     let idx = py * u.screenWidth + px;
 
     let isLightBg = (u.extraFlags & 1u) != 0u;
-    let bg = select(vec3<f32>(17.0 / 255.0), vec3<f32>(0.975, 0.978, 0.985), isLightBg);
+    let isDiscShape = (u.extraFlags & 8u) != 0u;
+    let bg = palette.bgColor.rgb;
     if (idx >= u.maxAccumPixels) {
         return vec4<f32>(bg, 1.0);
     }
@@ -1230,7 +1268,7 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     let w0 = accumBuf[base2];
     let w1 = accumBuf[base2 + 1u];
 
-    // Mode 1 Resolve (Categorical & Generic Numeric Log-Density — D10 + v0.1.1 Pushback #11):
+    // Mode 1 Resolve (Categorical & Generic Numeric Log-Density — D10 + v0.1.1 Pushback #11 + Priority 2 Crisp Discs):
     if (u.mode == 1u) {
         let isCat = (u.flags & 4u) != 0u;
         var meanRgb = vec3<f32>(0.0);
@@ -1249,7 +1287,7 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
                 vec3<f32>(0.0),
                 vec3<f32>(1.0)
             );
-            count = f32(wRgbSum) * 0.5;
+            count = f32(wRgbSum) * select(0.5, 0.25, isDiscShape);
         } else {
             if (w0 == 0u) {
                 return vec4<f32>(bg, 1.0);
@@ -1260,10 +1298,16 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
             meanRgb = eval_ramp(meanT, scaleId);
             count = f32(w0) * 0.25;
         }
+        let expScale = max(0.05, u.resolvedExposure);
+        if (isDiscShape) {
+            let discAlpha = clamp(count, 0.0, 1.0) * select(1.0, clamp(u.resolvedPointOpacity, 0.02, 1.0), u.resolvedPointOpacity >= 0.0);
+            let discGain = select(1.0, 0.92, isLightBg) * expScale;
+            let discCol = clamp(meanRgb * discGain, vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec4<f32>(mix(bg, discCol, discAlpha), 1.0);
+        }
         let refCount = max(1.05, u.mode1RefCount);
         let logT = clamp(log2(1.0 + count) / log2(1.0 + refCount), 0.0, 1.0);
         let opScale = select(1.0, clamp(u.resolvedPointOpacity * 2.5, 0.05, 2.5), u.resolvedPointOpacity >= 0.0);
-        let expScale = max(0.05, u.resolvedExposure);
         if (isLightBg) {
             let covL = clamp(count * 1.15 * opScale, 0.0, 1.0) * mix(0.45, 0.96, logT);
             let inkCol = clamp(meanRgb * mix(0.95, 0.72, logT) * expScale, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1317,7 +1361,8 @@ fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> 
     let py = min(u32(fragCoord.y), u.screenHeight - 1u);
     let idx = py * u.screenWidth + px;
     let isLightBg = (u.extraFlags & 1u) != 0u;
-    let bg = select(vec3<f32>(17.0 / 255.0), vec3<f32>(0.975, 0.978, 0.985), isLightBg);
+    let isDiscShape = (u.extraFlags & 8u) != 0u;
+    let bg = palette.bgColor.rgb;
     let dimOp = clamp(filterStyle.styleParams.x, 0.0, 1.0);
 
     if (idx >= u.maxAccumPixels || dimOp <= 0.0) {
@@ -1347,7 +1392,7 @@ fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> 
                 vec3<f32>(0.0),
                 vec3<f32>(1.0)
             );
-            count = f32(wRgbSum) * 0.5;
+            count = f32(wRgbSum) * select(0.5, 0.25, isDiscShape);
         } else {
             if (w0 == 0u) {
                 return vec4<f32>(bg, 1.0);
@@ -1359,10 +1404,16 @@ fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> 
         }
         let luma = dot(meanRgb, vec3<f32>(0.299, 0.587, 0.114));
         let mutedRgb = mix(vec3<f32>(luma), meanRgb, 0.35);
+        let expScale = max(0.05, u.resolvedExposure);
+        if (isDiscShape) {
+            let discAlpha = clamp(count, 0.0, 1.0) * select(1.0, clamp(u.resolvedPointOpacity, 0.02, 1.0), u.resolvedPointOpacity >= 0.0) * dimOp;
+            let discGain = select(1.0, 0.92, isLightBg) * expScale;
+            let discCol = clamp(mutedRgb * discGain, vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec4<f32>(mix(bg, discCol, discAlpha), 1.0);
+        }
         let refCount = max(1.05, u.mode1RefCount);
         let logT = clamp(log2(1.0 + count) / log2(1.0 + refCount), 0.0, 1.0);
         let opScale = select(1.0, clamp(u.resolvedPointOpacity * 2.5, 0.05, 2.5), u.resolvedPointOpacity >= 0.0);
-        let expScale = max(0.05, u.resolvedExposure);
         if (isLightBg) {
             let covL = clamp(count * 1.15 * opScale, 0.0, 1.0) * mix(0.45, 0.96, logT) * dimOp;
             let inkCol = clamp(mutedRgb * mix(0.95, 0.72, logT) * expScale, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1403,6 +1454,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         return vec4<f32>(0.0);
     }
     let isLightBg = (u.extraFlags & 1u) != 0u;
+    let isDiscShape = (u.extraFlags & 8u) != 0u;
 
     if (u.mode == 1u) {
         let isCat = (u.flags & 4u) != 0u;
@@ -1421,7 +1473,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 vec3<f32>(0.0),
                 vec3<f32>(1.0)
             );
-            count = f32(wRgbSum) * 0.5;
+            count = f32(wRgbSum) * select(0.5, 0.25, isDiscShape);
         } else {
             if (w0 == 0u) {
                 return vec4<f32>(0.0);
@@ -1431,10 +1483,16 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             meanRgb = eval_ramp(meanT, (u.flags >> 8u) & 15u);
             count = f32(w0) * 0.25;
         }
+        let expScale = max(0.05, u.resolvedExposure);
+        if (isDiscShape) {
+            let discAlpha = clamp(count, 0.0, 1.0) * select(1.0, clamp(u.resolvedPointOpacity, 0.02, 1.0), u.resolvedPointOpacity >= 0.0);
+            let discGain = select(1.0, 0.92, isLightBg) * expScale;
+            let discCol = clamp(meanRgb * discGain, vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec4<f32>(discCol * discAlpha, discAlpha);
+        }
         let refCount = max(1.05, u.mode1RefCount);
         let logT = clamp(log2(1.0 + count) / log2(1.0 + refCount), 0.0, 1.0);
         let opScale = select(1.0, clamp(u.resolvedPointOpacity * 2.5, 0.05, 2.5), u.resolvedPointOpacity >= 0.0);
-        let expScale = max(0.05, u.resolvedExposure);
         if (isLightBg) {
             let covL = clamp(count * 1.15 * opScale, 0.0, 1.0) * mix(0.45, 0.96, logT);
             let inkCol = clamp(meanRgb * mix(0.95, 0.72, logT) * expScale, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1790,7 +1848,12 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             return false;
         }
 
-        if (tileStore.paletteDirty && this.paletteBuffer) {
+        const [bgR, bgG, bgB] = resolveBackgroundRgb(
+            tileStore.lightBackground,
+            tileStore.backgroundColorHex
+        );
+        const bgKey = `${bgR},${bgG},${bgB}`;
+        if ((tileStore.paletteDirty || bgKey !== this.lastUploadedBgKey) && this.paletteBuffer) {
             const pal = tileStore.categoricalPalette;
             const stops = tileStore.customColorStops;
             const palBuf = new ArrayBuffer(PALETTE_UNIFORM_BYTES);
@@ -1819,7 +1882,13 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             palF32[94] = dh ? dh.slope : 0.0;
             palF32[95] = 0.0;
 
+            palF32[96] = bgR;
+            palF32[97] = bgG;
+            palF32[98] = bgB;
+            palF32[99] = 1.0;
+
             this.device.queue.writeBuffer(this.paletteBuffer, 0, palBuf);
+            this.lastUploadedBgKey = bgKey;
             tileStore.paletteDirty = false;
         }
 
@@ -1874,10 +1943,12 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             (colorSrc << 14) |
             (sizeSrc << 16);
 
+        const isDiscShape = !isOptical && computeMode === 1 && tileStore.pointShape === 'disc';
         const extraFlags =
             ((tileStore.lightBackground ? 1 : 0) |
                 (tileStore.invertColorScale ? 2 : 0) |
                 (tileStore.hasZoomReveal ? 4 : 0) |
+                (isDiscShape ? 8 : 0) |
                 (isTransitioning ? 65536 : 0) |
                 (prevIsXSpatial ? 131072 : 0) |
                 (prevIsYSpatial ? 262144 : 0) |
@@ -1920,11 +1991,19 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                   )
                 : 0.0;
         const overviewDiamLift = 0.35 * overviewContrastT;
-        const maxDiamCss =
+        const baseMaxDiamCss =
             (isOptical
                 ? 2.5 + overviewDiamLift + (6.0 - 2.5) * smoothstepCpu(5.20, 9.0, logZoom)
                 : 2.25 + (6.5 - 2.25) * smoothstepCpu(2.5, 8.5, logZoom)) *
             Math.max(1.0, pointSizeScale);
+        const discRequestedMaxCss = isDiscShape
+            ? pointSizeScale *
+              Math.pow(2.0, logZoom * zoomBalance) *
+              Math.max(cfg.size.range[0], cfg.size.range[1])
+            : 0.0;
+        const maxDiamCss = isDiscShape
+            ? Math.min(20.0, Math.max(baseMaxDiamCss, discRequestedMaxCss))
+            : baseMaxDiamCss;
         const maxPointDiameterPx = maxDiamCss * (isOptical ? opticalPxScale : dpr);
         const mode1RefCount =
             1.15 + 94.85 * Math.pow(0.5, Math.pow(logZoom / 1.45, 1.45));
@@ -2213,9 +2292,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         });
 
         const currentTextureView = this.context.getCurrentTexture().createView();
-        const clearVal = tileStore.lightBackground
-            ? { r: 0.975, g: 0.978, b: 0.985, a: 1.0 }
-            : { r: 17 / 255, g: 17 / 255, b: 17 / 255, a: 1.0 };
+        const clearVal = { r: bgR, g: bgG, b: bgB, a: 1.0 };
 
         if (useTwoPassDim) {
             // Subpass 1: Splat !selected -> Resolve desaturated context cloud at `unselectedOpacity`

@@ -4,12 +4,71 @@ import type {
     ColorScaleName,
     CustomColorStops,
     OpticalToneMapping,
+    PointShape,
     ZoomRevealSpec,
 } from '../lib/types.ts';
 
 export type BuiltinColorScaleName = ColorScaleName;
 
 export type AnyColorScaleName = BuiltinColorScaleName | CustomColorStops;
+
+/** Parses `0xRRGGBB` numbers or `'#RGB'` / `'#RRGGBB'` / `'0xRRGGBB'` strings into a 24-bit integer, or `null`. */
+export function parseColorHex24(input: number | string | null | undefined): number | null {
+    if (input === null || input === undefined) return null;
+    if (typeof input === 'number') {
+        if (!Number.isFinite(input)) return null;
+        return Math.max(0, Math.min(0xffffff, Math.trunc(input))) >>> 0;
+    }
+    if (typeof input === 'string') {
+        const s = input.trim();
+        if (!s) return null;
+        const hexBody = s.startsWith('#')
+            ? s.slice(1)
+            : s.startsWith('0x') || s.startsWith('0X')
+              ? s.slice(2)
+              : s;
+        if (/^[0-9a-fA-F]{3}$/.test(hexBody)) {
+            const r = hexBody[0];
+            const g = hexBody[1];
+            const b = hexBody[2];
+            return parseInt(`${r}${r}${g}${g}${b}${b}`, 16) >>> 0;
+        }
+        if (/^[0-9a-fA-F]{6}$/.test(hexBody)) {
+            return parseInt(hexBody, 16) >>> 0;
+        }
+    }
+    return null;
+}
+
+export function formatColorHexCss(rgb24: number): string {
+    return '#' + (Math.max(0, Math.min(0xffffff, Math.trunc(rgb24))) >>> 0).toString(16).padStart(6, '0');
+}
+
+/** WCAG 2.1 sRGB relative luminance in `[0..1]`. */
+export function srgbRelativeLuminance(rgb24: number): number {
+    const lin = (c8: number): number => {
+        const s = (c8 & 255) / 255.0;
+        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    const r = lin((rgb24 >>> 16) & 255);
+    const g = lin((rgb24 >>> 8) & 255);
+    const b = lin(rgb24 & 255);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** Resolves linear `[0..1]` sRGB floats matching `ComputeRasterizer`'s exact dark/light defaults when `backgroundColorHex` is `null`. */
+export function resolveBackgroundRgb(
+    lightBackground: boolean,
+    backgroundColorHex: number | null | undefined
+): [number, number, number] {
+    if (backgroundColorHex !== null && backgroundColorHex !== undefined && Number.isFinite(backgroundColorHex)) {
+        const c = Math.max(0, Math.min(0xffffff, Math.trunc(backgroundColorHex))) >>> 0;
+        return [((c >>> 16) & 255) / 255.0, ((c >>> 8) & 255) / 255.0, (c & 255) / 255.0];
+    }
+    return lightBackground
+        ? [0.975, 0.978, 0.985]
+        : [17.0 / 255.0, 17.0 / 255.0, 17.0 / 255.0];
+}
 
 export function cloneZoomReveal(zr: ZoomRevealSpec | null | undefined): ZoomRevealSpec | null {
     if (!zr) return null;
@@ -204,7 +263,9 @@ export class TileGpuStore {
     public filterExtraField1 = '';
     public filterExtraField2 = '';
     public kernelRadius = 1.0;
+    public pointShape: PointShape = 'soft';
     public lightBackground = false;
+    public backgroundColorHex: number | null = null;
     public invertColorScale = false;
 
     // Phase 8b multiscale sizing & exposure state

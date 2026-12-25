@@ -211,8 +211,8 @@ struct PickSlotUniforms {
 
     invCamSpanX: f32,
     invCamSpanY: f32,
-    pad0: f32,
-    pad1: f32,
+    sizeScaleCss: f32,
+    maxDiamCss: f32,
 
     prevXDomMin: f32,
     prevXDomMax: f32,
@@ -500,16 +500,41 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dxCss = (fx - u.cursorBackingX) / safeDpr;
     let dyCss = (fy - u.cursorBackingY) / safeDpr;
 
-    if (abs(dxCss) > u.halfWindowCssPx || abs(dyCss) > u.halfWindowCssPx) {
+    let isDiscShape = (u.extraFlags & 8u) != 0u;
+    var rowRadiusCss = 1.5;
+    if (u.mode == 1u) {
+        var safeRawSize = rawSize;
+        if (!(safeRawSize == safeRawSize)) {
+            safeRawSize = 0.0;
+        }
+        let rawSSpanP = u.sizeMax - u.sizeMin;
+        let sSpanP = select(rawSSpanP, 1e-6, abs(rawSSpanP) < 1e-6);
+        let sTP = clamp((safeRawSize - u.sizeMin) / sSpanP, 0.0, 1.0);
+        let mappedSizeP = mix(u.sizeRangeMin, u.sizeRangeMax, sTP);
+        rowRadiusCss = 0.5 * min(u.sizeScaleCss * mappedSizeP, u.maxDiamCss);
+    }
+    let hitRadiusCss = select(
+        u.halfWindowCssPx,
+        max(u.halfWindowCssPx, rowRadiusCss + 1.0),
+        u.mode == 1u && isDiscShape
+    );
+
+    if (abs(dxCss) > hitRadiusCss || abs(dyCss) > hitRadiusCss) {
         return;
     }
     let distCss = sqrt(dxCss * dxCss + dyCss * dyCss);
-    if (distCss > u.halfWindowCssPx) {
+    if (distCss > hitRadiusCss) {
         return;
     }
 
+    let effDistCss = select(
+        distCss,
+        max(0.0, distCss - rowRadiusCss) + 0.125 * distCss,
+        u.mode == 1u && isDiscShape
+    );
+
     // Pack 12-bit distance in sixteenths of a CSS pixel (0..4094) + 20-bit localRowIdx
-    let dist16th = min(u32(round(distCss * 16.0)), 4094u);
+    let dist16th = min(u32(round(effDistCss * 16.0)), 4094u);
     let candidate = (dist16th << 20u) | (localIdx & 0xFFFFFu);
     atomicMin(&slotBestHit[u.slotIndex], candidate);
 }
@@ -800,8 +825,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             (colorSrc << 14) |
             (sizeSrc << 16);
 
+        const isDiscShape = !isOptical && computeMode === 1 && tileStore.pointShape === 'disc';
         const extraFlags =
             ((tileStore.hasZoomReveal ? 4 : 0) |
+                (isDiscShape ? 8 : 0) |
                 (isTransitioning ? 65536 : 0) |
                 (prevIsXSpatial ? 131072 : 0) |
                 (prevIsYSpatial ? 262144 : 0) |
@@ -815,16 +842,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         const zoomT = Math.max(0.0, Math.min(1.0, this.rendererWrapper.zoomT));
         const logZoom = Math.max(0.0, this.rendererWrapper.logZoom);
+        const pointSizeScale = Math.max(0.1, tileStore.pointSize);
+        const zoomBalance = Math.max(0.0, Math.min(1.0, tileStore.zoomBalance));
+        const sizeScaleCss = pointSizeScale * Math.pow(2.0, logZoom * zoomBalance);
         const smoothT = isOptical
             ? Math.max(0.0, Math.min(1.0, (logZoom - 5.20) / 3.80))
             : Math.max(0.0, Math.min(1.0, (logZoom - 2.5) / 6.0));
         const smoothReveal = smoothT * smoothT * (3.0 - 2.0 * smoothT);
         const minBaseCss = isOptical ? 2.5 : 2.25;
         const maxBaseCss = isOptical ? 6.0 : 6.5;
-        const maxDiamCss =
+        const baseMaxDiamCss =
             (minBaseCss + (maxBaseCss - minBaseCss) * smoothReveal) *
-            Math.max(1.0, tileStore.pointSize);
-        const effectiveHalfWindowCssPx = Math.max(halfWindowCssPx, 0.5 * maxDiamCss + 1.5);
+            Math.max(1.0, pointSizeScale);
+        const discRequestedMaxCss = isDiscShape
+            ? sizeScaleCss * Math.max(cfg.size.range[0], cfg.size.range[1])
+            : 0.0;
+        const maxDiamCss = isDiscShape
+            ? Math.min(20.0, Math.max(baseMaxDiamCss, discRequestedMaxCss))
+            : baseMaxDiamCss;
+        const baseHalfWindowCssPx = isDiscShape
+            ? halfWindowCssPx
+            : Math.max(halfWindowCssPx, 0.5 * baseMaxDiamCss + 1.5);
+        const cullWindowCssPx = Math.max(baseHalfWindowCssPx, 0.5 * maxDiamCss + 1.5);
         const bCutoff = tileStore.opticalIntensityCutoff;
         const dummy = this.dummyStorageBuffer;
         const limitSlots = Math.min(this.maxSlots, tileStore.maxSlots);
@@ -870,7 +909,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         this.lastDispatchedSlotCount = 0;
         this.lastCulledSlotCount = 0;
-        const windowBackingPx = effectiveHalfWindowCssPx * dpr + 2.0;
+        const windowBackingPx = cullWindowCssPx * dpr + 2.0;
 
         for (let chunkIdx = 0; chunkIdx < maxChunks; chunkIdx++) {
             const rowBaseOffset = chunkIdx * MAX_ROWS_PER_CHUNK;
@@ -1016,7 +1055,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     (prevYBuf !== dummy ? 1 << 30 : 0);
 
                 this.uniformF32[base + 32] = zoomT;
-                this.uniformF32[base + 33] = effectiveHalfWindowCssPx;
+                this.uniformF32[base + 33] = baseHalfWindowCssPx;
                 this.uniformF32[base + 34] = tileStore.transitionT;
                 this.uniformU32[base + 35] = (extraFlags | slotBufFlags) >>> 0;
 
@@ -1027,8 +1066,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 this.uniformF32[base + 40] = invCamSpanX;
                 this.uniformF32[base + 41] = invCamSpanY;
-                this.uniformF32[base + 42] = 0.0;
-                this.uniformF32[base + 43] = 0.0;
+                this.uniformF32[base + 42] = sizeScaleCss;
+                this.uniformF32[base + 43] = maxDiamCss;
 
                 this.uniformF32[base + 44] = prevCfg.x.domain[0];
                 this.uniformF32[base + 45] = prevCfg.x.domain[1];

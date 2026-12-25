@@ -1,6 +1,9 @@
 import {
     cloneOpticalTone,
     cloneZoomReveal,
+    formatColorHexCss,
+    parseColorHex24,
+    srgbRelativeLuminance,
     type AnyColorScaleName,
     type TileGpuStore,
 } from '../core/TileGpuStore.ts';
@@ -10,6 +13,7 @@ import type {
     DeepgraphEncoding,
     DeepgraphPreset,
     OpticalToneMapping,
+    PointShape,
     RenderPipelineMode,
     ViewOptionsPatch,
     ViewStateSnapshot,
@@ -53,7 +57,9 @@ export class ViewState {
     private colorMax = 100.0;
     private colorScale: AnyColorScaleName = 'viridis';
     private invertScale = false;
+    private pointShape: PointShape = 'soft';
     private lightBackground = false;
+    private backgroundColorHex: number | null = null;
     private smoothingKernel = 1;
     private sizeField = '';
     private sizeMin = 0.0;
@@ -143,7 +149,9 @@ export class ViewState {
         this.colorMax = embeddedView.colorMax ?? statColorMax ?? 100.0;
         this.colorScale = embeddedView.colorScale || 'viridis';
         this.invertScale = false;
+        this.pointShape = 'soft';
         this.lightBackground = false;
+        this.backgroundColorHex = null;
         this.smoothingKernel = 1;
         this.sizeField = initialSizeField;
         this.sizeMin = embeddedView.sizeMin ?? statSizeMin ?? 0.0;
@@ -353,6 +361,18 @@ export class ViewState {
                 this.pipeline = 'cartesian';
             }
         }
+        if (encoding.pointShape === 'disc' || encoding.pointShape === 'soft') {
+            this.pointShape = encoding.pointShape;
+        }
+        if (encoding.backgroundColor !== undefined) {
+            this.backgroundColorHex = parseColorHex24(encoding.backgroundColor);
+            if (encoding.lightBackground === undefined) {
+                this.lightBackground =
+                    this.backgroundColorHex !== null
+                        ? srgbRelativeLuminance(this.backgroundColorHex) > 0.42
+                        : false;
+            }
+        }
         if (encoding.lightBackground !== undefined) this.lightBackground = encoding.lightBackground;
         if (encoding.smoothingKernel !== undefined) this.smoothingKernel = encoding.smoothingKernel;
         if (encoding.pointSize !== undefined && Number.isFinite(encoding.pointSize)) {
@@ -407,6 +427,18 @@ export class ViewState {
                 : patch.colorScale;
         }
         if (patch.invertScale !== undefined) this.invertScale = patch.invertScale;
+        if (patch.pointShape === 'disc' || patch.pointShape === 'soft') {
+            this.pointShape = patch.pointShape;
+        }
+        if (patch.backgroundColor !== undefined) {
+            this.backgroundColorHex = parseColorHex24(patch.backgroundColor);
+            if (patch.lightBackground === undefined) {
+                this.lightBackground =
+                    this.backgroundColorHex !== null
+                        ? srgbRelativeLuminance(this.backgroundColorHex) > 0.42
+                        : false;
+            }
+        }
         if (patch.lightBackground !== undefined) this.lightBackground = patch.lightBackground;
         if (patch.smoothingKernel !== undefined) this.smoothingKernel = patch.smoothingKernel;
         if (patch.sizeField !== undefined) this.sizeField = patch.sizeField;
@@ -573,7 +605,12 @@ export class ViewState {
             },
             flipY: this.flipY,
             ...(this.pipeline === 'cartesian' ? { aggregation: this.aggregation } : {}),
+            pointShape: this.pointShape,
             lightBackground: this.lightBackground,
+            backgroundColor:
+                this.backgroundColorHex !== null
+                    ? formatColorHexCss(this.backgroundColorHex)
+                    : null,
             smoothingKernel: this.smoothingKernel,
             pointSize: this.pointSize,
             zoomBalance: this.zoomBalance,
@@ -632,7 +669,12 @@ export class ViewState {
             colorMax: this.colorMax,
             colorScale: Array.isArray(this.colorScale) ? [...this.colorScale] : this.colorScale,
             invertScale: this.invertScale,
+            pointShape: this.pointShape,
             lightBackground: this.lightBackground,
+            backgroundColor:
+                this.backgroundColorHex !== null
+                    ? formatColorHexCss(this.backgroundColorHex)
+                    : null,
             smoothingKernel: this.smoothingKernel,
             sizeField: this.sizeField,
             sizeMin: this.sizeMin,
@@ -657,7 +699,9 @@ export class ViewState {
         const isOptical = this.pipeline === 'optical';
         tileStore.isOpticalPipeline = isOptical;
         tileStore.invertColorScale = this.invertScale;
+        tileStore.pointShape = this.pointShape;
         tileStore.lightBackground = this.lightBackground;
+        tileStore.backgroundColorHex = this.backgroundColorHex;
         tileStore.kernelRadius = this.smoothingKernel;
         tileStore.pointSize = this.pointSize;
         tileStore.zoomBalance = this.zoomBalance;

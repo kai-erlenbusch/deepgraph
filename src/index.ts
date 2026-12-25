@@ -36,6 +36,7 @@ export type {
     OpticalToneMapping,
     PointHitEvent,
     PointSelectEvent,
+    PointShape,
     RectBrushClause,
     RenderPipelineMode,
     RowAttributeResolver,
