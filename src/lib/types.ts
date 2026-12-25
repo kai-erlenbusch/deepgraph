@@ -111,6 +111,44 @@ export type EdgeLayerPlacement = 'auto' | 'below' | 'above';
 /** Endpoint color resolution mode for `EdgeOverlay` connectors (`'uniform'` default). */
 export type EdgeColorMode = 'uniform' | 'source' | 'target' | 'gradient';
 
+/** Collision-culled screen-space pill label specification (`LabelOverlay`). */
+export interface LabelSpec {
+    /** Optional unique node or cluster identifier (`row_id` or string key). */
+    id?: string | number | bigint;
+    /** Display text inside the pill. */
+    text: string;
+    /** Spatial X data coordinate. */
+    x: number;
+    /** Spatial Y data coordinate. */
+    y: number;
+    /** Optional per-column coordinates so labels interpolate smoothly across 2s chart axis transitions. */
+    attributes?: Record<string, unknown>;
+    /** Higher priority wins greedy screen-space collision culling (`0` default). */
+    priority?: number;
+    /** Optional `0xRRGGBB` pill/swatch accent color. */
+    colorHex?: number;
+    /** Semantic pill role (`'cluster'` centered overview pill vs. `'node'` above-node callout). */
+    kind?: 'cluster' | 'node';
+    /** Optional `[minMag, maxMag]` visibility window in relative magnification (`1.0` = `fitView()`). */
+    zoomRange?: [number, number];
+}
+
+/** Visual & collision-culling configuration for `LabelOverlay`. */
+export interface LabelStyleOptions {
+    /** Maximum visible pills after greedy AABB collision culling (`28` default). */
+    maxVisible?: number;
+    /** Minimum CSS pixel clearance between rendered pills (`6` default). */
+    collisionPaddingPx?: number;
+    /** Base pill font size in CSS pixels (`11.5` default). */
+    fontSizePx?: number;
+    /** Automatically display callout pills for the clicked hub and top 1-hop neighbors (`true` default when `labelField` is set). */
+    autoFocusLabels?: boolean;
+    /** Attribute column name used to extract focus callout text on click (e.g. `'author_name'`, `'title'`). */
+    labelField?: string | null;
+    /** Maximum 1-hop neighbor callout pills emitted during click focus (`18` default). */
+    maxFocusNeighbors?: number;
+}
+
 /** Curved quadratic Bézier graph/kNN arc specification (`EdgeOverlay`). */
 export interface EdgeSpec {
     sourceRowId?: number | bigint | string;
@@ -557,6 +595,10 @@ export interface DeepgraphOptions {
     egoFocusMode?: EgoFocusMode;
     /** Context opacity (`0..1`, `0.12` default) for unconnected nodes and static edges during `'isolate'` ego focus. */
     focusUnselectedOpacity?: number;
+    /** Initial collision-culled overview / node pill labels (`LabelOverlay`). */
+    labels?: ReadonlyArray<LabelSpec>;
+    /** Initial visual & collision-culling options for `LabelOverlay` pills and click-focus callouts. */
+    labelStyle?: LabelStyleOptions;
     /** Optional async resolver for dropped/sidecar columns on point inspect (`D8(2)`). */
     resolveRowAttributes?: RowAttributeResolver;
     /**
@@ -637,6 +679,10 @@ export interface DeepgraphPlot {
     setPinnedEdgeStyle(style: EdgeStyleOptions): void;
     /** Switches 1-hop click behavior between `'arcs'` overlay and `'isolate'` subgraph dimming. */
     setEgoFocusMode(mode: EgoFocusMode, options?: { focusUnselectedOpacity?: number }): void;
+    /** Replaces the collision-culled pill label layer (`null` or `[]` clears). */
+    setLabels(labels: ReadonlyArray<LabelSpec> | null, style?: LabelStyleOptions): void;
+    /** Updates visual & collision-culling options for `LabelOverlay`. */
+    setLabelStyle(style: LabelStyleOptions): void;
     on<K extends keyof DeepgraphEventMap>(
         event: K,
         handler: (payload: DeepgraphEventMap[K]) => void

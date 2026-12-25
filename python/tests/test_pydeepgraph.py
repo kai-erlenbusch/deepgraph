@@ -1519,3 +1519,46 @@ def test_priority2_ego_focus_mode_hover_vs_click_limits_and_disc_kwargs(
         w.clicked_row = {"rowId": 0, "dataX": 20.0, "dataY": 0.0, "spatialX": 20.0, "spatialY": 0.0}
         nbr_tbl = w.query_clicked_neighbors()
         assert nbr_tbl is not None and nbr_tbl.num_rows == hub_degree
+
+        # 5. Commit 4: `set_labels` & `set_label_style` normalize dicts and Arrow Tables safely (including > 2^53 IDs)
+        hi_label_id = (1 << 60) + 9
+        w.set_labels(
+            [
+                {
+                    "id": hi_label_id,
+                    "text": "  Condensed Matter  ",
+                    "x": 1.5,
+                    "y": -2.5,
+                    "priority": 100,
+                    "colorHex": "#38bdf8",
+                    "kind": "cluster",
+                    "zoomRange": [0.5, 8.0],
+                    "attributes": {"x_ncvis": 3.0, "y_ncvis": -1.0, "bad_nan": float("nan")},
+                },
+                {"text": "   ", "x": 0.0, "y": 0.0},
+                {"text": "BadCoords", "x": float("inf"), "y": 0.0},
+            ],
+            style={"maxVisible": 24, "labelField": "community"},
+        )
+        assert len(w.labels) == 1
+        assert w.labels[0]["id"] == str(hi_label_id)
+        assert w.labels[0]["text"] == "Condensed Matter"
+        assert w.labels[0]["colorHex"] == 0x38BDF8
+        assert "bad_nan" not in w.labels[0]["attributes"]
+        assert w.label_style == {"maxVisible": 24, "labelField": "community"}
+
+        arrow_labels = pa.table(
+            {
+                "row_id": pa.array([1, 2], type=pa.uint64()),
+                "label": ["Hub A", "Hub B"],
+                "x": [0.0, 5.0],
+                "y": [1.0, -1.0],
+                "priority": [10.0, 5.0],
+            }
+        )
+        w.set_labels(arrow_labels)
+        assert [item["text"] for item in w.labels] == ["Hub A", "Hub B"]
+        w.set_label_style({"maxVisible": 16})
+        assert w.label_style == {"maxVisible": 16}
+        w.set_labels(None)
+        assert w.labels == []

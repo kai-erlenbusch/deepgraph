@@ -195,6 +195,108 @@ def _align8(n: int) -> int:
     return (n + 7) & ~7
 
 
+_MAX_JS_SAFE_INT = (1 << 53) - 1
+_MAX_LABEL_SPECS = 4096
+
+
+def _normalize_label_specs(labels_input: Any | None) -> list[dict[str, Any]]:
+    """Normalizes `list[dict]`, Arrow Tables, or DataFrames into JSON-safe `LabelSpec` dicts."""
+    if labels_input is None:
+        return []
+    if isinstance(labels_input, list):
+        raw_list = labels_input[:_MAX_LABEL_SPECS]
+    elif isinstance(labels_input, pa.Table):
+        raw_list = labels_input.slice(0, _MAX_LABEL_SPECS).to_pylist()
+    elif isinstance(labels_input, duckdb.DuckDBPyRelation):
+        raw_list = _to_arrow_table(labels_input.limit(_MAX_LABEL_SPECS)).to_pylist()
+    else:
+        nw_df = nw.from_native(labels_input, pass_through=False)
+        if isinstance(nw_df, nw.LazyFrame):
+            nw_df = nw_df.head(_MAX_LABEL_SPECS).collect()
+        else:
+            nw_df = nw_df.head(_MAX_LABEL_SPECS)
+        raw_list = nw_df.to_arrow().to_pylist()
+
+    out: list[dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        raw_text = item.get("text", item.get("label"))
+        if raw_text is None:
+            continue
+        text = str(raw_text).strip()
+        if not text:
+            continue
+        try:
+            fx = float(item["x"])
+            fy = float(item["y"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+        spec: dict[str, Any] = {"text": text, "x": fx, "y": fy}
+
+        raw_id = item.get("id", item.get("row_id"))
+        if raw_id is not None and not isinstance(raw_id, bool):
+            if isinstance(raw_id, int):
+                spec["id"] = raw_id if abs(raw_id) <= _MAX_JS_SAFE_INT else str(raw_id)
+            else:
+                spec["id"] = str(raw_id)
+
+        if isinstance(item.get("attributes"), dict):
+            clean_attrs: dict[str, Any] = {}
+            for ak, av in item["attributes"].items():
+                if isinstance(av, float) and not math.isfinite(av):
+                    continue
+                if isinstance(av, int) and not isinstance(av, bool) and abs(av) > _MAX_JS_SAFE_INT:
+                    clean_attrs[str(ak)] = str(av)
+                else:
+                    clean_attrs[str(ak)] = av
+            if clean_attrs:
+                spec["attributes"] = clean_attrs
+
+        if item.get("priority") is not None and not isinstance(item.get("priority"), bool):
+            try:
+                fp = float(item["priority"])
+                if math.isfinite(fp):
+                    spec["priority"] = fp
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+        raw_color = item.get("colorHex", item.get("color_hex"))
+        if raw_color is not None and not isinstance(raw_color, bool):
+            if isinstance(raw_color, str):
+                s_col = raw_color.strip().lstrip("#")
+                if s_col.lower().startswith("0x"):
+                    s_col = s_col[2:]
+                try:
+                    spec["colorHex"] = int(s_col, 16) & 0xFFFFFF
+                except ValueError:
+                    pass
+            else:
+                try:
+                    spec["colorHex"] = int(raw_color) & 0xFFFFFF
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        raw_kind = item.get("kind")
+        if raw_kind in ("cluster", "node"):
+            spec["kind"] = raw_kind
+
+        raw_zr = item.get("zoomRange", item.get("zoom_range"))
+        if isinstance(raw_zr, (list, tuple)) and len(raw_zr) >= 2:
+            try:
+                z0 = float(raw_zr[0])
+                z1 = float(raw_zr[1])
+                if math.isfinite(z0) and math.isfinite(z1):
+                    spec["zoomRange"] = [z0, z1]
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+        out.append(spec)
+    return out
+
+
 def _encode_dge1_static_edges(
     edges_input: Any,
     *,
@@ -704,6 +806,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
     pinned_edge_style = traitlets.Dict(default_value={}).tag(sync=True)
     ego_focus_mode = traitlets.Unicode("arcs").tag(sync=True)
     focus_unselected_opacity = traitlets.Float(0.12).tag(sync=True)
+    labels = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
+    label_style = traitlets.Dict(default_value={}).tag(sync=True)
 
     has_sidecar = traitlets.Bool(False).tag(sync=True)
     has_edge_resolver = traitlets.Bool(False).tag(sync=True)
@@ -746,6 +850,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
         pinned_edge_style: dict[str, Any] | None = None,
         ego_focus_mode: str = "arcs",
         focus_unselected_opacity: float = 0.12,
+        labels: Any | None = None,
+        label_style: dict[str, Any] | None = None,
         resolve_edges: EdgeResolverCallable | None = None,
         resolve_edges_on_hover: bool = True,
         bidirectional_edges: bool = False,
@@ -835,6 +941,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
             pinned_edge_style=dict(pinned_edge_style or {}),
             ego_focus_mode=norm_focus_mode,
             focus_unselected_opacity=safe_focus_op,
+            labels=_normalize_label_specs(labels),
+            label_style=dict(label_style or {}),
             resolve_edges_on_hover=resolve_edges_on_hover,
             max_selected_row_ids=max(0, int(max_selected_row_ids)),
             **kwargs,
@@ -1574,6 +1682,20 @@ class DeepgraphWidget(anywidget.AnyWidget):
             self.focus_unselected_opacity = max(0.0, min(1.0, float(unselected_opacity)))
         if norm == "isolate" and not self._explicit_max_click_neighbors:
             self._max_click_neighbors = max(2048, self._max_hover_neighbors)
+
+    def set_labels(
+        self,
+        labels: Any | None,
+        style: dict[str, Any] | None = None,
+    ) -> None:
+        """Sets collision-culled screen-space pill labels (`list[dict]`, Arrow Table, or DataFrame)."""
+        if style is not None:
+            self.label_style = dict(style)
+        self.labels = _normalize_label_specs(labels)
+
+    def set_label_style(self, style: dict[str, Any]) -> None:
+        """Updates `LabelOverlay` visual and collision-culling options."""
+        self.label_style = dict(style)
 
     def set_encoding(self, encoding: dict[str, Any]) -> None:
         self.encoding = dict(encoding)

@@ -2,6 +2,7 @@ import type { ComputeRasterizer } from '../core/ComputeRasterizer.ts';
 import type { EdgeOverlay } from '../core/EdgeOverlay.ts';
 import type { AxisProjectionContext } from '../core/FilterGpuResources.ts';
 import type { HighlightMarkerSpec, HighlightOverlay } from '../core/HighlightOverlay.ts';
+import type { LabelOverlay } from '../core/LabelOverlay.ts';
 import type { Renderer } from '../core/Renderer.ts';
 import type { SelectionOverlay } from '../core/SelectionOverlay.ts';
 import type { TileGpuStore } from '../core/TileGpuStore.ts';
@@ -29,6 +30,8 @@ export class RenderLoop {
     private edgeOverlay: EdgeOverlay;
     private selectionOverlay: SelectionOverlay;
     private highlightOverlay: HighlightOverlay;
+    private labelOverlay?: LabelOverlay;
+    private getHasActiveEgoIsolation?: () => boolean;
     private getActiveFilter: () => DeepgraphFilter | null;
     private isMarkerVisible: (marker: HighlightMarkerSpec) => boolean;
     private getProjectionContexts: (session: DatasetSession) => {
@@ -72,6 +75,8 @@ export class RenderLoop {
         edgeOverlay: EdgeOverlay;
         selectionOverlay: SelectionOverlay;
         highlightOverlay: HighlightOverlay;
+        labelOverlay?: LabelOverlay;
+        getHasActiveEgoIsolation?: () => boolean;
         getActiveFilter: () => DeepgraphFilter | null;
         isMarkerVisible: (marker: HighlightMarkerSpec) => boolean;
         getProjectionContexts: (session: DatasetSession) => {
@@ -90,6 +95,8 @@ export class RenderLoop {
         this.edgeOverlay = params.edgeOverlay;
         this.selectionOverlay = params.selectionOverlay;
         this.highlightOverlay = params.highlightOverlay;
+        this.labelOverlay = params.labelOverlay;
+        this.getHasActiveEgoIsolation = params.getHasActiveEgoIsolation;
         this.getActiveFilter = params.getActiveFilter;
         this.isMarkerVisible = params.isMarkerVisible;
         this.getProjectionContexts = params.getProjectionContexts;
@@ -364,8 +371,19 @@ export class RenderLoop {
                         : undefined
                 );
 
-                if (drawn) this.trackSubmittedFrame();
-                else this.overlayDirty = true;
+                if (drawn) {
+                    this.trackSubmittedFrame();
+                    this.labelOverlay?.updateFrame?.(
+                        cam,
+                        this.rendererWrapper.baseZoom,
+                        this.tileStore,
+                        projContexts.current,
+                        projContexts.previous,
+                        this.getHasActiveEgoIsolation?.() ?? false
+                    );
+                } else {
+                    this.overlayDirty = true;
+                }
 
                 const t4 = performance.now();
 

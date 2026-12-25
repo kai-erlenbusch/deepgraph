@@ -33,6 +33,8 @@ export type {
     EgoEdgeResolver,
     EgoFocusMode,
     InteractionMode,
+    LabelSpec,
+    LabelStyleOptions,
     LassoPolygonClause,
     LoadDatasetOptions,
     NumericColumnStat,

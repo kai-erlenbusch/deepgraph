@@ -74,6 +74,8 @@ import {
     type EdgeSpec,
     type EgoFocusMode,
     type InteractionMode,
+    type LabelSpec,
+    type LabelStyleOptions,
     type PointHitEvent,
     type PointSelectEvent,
     type PointShape,
@@ -141,6 +143,14 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     const eLayer: EdgeLayerPlacement = 'below';
     const eColorMode: EdgeColorMode = 'gradient';
     const focusMode: EgoFocusMode = 'isolate';
+    const labels: LabelSpec[] = [
+        { id: 1, text: 'Cluster A', x: 0, y: 0, priority: 10, colorHex: 0x38bdf8, kind: 'cluster' },
+    ];
+    const labelStyle: LabelStyleOptions = {
+        maxVisible: 24,
+        collisionPaddingPx: 6,
+        labelField: 'title',
+    };
     const colBatch: ColumnarEdgeBatch = {
         count: 1,
         sourceXY: new Float64Array([0, 0]),
@@ -160,6 +170,8 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         pinnedEdgeStyle: { colorHex: 0xfbbf24, opacity: 0.9 },
         egoFocusMode: focusMode,
         focusUnselectedOpacity: 0.14,
+        labels,
+        labelStyle,
         resolveEdges: async (hit) => [
             {
                 source: { x: hit.spatialX, y: hit.spatialY },
@@ -187,6 +199,8 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     plot.setEdges(colBatch, { filterMode: 'either' });
     plot.setPinnedEdgeStyle({ width: [1.2, 2.8] });
     plot.setEgoFocusMode('arcs', { focusUnselectedOpacity: 0.12 });
+    plot.setLabels(labels, { maxVisible: 16 });
+    plot.setLabelStyle({ fontSizePx: 12 });
     const meta: DatasetMetadataSummary | null = plot.getMetadata();
     void meta;
     const canGpu: boolean = plot.canApplyFilterOnGpu(filt);

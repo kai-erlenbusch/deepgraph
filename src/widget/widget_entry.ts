@@ -10,6 +10,8 @@ import {
     type EdgeStyleOptions,
     type EgoFocusMode,
     type InteractionMode,
+    type LabelSpec,
+    type LabelStyleOptions,
     type PointHitEvent,
     type PointSelectEvent,
     type TileSource,
@@ -691,6 +693,9 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         model.get('ego_focus_mode') === 'isolate' ? 'isolate' : 'arcs';
     const rawFocusOp = Number(model.get('focus_unselected_opacity'));
     const initFocusUnselectedOpacity = Number.isFinite(rawFocusOp) ? rawFocusOp : 0.12;
+    const initLabels = (model.get('labels') as LabelSpec[] | undefined) || undefined;
+    const initLabelStyle =
+        (model.get('label_style') as LabelStyleOptions | undefined) || undefined;
     const powerPref: 'high-performance' | 'low-power' =
         model.get('power_preference') === 'low-power' ? 'low-power' : 'high-performance';
 
@@ -720,6 +725,10 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
                 : {}),
             egoFocusMode: initEgoFocusMode,
             focusUnselectedOpacity: initFocusUnselectedOpacity,
+            ...(initLabels && initLabels.length > 0 ? { labels: initLabels } : {}),
+            ...(initLabelStyle && Object.keys(initLabelStyle).length > 0
+                ? { labelStyle: initLabelStyle }
+                : {}),
             resolveEdgesOnHover: model.get('resolve_edges_on_hover') !== false,
             resolveRowAttributes: async (rowId, retained, rowIdBigInt, signal) => {
                 if (!model.get('has_sidecar')) return retained;
@@ -940,6 +949,17 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
             ...(Number.isFinite(op) ? { focusUnselectedOpacity: op } : {}),
         });
     };
+    const onLabelsChange = () => {
+        if (!plot) return;
+        const nextLabels = (model.get('labels') as LabelSpec[] | undefined) || [];
+        const style = (model.get('label_style') as LabelStyleOptions | undefined) || undefined;
+        plot.setLabels(nextLabels, style && Object.keys(style).length > 0 ? style : undefined);
+    };
+    const onLabelStyleChange = () => {
+        if (!plot) return;
+        const style = model.get('label_style') as LabelStyleOptions | undefined;
+        if (style) plot.setLabelStyle(style);
+    };
     let archiveChangeSeq = 0;
     const onArchiveChange = async () => {
         if (!plot || disposed) return;
@@ -956,6 +976,19 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
             const vo = model.get('view_options') as ViewOptionsPatch | undefined;
             if (vo && Object.keys(vo).length > 0) {
                 plot.setViewOptions(vo);
+            }
+            const curLabels = (model.get('labels') as LabelSpec[] | undefined) || [];
+            const curLabelStyle =
+                (model.get('label_style') as LabelStyleOptions | undefined) || undefined;
+            if (curLabels.length > 0) {
+                plot.setLabels(
+                    curLabels,
+                    curLabelStyle && Object.keys(curLabelStyle).length > 0
+                        ? curLabelStyle
+                        : undefined
+                );
+            } else if (curLabelStyle && Object.keys(curLabelStyle).length > 0) {
+                plot.setLabelStyle(curLabelStyle);
             }
             plot.fitView();
         } catch (err: any) {
@@ -979,6 +1012,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     model.on('change:pinned_edge_style', onPinnedEdgeStyleChange);
     model.on('change:ego_focus_mode', onEgoFocusChange);
     model.on('change:focus_unselected_opacity', onEgoFocusChange);
+    model.on('change:labels', onLabelsChange);
+    model.on('change:label_style', onLabelStyleChange);
     model.on('change:archive_key', onArchiveChange);
     model.on('change:height', onHeightChange);
     model.on('change:show_toolbar', onToolbarVisChange);
@@ -999,6 +1034,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         model.off('change:pinned_edge_style', onPinnedEdgeStyleChange);
         model.off('change:ego_focus_mode', onEgoFocusChange);
         model.off('change:focus_unselected_opacity', onEgoFocusChange);
+        model.off('change:labels', onLabelsChange);
+        model.off('change:label_style', onLabelStyleChange);
         model.off('change:archive_key', onArchiveChange);
         model.off('change:height', onHeightChange);
         model.off('change:show_toolbar', onToolbarVisChange);
