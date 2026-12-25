@@ -4,7 +4,7 @@
 
 **Deepgraph** is an embeddable, pure-WebGPU billion-point spatial pyramid, embedding, and ego-network visualization engine for streaming out-of-core **`.arrowtiles` (`v0.1`)** archives over HTTP Range requests, local `File` handles, or custom `CustomRangeSource` transports.
 
-Built directly on plain WebGPU compute and instanced ribbon shaders (`0` Three.js / WebGL dependencies, `0 B` main-thread Arrow parser weight, `~81.3 kB` gzipped bundler entry), Deepgraph renders multi-million to billion-row datasets—verified end-to-end on **`1,348,176,623` ESA Gaia DR3 stars** (`31.81 GiB` archive; `~0.69–0.73s` cold TTFF over `50 ms / 50 Mbps` WAN, `174.8–178.9 FPS` up to `7.22M` active stars on RTX 5090 / `67.4–179.6 FPS` on Intel `xe-lpg` iGPU) and **`2,835,490` LMSys UMAP/NCVis chat embeddings**—with `0.0000%` stationary shimmer, instant GPU hover/click picking, 3-slot cross-filter-aware quadratic Bézier graph/ego arcs, smooth 2-second WGSL axis transitions, and deterministic GPU memory teardown.
+Built directly on plain WebGPU compute and instanced ribbon shaders (`0` Three.js / WebGL dependencies, `0 B` main-thread Arrow parser weight, `~88 kB` gzipped bundler entry), Deepgraph renders multi-million to billion-row datasets—verified end-to-end on **`1,348,176,623` ESA Gaia DR3 stars** (`31.81 GiB` archive; `~0.69–0.73s` cold TTFF over `50 ms / 50 Mbps` WAN, `174.8–178.9 FPS` up to `7.22M` active stars on RTX 5090 / `67.4–179.6 FPS` on Intel `xe-lpg` iGPU), **`2,835,490` LMSys UMAP/NCVis chat embeddings**, and **`16,726`-author / `47,594`-edge arXiv physics co-authorship networks**—with `0.0000%` stationary shimmer, crisp flat-opaque `'disc'` & `'soft'` density kernels, zero-extra-texture `'below'`-node gradient Bézier connectors, 1-hop `'isolate'` subgraph focus, collision-culled `LabelOverlay` pills, smooth 2-second WGSL axis transitions, and deterministic GPU memory teardown.
 
 > **Scope Note (Out-of-Core Coordinates vs. Force Simulation):** Deepgraph renders node positions from `.arrowtiles` spatial pyramids, precomputed 2D embeddings (UMAP, NCVis, t-SNE, PCA), or declarative chart columns, paired with static overview edges (`<= 100,000` instanced Bézier arcs) and out-of-core 1-hop ego neighborhoods. Browser-resident $O(V + E)$ spring/force-directed layout simulation is intentionally out of scope.
 
@@ -74,9 +74,10 @@ scatter = mo.ui.anywidget(
 )
 ```
 
-Launch the reactive Marimo out-of-core CSR ego-graph & `UMAP ↔ NCVis` manifold-tear showcase locally:
+Launch the reactive Marimo showcases locally (arXiv physics co-authorship network & LMSys `UMAP ↔ NCVis` embedding atlas):
 
 ```bash
+marimo run python/examples/marimo_research_network.py
 marimo run python/examples/marimo_lmsys_mosaic.py
 ```
 
@@ -170,3 +171,4 @@ If you're planning to use Deepgraph commercially (including SaaS products, paid 
 ### Data Attribution
 - **ESA Gaia DR3:** Gaia data © ESA/Gaia/DPAC (attribution required).
 - **LMSys-Chat-1M:** Subject to its upstream dataset terms and is not redistributed in this repository.
+- **arXiv Condensed-Matter Collaboration Network (`cond-mat-1999`):** Compiled by M. E. J. Newman, *Proc. Natl. Acad. Sci. USA* **98**(2), 404–409 (2001), `arXiv:cond-mat/0007214`.

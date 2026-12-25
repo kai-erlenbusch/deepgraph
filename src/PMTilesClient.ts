@@ -1488,6 +1488,7 @@ export class PMTilesClient {
         const data = e.data;
         if (
             data.action === 'set_rowid_filter' ||
+            data.action === 'set_ego_rowid_filter' ||
             data.action === 'query_loaded_selection' ||
             data.action === 'index_tile_rowids' ||
             data.action === 'probe_rowids'

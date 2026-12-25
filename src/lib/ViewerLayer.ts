@@ -1375,11 +1375,16 @@ export class ViewerLayer implements DeepgraphPlot {
         this.filterResources.hasUserSlotBitmask = false;
         this.filterResources.egoFocusUnselectedOpacity = null;
         this.edgeOverlay.egoFocusStaticOpacityMul = 1.0;
+        const hadPreviousSession = this.session !== null;
         this.edgeOverlay.clearEgoEdges();
         this.edgeOverlay.clearRowIdMasks(resetSeq);
         this.edgeOverlay.invalidateAllLayerPacking();
         this.highlightOverlay.clear();
-        this.labelOverlay.clearAll();
+        if (hadPreviousSession) {
+            this.labelOverlay.clearAll();
+        } else {
+            this.labelOverlay.clearFocusedNeighborhood();
+        }
         this.filterResources.clearSlotBitmasks();
         this.probedMarkerRowIdAllowed.clear();
 
@@ -1811,13 +1816,16 @@ export class ViewerLayer implements DeepgraphPlot {
             const { current: projCtx, previous: prevProjCtx } = this.buildProjectionContexts(
                 this.session
             );
+            const allowDimmedFocusHop =
+                this.hasActiveEgoIsolation && !this.filterResources.hasUserSlotBitmask;
             const winner = await this.pickingLayer.pick(
                 cssX,
                 cssY,
                 this.rendererWrapper.camera,
                 this.tileStore,
                 4.5,
-                projCtx
+                projCtx,
+                allowDimmedFocusHop
             );
             if (this.destroyed || gen !== this.loadGeneration || controller.signal.aborted) return;
 

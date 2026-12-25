@@ -29,7 +29,7 @@ const VERTS_PER_INSTANCE = (BEZIER_SEGMENTS + 1) * 2; // 34 vertices per curved 
 // [0..3]: srcRelX, srcRelY, dstRelX, dstRelY (target axis world - anchor64)
 // [4..7]: prevSrcRelX, prevSrcRelY, prevDstRelX, prevDstRelY (prev axis world - prevAnchor64)
 // [8..11]: normWeight_f32, curvature_f32, rgbaPacked_u32, edgeFlags_u32
-const BYTES_PER_EDGE_INSTANCE = 48;
+export const BYTES_PER_EDGE_INSTANCE = 48;
 const EDGE_UNIFORM_BINDING_SIZE = 128;
 const EDGE_UNIFORM_SLOT_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment
 const EDGE_UNIFORM_SLOT_COUNT = 3; // slot 0 = static, slot 1 = pinnedEgo, slot 2 = hoverEgo (768 B total)

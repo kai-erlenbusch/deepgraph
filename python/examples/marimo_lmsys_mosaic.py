@@ -165,7 +165,19 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
 
     def _load_or_build_lmsys_graph_assets(
         archive_path: Path,
-    ) -> tuple[Path, Path, Path | None, int, float, float, bool, bool, bool, bool]:
+    ) -> tuple[
+        Path,
+        Path,
+        Path | None,
+        int,
+        float,
+        float,
+        bool,
+        bool,
+        bool,
+        bool,
+        list[dict[str, object]],
+    ]:
         st = archive_path.stat()
         with arrowtiles.ArrowTilesReader(archive_path) as reader:
             meta = reader.metadata()
@@ -196,10 +208,10 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                 pq_sig = f"{validated_pq.name}:{pst.st_size}:{pst.st_mtime_ns}"
 
             nodes_cache_key = hashlib.sha256(
-                f"{archive_path.name}:{st.st_size}:{st.st_mtime_ns}:{pq_sig}:horizon1_csr_v3".encode()
+                f"{archive_path.name}:{st.st_size}:{st.st_mtime_ns}:{pq_sig}:p2_csr_v4".encode()
             ).hexdigest()[:20]
             edges_cache_key = hashlib.sha256(
-                f"{archive_path.name}:{st.st_size}:{st.st_mtime_ns}:{pq_sig}:horizon1_conv_v4".encode()
+                f"{archive_path.name}:{st.st_size}:{st.st_mtime_ns}:{pq_sig}:p2_conv_v5".encode()
             ).hexdigest()[:20]
             cdir = get_cache_dir()
             nodes_pq = cdir / f"lmsys_nodes_{nodes_cache_key}.parquet"
@@ -272,6 +284,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                                         CAST(num_of_tokens AS DOUBLE) AS num_of_tokens,
                                         {lang_expr} AS language,
                                         {role_expr} AS role,
+                                        {cluster_expr} AS clusters_28,
                                         {cluster_expr} AS topic_cluster,
                                         concat(
                                             'model=', coalesce(CAST(model AS VARCHAR), 'unknown'),
@@ -359,6 +372,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                                         CAST(num_of_tokens AS DOUBLE) AS num_of_tokens,
                                         {lang_expr} AS language,
                                         {role_expr} AS role,
+                                        {cluster_expr} AS clusters_28,
                                         {cluster_expr} AS topic_cluster,
                                         concat(
                                             'model=', CAST(model AS VARCHAR),
@@ -560,14 +574,14 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                             COPY (
                                 WITH sym_tears AS (
                                     SELECT * FROM (
-                                        SELECT u, v, score, {int(0xF472B6)}::UINTEGER AS color_hex
+                                        SELECT u, v, score
                                         FROM _dg_tears_ncvis_local
                                         ORDER BY score DESC, u ASC
                                         LIMIT 1750
                                     )
                                     UNION ALL
                                     SELECT * FROM (
-                                        SELECT u, v, score, {int(0xC084FC)}::UINTEGER AS color_hex
+                                        SELECT u, v, score
                                         FROM _dg_tears_umap_local
                                         ORDER BY score DESC, u ASC
                                         LIMIT 1750
@@ -582,11 +596,14 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                                     d.y AS ty,
                                     least(0.95, t.score) AS weight,
                                     FALSE AS directed,
-                                    t.color_hex AS color_hex,
                                     s.x_ncvis AS src_x_ncvis,
                                     s.y_ncvis AS src_y_ncvis,
                                     d.x_ncvis AS dst_x_ncvis,
                                     d.y_ncvis AS dst_y_ncvis,
+                                    s.clusters_28 AS src_clusters_28,
+                                    d.clusters_28 AS dst_clusters_28,
+                                    s.role AS src_role,
+                                    d.role AS dst_role,
                                     s.model AS src_model,
                                     d.model AS dst_model,
                                     s.num_of_tokens AS src_num_of_tokens,
@@ -603,7 +620,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
 
                     if need_edges:
                         if has_conv_flag:
-                            # Genuine multi-turn dialogue links within each `conversation_id` (zero dummy Z-order dots!)
+                            # Genuine multi-turn dialogue links within each `conversation_id` (`color_hex` omitted so `colorMode='gradient'` inherits active endpoint palette!)
                             con.execute(
                                 f"""
                                 COPY (
@@ -624,11 +641,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                                         a.row_id AS source_row_id,
                                         b.row_id AS target_row_id,
                                         greatest(0.5, 1.0 - 0.03 * abs(CAST(b.msg_idx AS DOUBLE) - CAST(a.msg_idx AS DOUBLE))) AS weight,
-                                        TRUE AS directed,
-                                        CASE WHEN b.msg_idx > a.msg_idx
-                                             THEN {int(0x38BDF8)}::UINTEGER
-                                             ELSE {int(0xFBBF24)}::UINTEGER
-                                        END AS color_hex
+                                        TRUE AS directed
                                     FROM capped a
                                     JOIN capped b
                                       ON a.conversation_id = b.conversation_id
@@ -678,24 +691,23 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                                         FROM mc
                                     ),
                                     u_all AS (
-                                        SELECT u AS source_row_id, a1 AS target_row_id, 0.94::DOUBLE AS weight, TRUE AS directed, {int(0x38BDF8)}::UINTEGER AS color_hex FROM w WHERE a1 IS NOT NULL
+                                        SELECT u AS source_row_id, a1 AS target_row_id, 0.94::DOUBLE AS weight, TRUE AS directed FROM w WHERE a1 IS NOT NULL
                                         UNION ALL
-                                        SELECT u AS source_row_id, a3 AS target_row_id, 0.91::DOUBLE AS weight, TRUE AS directed, {int(0x38BDF8)}::UINTEGER AS color_hex FROM w WHERE a3 IS NOT NULL
+                                        SELECT u AS source_row_id, a3 AS target_row_id, 0.91::DOUBLE AS weight, TRUE AS directed FROM w WHERE a3 IS NOT NULL
                                         UNION ALL
-                                        SELECT u AS source_row_id, b1 AS target_row_id, 0.88::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE b1 IS NOT NULL
+                                        SELECT u AS source_row_id, b1 AS target_row_id, 0.88::DOUBLE AS weight, TRUE AS directed FROM w WHERE b1 IS NOT NULL
                                         UNION ALL
-                                        SELECT u AS source_row_id, b2 AS target_row_id, 0.85::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE b2 IS NOT NULL
+                                        SELECT u AS source_row_id, b2 AS target_row_id, 0.85::DOUBLE AS weight, TRUE AS directed FROM w WHERE b2 IS NOT NULL
                                         UNION ALL
-                                        SELECT u AS source_row_id, a2 AS target_row_id, 0.80::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE a2 IS NOT NULL
+                                        SELECT u AS source_row_id, a2 AS target_row_id, 0.80::DOUBLE AS weight, TRUE AS directed FROM w WHERE a2 IS NOT NULL
                                         UNION ALL
-                                        SELECT u AS source_row_id, a4 AS target_row_id, 0.77::DOUBLE AS weight, TRUE AS directed, {int(0x7DD3FC)}::UINTEGER AS color_hex FROM w WHERE a4 IS NOT NULL
+                                        SELECT u AS source_row_id, a4 AS target_row_id, 0.77::DOUBLE AS weight, TRUE AS directed FROM w WHERE a4 IS NOT NULL
                                     )
                                     SELECT
                                         source_row_id,
                                         target_row_id,
                                         max(weight) AS weight,
-                                        bool_or(directed) AS directed,
-                                        arg_max(color_hex, weight) AS color_hex
+                                        bool_or(directed) AS directed
                                     FROM u_all
                                     WHERE target_row_id IS NOT NULL AND source_row_id <> target_row_id
                                     GROUP BY source_row_id, target_row_id
@@ -711,6 +723,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                         for c in (
                             "x_ncvis",
                             "y_ncvis",
+                            "clusters_28",
                             "model",
                             "num_of_tokens",
                             "turn",
@@ -728,7 +741,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
                         y_column="y",
                         row_id_column="row_id",
                         directed_col="directed",
-                        color_col="color_hex",
+                        color_col=None,
                         inline_node_cols=inline_cols,
                         row_group_size=8_192,
                     )
@@ -753,6 +766,57 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
             finally:
                 con.close()
 
+        cluster_labels: list[dict[str, object]] = []
+        if has_clusters_28:
+            con_lbl = duckdb.connect(":memory:")
+            try:
+                n_esc = str(nodes_pq).replace("'", "''")
+                c_col = "clusters_28" if "clusters_28" in node_schema else "topic_cluster"
+                nx_med = (
+                    ", median(x_ncvis) AS mnx, median(y_ncvis) AS mny"
+                    if has_ncvis
+                    else ""
+                )
+                rows_lbl = con_lbl.execute(
+                    f"""
+                    SELECT
+                        CAST({c_col} AS VARCHAR) AS cname,
+                        count(*) AS cnt,
+                        median(x) AS mx,
+                        median(y) AS my{nx_med}
+                    FROM read_parquet('{n_esc}')
+                    WHERE {c_col} IS NOT NULL AND CAST({c_col} AS VARCHAR) <> 'umap'
+                    GROUP BY 1
+                    ORDER BY cnt DESC
+                    """
+                ).fetchall()
+                for r_lbl in rows_lbl:
+                    raw_c = str(r_lbl[0]).strip()
+                    if not raw_c:
+                        continue
+                    cnt_c = int(r_lbl[1] or 0)
+                    mx_c = float(r_lbl[2])
+                    my_c = float(r_lbl[3])
+                    pretty_c = raw_c.replace("_", " ").strip()
+                    attrs_c: dict[str, object] = {"clusters_28": raw_c}
+                    if has_ncvis and len(r_lbl) >= 6 and r_lbl[4] is not None and r_lbl[5] is not None:
+                        attrs_c["x_ncvis"] = round(float(r_lbl[4]), 4)
+                        attrs_c["y_ncvis"] = round(float(r_lbl[5]), 4)
+                    cluster_labels.append(
+                        {
+                            "id": f"topic_{raw_c}",
+                            "text": pretty_c,
+                            "x": round(mx_c, 4),
+                            "y": round(my_c, 4),
+                            "priority": float(cnt_c),
+                            "kind": "cluster",
+                            "zoomRange": [0.35, 6.5],
+                            "attributes": attrs_c,
+                        }
+                    )
+            finally:
+                con_lbl.close()
+
         return (
             nodes_pq,
             edges_pq,
@@ -764,6 +828,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
             has_turn,
             has_clusters_28,
             has_conv_flag,
+            cluster_labels,
         )
 
     lmsys_archive = _discover_lmsys_archive()
@@ -778,6 +843,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
         has_turn,
         has_clusters_28,
         has_conv,
+        lmsys_cluster_labels,
     ) = _load_or_build_lmsys_graph_assets(lmsys_archive)
     transport_pref = os.environ.get("PYDEEPGRAPH_TRANSPORT", "auto")
     power_pref = os.environ.get("PYDEEPGRAPH_POWER_PREFERENCE", "high-performance")
@@ -789,6 +855,7 @@ def _(Path, arrowtiles, dg, duckdb, get_cache_dir, hashlib, os, pa, pq, uuid):
         has_turn,
         indexed_nodes,
         lmsys_archive,
+        lmsys_cluster_labels,
         lmsys_edges_pq,
         lmsys_nodes_pq,
         lmsys_tears_pq,
@@ -806,6 +873,7 @@ def _(
     has_ncvis,
     has_turn,
     lmsys_archive,
+    lmsys_cluster_labels,
     lmsys_edges_pq,
     lmsys_nodes_pq,
     lmsys_tears_pq,
@@ -828,7 +896,12 @@ def _(
         }
     )
     _default_color_key = "clusters" if has_clusters_28 else "model"
-    _active_state = {"mode": "umap", "color": _default_color_key}
+    _active_state = {
+        "mode": "umap",
+        "color": _default_color_key,
+        "bg": "#111111",
+        "shape": "soft",
+    }
 
     _plot_widget = dg.plot(
         lmsys_archive,
@@ -840,18 +913,30 @@ def _(
         edges=lmsys_edges_pq,
         static_edges=None,
         edge_style={
+            "layer": "auto",
+            "colorMode": "gradient",
             "width": [1.0, 2.4],
             "curvature": 0.22,
             "opacity": 0.85,
             "animatePulse": True,
         },
         pinned_edge_style={
-            "width": [1.5, 3.2],
+            "layer": "auto",
+            "colorMode": "gradient",
+            "width": [1.6, 3.2],
             "curvature": 0.22,
-            "colorHex": 0xFBBF24,
             "opacity": 0.94,
             "animatePulse": True,
         },
+        labels=lmsys_cluster_labels if has_clusters_28 else None,
+        label_style={
+            "maxVisible": 24,
+            "collisionPaddingPx": 7,
+            "fontSizePx": 11.5,
+            "autoFocusLabels": False,
+        }
+        if has_clusters_28
+        else None,
         resolve_edges_on_hover=True,
         max_ego_neighbors=24,
         transport=transport_pref,
@@ -865,31 +950,34 @@ def _(
     def _apply_active_encoding(reset_camera: bool) -> None:
         mode = _active_state["mode"]
         col_cfg = _color_specs[_active_state["color"]]
+        base_enc = {
+            "color": col_cfg,
+            "size": {"field": "num_of_tokens"},
+            "pointShape": _active_state["shape"],
+            "backgroundColor": _active_state["bg"],
+        }
         if mode == "ncvis":
             scatter.widget.set_encoding(
                 {
+                    **base_enc,
                     "x": {"field": "x_ncvis", "transform": "linear"},
                     "y": {"field": "y_ncvis", "transform": "linear"},
-                    "color": col_cfg,
-                    "size": {"field": "num_of_tokens"},
                 }
             )
         elif mode == "tokens":
             scatter.widget.set_encoding(
                 {
+                    **base_enc,
                     "x": {"field": "num_of_tokens", "transform": "linear"},
                     "y": {"field": "turn", "transform": "linear"} if has_turn else None,
-                    "color": col_cfg,
-                    "size": {"field": "num_of_tokens"},
                 }
             )
         else:
             scatter.widget.set_encoding(
                 {
+                    **base_enc,
                     "x": None,
                     "y": None,
-                    "color": col_cfg,
-                    "size": {"field": "num_of_tokens"},
                 }
             )
         if reset_camera:
@@ -909,10 +997,26 @@ def _(
             return
         scatter.widget.set_edges(
             lmsys_tears_pq if enabled else [],
-            style={"width": [0.8, 1.8], "curvature": 0.22, "opacity": 0.35, "animatePulse": False}
+            style={
+                "layer": "auto",
+                "colorMode": "gradient",
+                "width": [0.75, 1.7],
+                "curvature": 0.22,
+                "opacity": 0.30,
+                "directed": False,
+                "animatePulse": False,
+            }
             if enabled
             else None,
         )
+
+    def _on_theme_change(bg_val: str) -> None:
+        _active_state["bg"] = bg_val
+        _apply_active_encoding(reset_camera=False)
+
+    def _on_shape_change(sh_val: str) -> None:
+        _active_state["shape"] = sh_val
+        _apply_active_encoding(reset_camera=False)
 
     layout_options = (
         {
@@ -963,6 +1067,28 @@ def _(
         )
         if lmsys_tears_pq is not None
         else None
+    )
+
+    theme_radio = mo.ui.radio(
+        options={
+            "Midnight (#111111)": "#111111",
+            "Slate Dark (#121621)": "#121621",
+            "Paper Light (#f8f9fb)": "#f8f9fb",
+        },
+        value="Midnight (#111111)",
+        label="Theme:",
+        inline=True,
+        on_change=_on_theme_change,
+    )
+    shape_radio = mo.ui.radio(
+        options={
+            "Soft Density": "soft",
+            "Crisp Discs": "disc",
+        },
+        value="Soft Density",
+        label="Glyphs:",
+        inline=True,
+        on_change=_on_shape_change,
     )
 
     def _on_zoom_ego(_: object) -> None:
@@ -1031,8 +1157,10 @@ def _(
         layout_radio,
         reset_view_btn,
         scatter,
+        shape_radio,
         sql_search,
         tears_checkbox,
+        theme_radio,
         zoom_ego_btn,
     )
 
@@ -1092,9 +1220,11 @@ def _(
     mo,
     reset_view_btn,
     scatter,
+    shape_radio,
     sql_filter_badge,
     sql_search,
     tears_checkbox,
+    theme_radio,
     zoom_ego_btn,
 ):
     _state = scatter.value
@@ -1219,6 +1349,7 @@ def _(
             if tears_checkbox is not None
             else layout_radio,
             color_radio,
+            mo.hstack([theme_radio, shape_radio], justify="start", gap=1.5, wrap=True),
         ]
     )
     controls_row = mo.hstack(

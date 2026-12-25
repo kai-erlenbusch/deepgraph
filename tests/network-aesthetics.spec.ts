@@ -1,0 +1,1176 @@
+import { test, expect } from '@playwright/test';
+import {
+    dictionary,
+    float32,
+    float64,
+    int8,
+    tableFromArrays,
+    tableToIPC,
+    uint16,
+    uint64,
+    utf8,
+} from '@uwdata/flechette';
+
+const allowDgpu = process.env.DEEPGRAPH_ALLOW_DGPU === '1';
+const expectedPowerPref: 'high-performance' | 'low-power' = allowDgpu
+    ? 'high-performance'
+    : 'low-power';
+
+interface SyntheticFixtureRow {
+    id: bigint;
+    x: number;
+    y: number;
+    catIdx: number;
+    deg: number;
+    epochVal: number;
+    name: string;
+}
+
+function writeVarint(out: number[], val: number): void {
+    let v = Math.max(0, Math.trunc(val));
+    while (v >= 0x80) {
+        out.push((v & 0x7f) | 0x80);
+        v = Math.floor(v / 128);
+    }
+    out.push(v & 0x7f);
+}
+
+function buildSingleTileArchiveB64(
+    rows: SyntheticFixtureRow[],
+    categories: string[],
+    bounds = { min_x: -100, max_x: 100, min_y: -100, max_y: 100 }
+): string {
+    const n = rows.length;
+    const rowIds = new BigUint64Array(n);
+    const xU16 = new Uint16Array(n);
+    const yU16 = new Uint16Array(n);
+    const degArr = new Float32Array(n);
+    const epochArr = new Float64Array(n);
+    const namesArr: string[] = [];
+
+    const spanX = bounds.max_x - bounds.min_x;
+    const spanY = bounds.max_y - bounds.min_y;
+    for (let i = 0; i < n; i++) {
+        const r = rows[i];
+        rowIds[i] = r.id;
+        xU16[i] = Math.max(0, Math.min(65535, Math.round(((r.x - bounds.min_x) / spanX) * 65535)));
+        yU16[i] = Math.max(0, Math.min(65535, Math.round(((bounds.max_y - r.y) / spanY) * 65535)));
+        degArr[i] = r.deg;
+        epochArr[i] = r.epochVal;
+        namesArr.push(r.name);
+    }
+
+    const catType = dictionary(utf8(), int8());
+    const tbl = tableFromArrays(
+        {
+            row_id: rowIds,
+            x_u16: xU16,
+            y_u16: yU16,
+            group_cat: rows.map((r) => categories[r.catIdx]),
+            deg: degArr,
+            epoch_val: epochArr,
+            name: namesArr,
+        },
+        {
+            types: {
+                row_id: uint64(),
+                x_u16: uint16(),
+                y_u16: uint16(),
+                group_cat: catType,
+                deg: float32(),
+                epoch_val: float64(),
+                name: utf8(),
+            },
+        }
+    );
+    const emptyTbl = tableFromArrays(
+        {
+            row_id: new BigUint64Array(0),
+            x_u16: new Uint16Array(0),
+            y_u16: new Uint16Array(0),
+            group_cat: [] as string[],
+            deg: new Float32Array(0),
+            epoch_val: new Float64Array(0),
+            name: [] as string[],
+        },
+        {
+            types: {
+                row_id: uint64(),
+                x_u16: uint16(),
+                y_u16: uint16(),
+                group_cat: catType,
+                deg: float32(),
+                epoch_val: float64(),
+                name: utf8(),
+            },
+        }
+    );
+
+    const tileBytes: Uint8Array = tableToIPC(tbl, { format: 'stream' })!;
+    const schemaBytes: Uint8Array = tableToIPC(emptyTbl, { format: 'stream' })!;
+
+    let minEpoch = Infinity;
+    let maxEpoch = -Infinity;
+    for (const r of rows) {
+        if (r.epochVal < minEpoch) minEpoch = r.epochVal;
+        if (r.epochVal > maxEpoch) maxEpoch = r.epochVal;
+    }
+    if (!Number.isFinite(minEpoch)) {
+        minEpoch = 0;
+        maxEpoch = 1;
+    }
+
+    const metaJson = JSON.stringify({
+        format: 'arrowtiles',
+        version: '0.1',
+        tiling: 'quadtree-2d',
+        required_features: [],
+        total_rows: n,
+        bounds,
+        arrow_schema: Buffer.from(schemaBytes).toString('base64'),
+        stats: {
+            group_cat: { type: 'categorical', categories },
+            deg: { type: 'numeric', min: 0, max: 100 },
+            epoch_val: { type: 'numeric', min: minEpoch, max: maxEpoch },
+        },
+    });
+    const metaBytes = Buffer.from(metaJson, 'utf8');
+
+    const dirArr: number[] = [];
+    writeVarint(dirArr, 1); // numEntries = 1
+    writeVarint(dirArr, 0); // delta tileId = 0
+    writeVarint(dirArr, 1); // runLength = 1
+    writeVarint(dirArr, tileBytes.byteLength); // length
+    writeVarint(dirArr, 1); // offset + 1 (`1` => offset 0 in PMTiles v3 spec)
+    const dirBytes = new Uint8Array(dirArr);
+
+    const headerLen = 127;
+    const dirOffset = headerLen;
+    const metaOffset = dirOffset + dirBytes.byteLength;
+    const tileOffset = metaOffset + metaBytes.byteLength;
+    const totalLen = tileOffset + tileBytes.byteLength;
+
+    const archive = new Uint8Array(totalLen);
+    archive.set([0x50, 0x4d, 0x54, 0x69, 0x6c, 0x65, 0x73, 3], 0);
+    const dv = new DataView(archive.buffer);
+    dv.setBigUint64(8, BigInt(dirOffset), true);
+    dv.setBigUint64(16, BigInt(dirBytes.byteLength), true);
+    dv.setBigUint64(24, BigInt(metaOffset), true);
+    dv.setBigUint64(32, BigInt(metaBytes.byteLength), true);
+    dv.setBigUint64(40, 0n, true);
+    dv.setBigUint64(48, 0n, true);
+    dv.setBigUint64(56, BigInt(tileOffset), true);
+    dv.setBigUint64(64, BigInt(tileBytes.byteLength), true);
+    dv.setBigUint64(72, 1n, true);
+    dv.setBigUint64(80, 1n, true);
+    dv.setBigUint64(88, 1n, true);
+    archive[96] = 1; // clustered
+    archive[97] = 1; // internalCompression = None
+    archive[98] = 1; // tileCompression = None
+    archive[99] = 0; // tileType = Unknown
+    archive[100] = 0; // minZoom
+    archive[101] = 0; // maxZoom
+
+    archive.set(dirBytes, dirOffset);
+    archive.set(metaBytes, metaOffset);
+    archive.set(tileBytes, tileOffset);
+
+    return Buffer.from(archive).toString('base64');
+}
+
+test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgraph@0.2.0` Intel iGPU Proofs)', () => {
+    test('Proves SDF flat-core discs, slate/paper themes, zero-texture below-node layering, 48B 1D-RTO gradients, 300-spoke 1-hop isolate focus + clique dimming + 1-click hop, and zero-mutation LabelOverlay', async ({
+        page,
+    }) => {
+        test.setTimeout(120000);
+
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+        page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+        page.on('console', (m) => {
+            if (m.type() === 'error' && !m.text().includes('favicon')) {
+                consoleErrors.push(m.text());
+            }
+        });
+
+        await page.route('**/__priority2_network_aesthetics.html', async (route) => {
+            await route.fulfill({
+                status: 200,
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html>
+<html>
+<body style="margin:0;background:#0d1017">
+  <div id="stage" style="width:800px;height:520px"></div>
+  <div id="static-offset-stage" style="margin:44px 68px;width:640px;height:420px"></div>
+</body>
+</html>`,
+            });
+        });
+
+        await page.goto('/__priority2_network_aesthetics.html', { waitUntil: 'domcontentloaded' });
+
+        // =========================================================================
+        // 0. STRICT GPU COEXISTENCE PRE-CHECK (0 B ON DISCRETE NVIDIA RTX 5090!)
+        // =========================================================================
+        const igpuGuard = await page.evaluate(async (pref) => {
+            const adapter = await navigator.gpu.requestAdapter({ powerPreference: pref });
+            if (!adapter) {
+                throw new Error(`ABORT: requestAdapter(${pref}) returned null`);
+            }
+            const info: any = (adapter as any).info || {};
+            return {
+                vendor: String(info.vendor || '').toLowerCase(),
+                architecture: String(info.architecture || ''),
+                isFallbackAdapter: Boolean((adapter as any).isFallbackAdapter),
+            };
+        }, expectedPowerPref);
+        console.log('[Priority 2 GPU Pre-Check]', JSON.stringify(igpuGuard));
+        if (!allowDgpu) {
+            expect(igpuGuard.vendor).not.toContain('nvidia');
+        }
+        expect(igpuGuard.isFallbackAdapter).toBe(false);
+
+        await page.evaluate(async () => {
+            const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+            installGpuStatsInstrumentation();
+            (window as any).__wgpuUncaptured = [];
+            const origReq = GPUAdapter.prototype.requestDevice;
+            GPUAdapter.prototype.requestDevice = async function (...args: any[]) {
+                const dev = await origReq.apply(this, args as any);
+                dev.addEventListener('uncapturederror', (ev: any) => {
+                    (window as any).__wgpuUncaptured.push(ev?.error?.message || String(ev));
+                });
+                return dev;
+            };
+        });
+
+        // =========================================================================
+        // PRE-BUILT SPEC-COMPLIANT v0.1 SINGLE-TILE `.arrowtiles` FIXTURES (NODE)
+        // =========================================================================
+        const discArchiveB64 = buildSingleTileArchiveB64(
+            [
+                {
+                    id: 10n,
+                    x: 0,
+                    y: 0,
+                    catIdx: 0,
+                    deg: 100,
+                    epochVal: 1_700_000_000,
+                    name: 'Crimson Hub',
+                },
+                {
+                    id: 11n,
+                    x: 4.65,
+                    y: 0,
+                    catIdx: 1,
+                    deg: 0,
+                    epochVal: 1_700_000_050,
+                    name: 'Tiny Exterior Dot',
+                },
+                {
+                    id: 12n,
+                    x: 50,
+                    y: 0,
+                    catIdx: 2,
+                    deg: 100,
+                    epochVal: 1_700_000_100,
+                    name: 'Blue Target',
+                },
+            ],
+            ['cat_crimson', 'cat_green', 'cat_blue']
+        );
+
+        const overlapArchiveB64 = buildSingleTileArchiveB64(
+            [
+                { id: 1n, x: 0, y: 0, catIdx: 0, deg: 100, epochVal: 1, name: 'A' },
+                { id: 2n, x: 0, y: 4.3, catIdx: 1, deg: 100, epochVal: 2, name: 'B' },
+            ],
+            ['cat_a', 'cat_b']
+        );
+
+        const graphRowsNode: SyntheticFixtureRow[] = [
+            { id: 0n, x: -40, y: 0, catIdx: 0, deg: 100, epochVal: 0, name: 'Hub Alpha' },
+            { id: 1n, x: -40, y: 35, catIdx: 0, deg: 90, epochVal: 1, name: 'Neighbor One' },
+            { id: 2n, x: -10, y: 35, catIdx: 0, deg: 90, epochVal: 2, name: 'Neighbor Two' },
+        ];
+        for (let k = 3; k <= 300; k++) {
+            const ang = (k / 298) * Math.PI * 2;
+            const rad = 8 + (k % 5) * 1.8;
+            graphRowsNode.push({
+                id: BigInt(k),
+                x: -40 + Math.cos(ang) * rad,
+                y: -45 + Math.sin(ang) * rad,
+                catIdx: 0,
+                deg: 25,
+                epochVal: k,
+                name: `Spoke ${k}`,
+            });
+        }
+        graphRowsNode.push(
+            { id: 301n, x: 55, y: 0, catIdx: 1, deg: 100, epochVal: 301, name: 'Hub Beta' },
+            {
+                id: 302n,
+                x: -38.5,
+                y: 0,
+                catIdx: 1,
+                deg: 10,
+                epochVal: 302,
+                name: 'Occluded Unconnected',
+            }
+        );
+        const isolateArchiveB64 = buildSingleTileArchiveB64(graphRowsNode, ['c_alpha', 'c_beta']);
+
+        const results = await page.evaluate(
+            async ({ pref, discB64, overlapB64, isolateB64 }) => {
+                const { Deepgraph } = await import('/src/index.ts');
+                const { BYTES_PER_EDGE_INSTANCE } = await import('/src/core/EdgeOverlay.ts');
+                const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+                const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+
+                function makeB64RangeSource(key: string, b64: string) {
+                    const bin = atob(b64);
+                    const archive = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) archive[i] = bin.charCodeAt(i);
+                    return {
+                        key,
+                        async getBytes(offset: number, length: number) {
+                            const end = Math.min(archive.byteLength, offset + length);
+                            return { data: archive.slice(offset, end).buffer };
+                        },
+                    };
+                }
+
+                const discSource = makeB64RangeSource('mem://p2-disc-proof', discB64);
+                const overlapSource = makeB64RangeSource('mem://p2-overlap-proof', overlapB64);
+                const isolateSource = makeB64RangeSource('mem://p2-isolate-300', isolateB64);
+
+            async function waitPlotSettled(plot: any): Promise<void> {
+                const diag = plot[INTERNAL_DIAGNOSTICS]();
+                const deadline = performance.now() + 8000;
+                while (performance.now() < deadline) {
+                    const tm: any = diag.getTileManager();
+                    if (
+                        diag.tileStore.getActivePointsCount() > 0 &&
+                        tm &&
+                        tm.loadingTiles.size === 0 &&
+                        tm.queue.size === 0 &&
+                        tm.queue.pending === 0
+                    ) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                // Allow the 0.3s tile spawn fade-in (`TILE_FADE_SETTLE_SEC = 0.4s`) to finish naturally
+                await new Promise((r) => setTimeout(r, 440));
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            }
+
+            async function readCanvasImage(canvas: HTMLCanvasElement) {
+                const res = await fetch(canvas.toDataURL('image/png'));
+                const bmp = await createImageBitmap(await res.blob());
+                const oc = new OffscreenCanvas(bmp.width, bmp.height);
+                const ctx = oc.getContext('2d')!;
+                ctx.drawImage(bmp, 0, 0);
+                return {
+                    width: bmp.width,
+                    height: bmp.height,
+                    data: ctx.getImageData(0, 0, bmp.width, bmp.height).data,
+                };
+            }
+
+            function dataToCssPx(plot: any, canvas: HTMLCanvasElement, dx: number, dy: number) {
+                const diag = plot[INTERNAL_DIAGNOSTICS]();
+                const cam = diag.camera;
+                // Bounds [-100, 100] -> world [-1, 1]
+                const wx = dx / 100.0;
+                const wy = dy / 100.0;
+                const left = cam.position.x + cam.left / cam.zoom;
+                const right = cam.position.x + cam.right / cam.zoom;
+                const bottom = cam.position.y + cam.bottom / cam.zoom;
+                const top = cam.position.y + cam.top / cam.zoom;
+                return {
+                    cssX: ((wx - left) / (right - left)) * canvas.clientWidth,
+                    cssY: ((top - wy) / (top - bottom)) * canvas.clientHeight,
+                };
+            }
+
+            function sampleCssPixel(
+                img: { width: number; height: number; data: Uint8ClampedArray },
+                canvas: HTMLCanvasElement,
+                cssX: number,
+                cssY: number
+            ): [number, number, number] {
+                const dprX = img.width / canvas.clientWidth;
+                const dprY = img.height / canvas.clientHeight;
+                const px = Math.max(0, Math.min(img.width - 1, Math.round(cssX * dprX)));
+                const py = Math.max(0, Math.min(img.height - 1, Math.round(cssY * dprY)));
+                const off = (py * img.width + px) * 4;
+                return [img.data[off], img.data[off + 1], img.data[off + 2]];
+            }
+
+            // =====================================================================
+            // PROOF 1, 2 & 3: SDF FLAT-CORE DISCS, SLATE/PAPER THEMES, CONTAINMENT
+            // PICKING, BELOW-NODE EDGE LAYERING, AND 48B 1D-RTO GRADIENTS
+            // =====================================================================
+            const stage = document.getElementById('stage')!;
+            // At fitView on 800x520 (frustumH = 4.0, fitZoom = 1.61):
+            // 100 data units = 1.0 world unit = 520 * 1.61 / 4.0 = 209.3 CSS px (~2.093 CSS px per data unit).
+            // Hub at (0, 0) (`deg = 100` -> 18 CSS px diameter -> 9 CSS px radius).
+            // Tiny exterior dot at (+4.65, 0) -> ~9.73 CSS px from hub center (`deg = 0` -> 2 CSS px diameter -> 1 CSS px radius).
+            // Remote target node at (+50, 0) (`~104.6 CSS px` right) for gradient & edge tests.
+
+            // Use explicit custom color scale on numeric or inspect category 0 color directly!
+            const plot1 = await Deepgraph.create(stage, {
+                url: discSource,
+                powerPreference: pref,
+                encoding: {
+                    color: {
+                        field: 'deg',
+                        scale: [0x0055ff, 0xff0044],
+                        domain: [0, 100],
+                    },
+                    size: { field: 'deg', domain: [0, 100], range: [2.0, 18.0] },
+                    aggregation: 'points',
+                    pointShape: 'disc',
+                    backgroundColor: '#121621',
+                    pointSize: 1.0,
+                    zoomBalance: 0.0,
+                },
+            });
+            await waitPlotSettled(plot1);
+            const canvas1 = stage.querySelector('canvas')!;
+            const hubPos = dataToCssPx(plot1, canvas1, 0, 0);
+
+            // 1a. Slate Dark (#121621 => rgb(18, 22, 33)) flat-core & 0-shimmer check
+            const imgDarkA = await readCanvasImage(canvas1);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgDarkB = await readCanvasImage(canvas1);
+            let shimmerDiffPixels = 0;
+            for (let i = 0; i < imgDarkA.data.length; i += 4) {
+                if (
+                    imgDarkA.data[i] !== imgDarkB.data[i] ||
+                    imgDarkA.data[i + 1] !== imgDarkB.data[i + 1] ||
+                    imgDarkA.data[i + 2] !== imgDarkB.data[i + 2]
+                ) {
+                    shimmerDiffPixels++;
+                }
+            }
+            const darkBgSample = sampleCssPixel(imgDarkA, canvas1, 20, 20);
+            const darkCenterSample = sampleCssPixel(imgDarkA, canvas1, hubPos.cssX, hubPos.cssY);
+            const darkInner5PxSample = sampleCssPixel(
+                imgDarkA,
+                canvas1,
+                hubPos.cssX,
+                hubPos.cssY - 5
+            );
+            // Scan quadrant dx=0..11, dy=0..11 around hub center to count 4-step 1px AA rim pixels (30 < R < 240)
+            let aaRimPixelCount = 0;
+            let sampleAaRed = 255;
+            let outsideRed = 255;
+            for (let dy = 0; dy <= 11; dy++) {
+                for (let dx = 0; dx <= 11; dx++) {
+                    const rSample = sampleCssPixel(
+                        imgDarkA,
+                        canvas1,
+                        hubPos.cssX + dx,
+                        hubPos.cssY - dy
+                    )[0];
+                    if (rSample > 30 && rSample < 240) {
+                        aaRimPixelCount++;
+                        sampleAaRed = rSample;
+                    }
+                    if (dx === 11 && dy === 11) {
+                        outsideRed = rSample;
+                    }
+                }
+            }
+            const darkRim9PxSample = [sampleAaRed, outsideRed, aaRimPixelCount] as [
+                number,
+                number,
+                number,
+            ];
+
+            // 1b. Containment-aware PickingLayer hit parity:
+            // Pick at (+7.6 CSS px, 0): inside 9px hub radius (7.6px from hub center), only ~2.1px from tiny dot at +9.73px!
+            // Without containment scoring, tiny dot (2.1px < 7.6px) would steal the pick inside the hub's painted disc!
+            const pickInsideHub = await plot1.pickAt(hubPos.cssX + 7.6, hubPos.cssY);
+            const pickEmpty15Px = await plot1.pickAt(hubPos.cssX - 15.0, hubPos.cssY);
+
+            // 1c. Paper Light (#f8f9fb => rgb(248, 249, 251)) flat-opaque disc check (0 pastel washout!)
+            plot1.setViewOptions({ backgroundColor: '#f8f9fb' });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgPaper = await readCanvasImage(canvas1);
+            const paperBgSample = sampleCssPixel(imgPaper, canvas1, 20, 20);
+            const paperCenterSample = sampleCssPixel(imgPaper, canvas1, hubPos.cssX, hubPos.cssY);
+            const paperInner5PxSample = sampleCssPixel(
+                imgPaper,
+                canvas1,
+                hubPos.cssX,
+                hubPos.cssY - 5
+            );
+
+            // 1d. Multi-disc overlap center-dominance proof (overlapping 18px blue disc 9px above crimson hub)
+            await plot1.load(overlapSource, {
+                encoding: {
+                    color: { field: 'deg', scale: [0x0066ff, 0xff0044], domain: [0, 100] },
+                    size: { field: 'deg', domain: [0, 100], range: [18.0, 18.0] },
+                    aggregation: 'points',
+                    pointShape: 'disc',
+                    backgroundColor: '#121621',
+                },
+            });
+            // Map row 1 (`epochVal = 1`) -> blue (`0x0066ff`) and row 2 (`epochVal = 2`) -> crimson (`0xff0044`)
+            plot1.setEncoding({
+                color: { field: 'epoch_val', scale: [0x0066ff, 0xff0044], domain: [1, 2] },
+                size: { field: 'deg', domain: [0, 100], range: [18.0, 18.0] },
+                aggregation: 'points',
+                pointShape: 'disc',
+                backgroundColor: '#121621',
+            });
+            await waitPlotSettled(plot1);
+            const imgOverlap = await readCanvasImage(canvas1);
+            const ovPosA = dataToCssPx(plot1, canvas1, 0, 0);
+            const ovPosB = dataToCssPx(plot1, canvas1, 0, 4.3);
+            const overlapSampleA = sampleCssPixel(imgOverlap, canvas1, ovPosA.cssX, ovPosA.cssY);
+            const overlapSampleB = sampleCssPixel(imgOverlap, canvas1, ovPosB.cssX, ovPosB.cssY);
+
+            // =====================================================================
+            // PROOF 2: ZERO-TEXTURE `layer: 'below'` vs `'above'` vs `'auto'` (`mean_field`)
+            // =====================================================================
+            await plot1.load(discSource, {
+                encoding: {
+                    color: { field: 'deg', scale: [0x0055ff, 0xff0044], domain: [0, 100] },
+                    size: { field: 'deg', domain: [0, 100], range: [2.0, 18.0] },
+                    aggregation: 'points',
+                    pointShape: 'disc',
+                    backgroundColor: '#121621',
+                },
+            });
+            await waitPlotSettled(plot1);
+
+            // Bright cyan (`0x00ffff`, width 4.5, straight) edge crossing right through crimson hub (0, 0)!
+            plot1.setEdges(
+                [
+                    {
+                        source: { x: -35, y: 0 },
+                        target: { x: 35, y: 0 },
+                        colorHex: 0x00ffff,
+                        directed: false,
+                        curvature: 0,
+                    },
+                ],
+                {
+                    layer: 'below',
+                    colorMode: 'uniform',
+                    width: 4.5,
+                    opacity: 1.0,
+                    curvature: 0,
+                    directed: false,
+                }
+            );
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgBelowDark = await readCanvasImage(canvas1);
+            const belowDarkCenter = sampleCssPixel(
+                imgBelowDark,
+                canvas1,
+                hubPos.cssX,
+                hubPos.cssY
+            );
+            const belowDarkChordOutside = sampleCssPixel(
+                imgBelowDark,
+                canvas1,
+                hubPos.cssX - 28,
+                hubPos.cssY
+            );
+
+            // Same `layer: 'below'` check on `#f8f9fb` Paper Light background!
+            plot1.setViewOptions({ backgroundColor: '#f8f9fb' });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgBelowPaper = await readCanvasImage(canvas1);
+            const belowPaperCenter = sampleCssPixel(
+                imgBelowPaper,
+                canvas1,
+                hubPos.cssX,
+                hubPos.cssY
+            );
+
+            // Flip to `layer: 'above'` -> cyan edge now paints on top of crimson node center!
+            plot1.setViewOptions({ backgroundColor: '#121621' });
+            plot1.setEdgeStyle({ layer: 'above' });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgAboveDark = await readCanvasImage(canvas1);
+            const aboveDarkCenter = sampleCssPixel(
+                imgAboveDark,
+                canvas1,
+                hubPos.cssX,
+                hubPos.cssY
+            );
+
+            // Switch to `aggregation: 'mean_field'` with `layer: 'auto'` -> auto-promotes above mean_field!
+            plot1.setEdgeStyle({ layer: 'auto' });
+            plot1.setEncoding({
+                color: { field: 'deg', scale: [0x0055ff, 0xff0044], domain: [0, 100] },
+                size: { field: 'deg', domain: [0, 100], range: [2.0, 18.0] },
+                aggregation: 'mean_field',
+                smoothingKernel: 2,
+                backgroundColor: '#121621',
+            });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgAutoMeanField = await readCanvasImage(canvas1);
+            const autoMeanFieldCenter = sampleCssPixel(
+                imgAutoMeanField,
+                canvas1,
+                hubPos.cssX,
+                hubPos.cssY
+            );
+
+            // =====================================================================
+            // PROOF 3: 48-BYTE UNDIRECTED `'gradient'`, FILTER PATCH & 1D-RTO NUMERIC
+            // =====================================================================
+            plot1.setEncoding({
+                color: { field: 'group_cat' },
+                size: { field: 'deg', domain: [0, 100], range: [2.0, 6.0] },
+                aggregation: 'points',
+                pointShape: 'disc',
+                backgroundColor: '#000000',
+            });
+            const catHex0 = plot1.getCategoryColorHex(0);
+            const catHex2 = plot1.getCategoryColorHex(2);
+            plot1.setEdges(
+                [
+                    {
+                        sourceRowId: 10,
+                        targetRowId: 12,
+                        source: { x: -60, y: 40 },
+                        target: { x: 60, y: 40 },
+                        sourceAttributes: {
+                            group_cat: 'cat_crimson',
+                            deg: 100,
+                            epoch_val: 1_700_000_000,
+                        },
+                        targetAttributes: {
+                            group_cat: 'cat_blue',
+                            deg: 100,
+                            epoch_val: 1_700_000_100,
+                        },
+                        directed: false,
+                        curvature: 0,
+                    },
+                ],
+                {
+                    layer: 'above',
+                    colorMode: 'gradient',
+                    width: 6.0,
+                    opacity: 1.0,
+                    curvature: 0,
+                    directed: false,
+                }
+            );
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgGrad = await readCanvasImage(canvas1);
+            const diag1 = (plot1 as any)[INTERNAL_DIAGNOSTICS]();
+            const runtimePackedEdgeStrideBytes =
+                (diag1.edgeOverlay.staticLayer.cpuPackedBuf?.byteLength ?? 0) /
+                Math.max(1, diag1.edgeOverlay.staticLayer.instanceCount);
+            const p015 = dataToCssPx(plot1, canvas1, -60 + 120 * 0.15, 40);
+            const p050 = dataToCssPx(plot1, canvas1, -60 + 120 * 0.5, 40);
+            const p085 = dataToCssPx(plot1, canvas1, -60 + 120 * 0.85, 40);
+            const grad015 = sampleCssPixel(imgGrad, canvas1, p015.cssX, p015.cssY);
+            const grad050 = sampleCssPixel(imgGrad, canvas1, p050.cssX, p050.cssY);
+            const grad085 = sampleCssPixel(imgGrad, canvas1, p085.cssX, p085.cssY);
+
+            // Trigger `patchLayerNonGeoFlags` via `plot.setFilter(...)` and verify gradient survives!
+            plot1.setFilter({ ranges: { deg: [0, 500] }, unselectedOpacity: 0.1 });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgGradAfterFilter = await readCanvasImage(canvas1);
+            const gradAfter015 = sampleCssPixel(imgGradAfterFilter, canvas1, p015.cssX, p015.cssY);
+            const gradAfter085 = sampleCssPixel(imgGradAfterFilter, canvas1, p085.cssX, p085.cssY);
+            plot1.setFilter(null);
+
+            // Switch `color` to 1D-RTO high-offset numeric column (`epoch_val` ~ 1.7e9) with custom red->blue stops!
+            plot1.setEncoding({
+                color: {
+                    field: 'epoch_val',
+                    scale: [0xff0000, 0x0044ff],
+                    domain: [1_700_000_000, 1_700_000_100],
+                },
+                size: { field: 'deg', domain: [0, 100], range: [2.0, 6.0] },
+                aggregation: 'points',
+                pointShape: 'disc',
+                backgroundColor: '#000000',
+            });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgRtoGrad = await readCanvasImage(canvas1);
+            const rto015 = sampleCssPixel(imgRtoGrad, canvas1, p015.cssX, p015.cssY);
+            const rto050 = sampleCssPixel(imgRtoGrad, canvas1, p050.cssX, p050.cssY);
+            const rto085 = sampleCssPixel(imgRtoGrad, canvas1, p085.cssX, p085.cssY);
+
+            plot1.destroy();
+
+            // =====================================================================
+            // PROOF 4: 1-HOP `'isolate'` SUBGRAPH FOCUS (300 SPOKES), 2-HOP CLIQUE
+            // DIMMING, USER FILTER INTERSECTION, 1-CLICK HOP & < 50ms RESET
+            // =====================================================================
+            const graphRows: { x: number; y: number }[] = [
+                { x: -40, y: 0 },
+                { x: -40, y: 35 },
+                { x: -10, y: 35 },
+            ];
+            for (let k = 3; k <= 300; k++) {
+                const ang = (k / 298) * Math.PI * 2;
+                const rad = 8 + (k % 5) * 1.8;
+                graphRows.push({
+                    x: -40 + Math.cos(ang) * rad,
+                    y: -45 + Math.sin(ang) * rad,
+                });
+            }
+
+            const hubAEdges = [];
+            for (let k = 1; k <= 300; k++) {
+                const targetRow = graphRows[k];
+                hubAEdges.push({
+                    sourceRowId: 0,
+                    targetRowId: k,
+                    source: { x: -40, y: 0 },
+                    target: { x: targetRow.x, y: targetRow.y },
+                    weight: 1.0,
+                    directed: false,
+                    curvature: 0,
+                    colorHex: 0x38bdf8,
+                });
+            }
+            const hubBEdges = [
+                {
+                    sourceRowId: 301,
+                    targetRowId: 302,
+                    source: { x: 55, y: 0 },
+                    target: { x: -38.5, y: 0 },
+                    weight: 1.0,
+                    directed: false,
+                    curvature: 0.15,
+                    colorHex: 0xfbbf24,
+                },
+            ];
+
+            let lastClickedId: number | null = null;
+            const plotIso = await Deepgraph.create(stage, {
+                url: isolateSource,
+                powerPreference: pref,
+                egoFocusMode: 'isolate',
+                focusUnselectedOpacity: 0.12,
+                encoding: {
+                    color: { field: 'deg', scale: [0x22c55e, 0xff3366], domain: [0, 100] },
+                    size: { field: 'deg', domain: [0, 100], range: [3.0, 16.0] },
+                    aggregation: 'points',
+                    pointShape: 'disc',
+                    backgroundColor: '#000000',
+                },
+                // Static 2-hop lateral clique edge `(1 <-> 2)` between two 1-hop neighbors of Hub A!
+                edges: [
+                    {
+                        sourceRowId: 1,
+                        targetRowId: 2,
+                        source: { x: -40, y: 35 },
+                        target: { x: -10, y: 35 },
+                        colorHex: 0x00ffff,
+                        directed: false,
+                        curvature: 0,
+                    },
+                ],
+                edgeStyle: {
+                    layer: 'below',
+                    colorMode: 'uniform',
+                    width: 4.5,
+                    opacity: 1.0,
+                    curvature: 0,
+                    directed: false,
+                },
+                pinnedEdgeStyle: {
+                    layer: 'below',
+                    colorMode: 'uniform',
+                    width: 1.5,
+                    opacity: 0.9,
+                    curvature: 0,
+                    directed: false,
+                },
+                resolveEdges: async (hit) => {
+                    if (hit.rowId === 0) return hubAEdges;
+                    if (hit.rowId === 301) return hubBEdges;
+                    return [];
+                },
+            });
+            plotIso.on('click', (hit) => {
+                lastClickedId = hit ? hit.rowId : null;
+            });
+            await waitPlotSettled(plotIso);
+            const canvasIso = stage.querySelector('canvas')!;
+
+            const hubBPx = dataToCssPx(plotIso, canvasIso, 55, 0);
+            const nbr1Px = dataToCssPx(plotIso, canvasIso, -40, 35);
+            const cliqueMidPx = dataToCssPx(plotIso, canvasIso, -25, 35);
+            const hubAPx = dataToCssPx(plotIso, canvasIso, -40, 0);
+
+            const imgBeforeClick = await readCanvasImage(canvasIso);
+            const hubBBefore = sampleCssPixel(imgBeforeClick, canvasIso, hubBPx.cssX, hubBPx.cssY);
+            const nbr1Before = sampleCssPixel(imgBeforeClick, canvasIso, nbr1Px.cssX, nbr1Px.cssY);
+            const cliqueBefore = sampleCssPixel(
+                imgBeforeClick,
+                canvasIso,
+                cliqueMidPx.cssX,
+                cliqueMidPx.cssY
+            );
+
+            async function dispatchCanvasClick(cssX: number, cssY: number) {
+                const rect = canvasIso.getBoundingClientRect();
+                const cx = rect.left + cssX;
+                const cy = rect.top + cssY;
+                canvasIso.dispatchEvent(
+                    new PointerEvent('pointerdown', {
+                        pointerId: 1,
+                        button: 0,
+                        buttons: 1,
+                        clientX: cx,
+                        clientY: cy,
+                        bubbles: true,
+                    })
+                );
+                canvasIso.dispatchEvent(
+                    new PointerEvent('pointerup', {
+                        pointerId: 1,
+                        button: 0,
+                        buttons: 0,
+                        clientX: cx,
+                        clientY: cy,
+                        bubbles: true,
+                    })
+                );
+            }
+
+            // Click Hub A -> resolves all 300 CSR spokes & isolates 1-hop neighborhood!
+            await dispatchCanvasClick(hubAPx.cssX, hubAPx.cssY);
+            const isoDeadline = performance.now() + 5000;
+            const diagIso = (plotIso as any)[INTERNAL_DIAGNOSTICS]();
+            while (
+                (diagIso.edgeOverlay.activeEgoEdges < 300 ||
+                    diagIso.filterResources.egoFocusUnselectedOpacity === null) &&
+                performance.now() < isoDeadline
+            ) {
+                await new Promise((r) => setTimeout(r, 15));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            const activeEgoSpokes300 = diagIso.edgeOverlay.activeEgoEdges;
+            const imgIsolated = await readCanvasImage(canvasIso);
+            const nbr1DuringIso = sampleCssPixel(imgIsolated, canvasIso, nbr1Px.cssX, nbr1Px.cssY);
+            const hubBDuringIso = sampleCssPixel(imgIsolated, canvasIso, hubBPx.cssX, hubBPx.cssY);
+            const cliqueDuringIso = sampleCssPixel(
+                imgIsolated,
+                canvasIso,
+                cliqueMidPx.cssX,
+                cliqueMidPx.cssY
+            );
+
+            // Foreground Hub A (`0`) beats occluded dimmed node `302` (`(-38.5, 0)`, ~3.1px from click)!
+            await dispatchCanvasClick(hubAPx.cssX + 2.5, hubAPx.cssY);
+            await new Promise((r) => setTimeout(r, 60));
+            const foregroundBeatOccludedId = lastClickedId;
+
+            // User `setFilteredRowIds([0, 2, 301])` intersects with egoFilter (hiding neighbor 1, keeping neighbor 2),
+            // and `setFilteredRowIds(null)` preserves active ego isolation!
+            await plotIso.setFilteredRowIds([0, 2, 301]);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgWithUserMask = await readCanvasImage(canvasIso);
+            const nbr1FilteredOut = sampleCssPixel(
+                imgWithUserMask,
+                canvasIso,
+                nbr1Px.cssX,
+                nbr1Px.cssY
+            );
+            await plotIso.setFilteredRowIds(null);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const egoStillActiveAfterUserClear =
+                diagIso.filterResources.egoFocusUnselectedOpacity !== null &&
+                diagIso.filterResources.hasSlotBitmask;
+
+            // Single-click focus hop directly onto dimmed Hub B (`row_id = 301`)!
+            await dispatchCanvasClick(hubBPx.cssX, hubBPx.cssY);
+            const hopDeadline = performance.now() + 5000;
+            while (lastClickedId !== 301 && performance.now() < hopDeadline) {
+                await new Promise((r) => setTimeout(r, 15));
+            }
+            // Wait for worker ego bitmask update on hop
+            await new Promise((r) => setTimeout(r, 40));
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const hoppedClickId = lastClickedId;
+            const imgAfterHop = await readCanvasImage(canvasIso);
+            const hubBAfterHop = sampleCssPixel(imgAfterHop, canvasIso, hubBPx.cssX, hubBPx.cssY);
+
+            // Empty-space click restores full graph in < 50 ms!
+            const tReset0 = performance.now();
+            await dispatchCanvasClick(16, 16);
+            while (
+                diagIso.filterResources.hasSlotBitmask &&
+                performance.now() - tReset0 < 2000
+            ) {
+                await new Promise((r) => setTimeout(r, 4));
+            }
+            const emptyResetMs = performance.now() - tReset0;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const imgAfterReset = await readCanvasImage(canvasIso);
+            const cliqueAfterReset = sampleCssPixel(
+                imgAfterReset,
+                canvasIso,
+                cliqueMidPx.cssX,
+                cliqueMidPx.cssY
+            );
+
+            plotIso.destroy();
+
+            // =====================================================================
+            // PROOF 5: ZERO-MUTATION `LabelOverlay` ON `position: static` OFFSET
+            // CONTAINER (`0` OVERLAPS, `0` IDLE REDRAWS, `0` CHILD/GPU LEAKS)
+            // =====================================================================
+            const staticStage = document.getElementById('static-offset-stage')!;
+            const candidateLabels = [];
+            for (let i = 0; i < 198; i++) {
+                const ang = i * 0.41;
+                const rad = (i % 12) * 8.2;
+                candidateLabels.push({
+                    id: `lbl_${i}`,
+                    text: `Cluster Pill #${i}`,
+                    x: Math.max(-98, Math.min(98, Math.cos(ang) * rad)),
+                    y: Math.max(-98, Math.min(98, Math.sin(ang) * rad)),
+                    priority: 200 - i,
+                    colorHex: 0x38bdf8,
+                    kind: i % 4 === 0 ? ('node' as const) : ('cluster' as const),
+                });
+            }
+            // Add 2 far off-screen anchors that MUST be frustum-culled (never clamped onto screen edges!)
+            candidateLabels.push({
+                id: 'off_west',
+                text: 'OFFSCREEN_WEST_SENTINEL',
+                x: -950,
+                y: 0,
+                priority: 99999,
+            });
+            candidateLabels.push({
+                id: 'off_north',
+                text: 'OFFSCREEN_NORTH_SENTINEL',
+                x: 0,
+                y: 950,
+                priority: 99999,
+            });
+
+            const plotLbl = await Deepgraph.create(staticStage, {
+                url: discSource,
+                powerPreference: pref,
+                labels: candidateLabels,
+                labelStyle: {
+                    maxVisible: 22,
+                    collisionPaddingPx: 6,
+                    fontSizePx: 11.5,
+                    labelField: 'name',
+                },
+                encoding: {
+                    color: { field: 'group_cat' },
+                    size: { field: 'deg', domain: [0, 100], range: [3.0, 12.0] },
+                    aggregation: 'points',
+                    pointShape: 'disc',
+                    backgroundColor: '#121621',
+                },
+            });
+            await waitPlotSettled(plotLbl);
+
+            const inlinePositionStyle = staticStage.style.position;
+            const computedStagePos = getComputedStyle(staticStage).position;
+            const stageRect = staticStage.getBoundingClientRect();
+
+            const pillEls = Array.from(
+                staticStage.querySelectorAll('.dg-label-pill')
+            ).filter((el) => (el as HTMLElement).style.display !== 'none') as HTMLElement[];
+
+            const pillTexts = pillEls.map((el) => el.textContent ?? '');
+            const pillRects = pillEls.map((el) => el.getBoundingClientRect());
+            let allInsideStage = true;
+            let pairwiseOverlapCount = 0;
+            for (let i = 0; i < pillRects.length; i++) {
+                const a = pillRects[i];
+                if (
+                    a.left < stageRect.left - 0.5 ||
+                    a.right > stageRect.right + 0.5 ||
+                    a.top < stageRect.top - 0.5 ||
+                    a.bottom > stageRect.bottom + 0.5
+                ) {
+                    allInsideStage = false;
+                }
+                for (let j = i + 1; j < pillRects.length; j++) {
+                    const b = pillRects[j];
+                    if (
+                        a.left < b.right - 0.5 &&
+                        a.right > b.left + 0.5 &&
+                        a.top < b.bottom - 0.5 &&
+                        a.bottom > b.top + 0.5
+                    ) {
+                        pairwiseOverlapCount++;
+                    }
+                }
+            }
+
+            // Measure idle redraw count over 320 ms while stationary (`0` redraws!)
+            const raster = (plotLbl as any).computeRasterizer;
+            const origRender = raster.render.bind(raster);
+            let idleRenderCalls = 0;
+            raster.render = (...args: any[]) => {
+                idleRenderCalls++;
+                return origRender(...args);
+            };
+            await new Promise((r) => setTimeout(r, 320));
+            raster.render = origRender;
+
+            plotLbl.destroy();
+            const remainingChildNodes = staticStage.childNodes.length;
+            const finalGpuStats = getGpuStats();
+
+            return {
+                bytesPerEdgeInstance: BYTES_PER_EDGE_INSTANCE,
+                runtimePackedEdgeStrideBytes,
+                shimmerDiffPixels,
+                darkBgSample,
+                darkCenterSample,
+                darkInner5PxSample,
+                darkRim9PxSample,
+                pickInsideHubId: pickInsideHub?.rowId ?? -1,
+                pickEmpty15Px,
+                paperBgSample,
+                paperCenterSample,
+                paperInner5PxSample,
+                overlapSampleA,
+                overlapSampleB,
+                belowDarkCenter,
+                belowDarkChordOutside,
+                belowPaperCenter,
+                aboveDarkCenter,
+                autoMeanFieldCenter,
+                catHex0,
+                catHex2,
+                grad015,
+                grad050,
+                grad085,
+                gradAfter015,
+                gradAfter085,
+                rto015,
+                rto050,
+                rto085,
+                hubBBefore,
+                nbr1Before,
+                cliqueBefore,
+                activeEgoSpokes300,
+                nbr1DuringIso,
+                hubBDuringIso,
+                cliqueDuringIso,
+                foregroundBeatOccludedId,
+                nbr1FilteredOut,
+                egoStillActiveAfterUserClear,
+                hoppedClickId,
+                hubBAfterHop,
+                emptyResetMs,
+                cliqueAfterReset,
+                inlinePositionStyle,
+                computedStagePos,
+                visiblePillCount: pillEls.length,
+                hasOffscreenSentinel: pillTexts.some((t) => t.includes('OFFSCREEN_')),
+                allInsideStage,
+                pairwiseOverlapCount,
+                idleRenderCalls,
+                remainingChildNodes,
+                finalGpuStats,
+                uncapturedErrors: (window as any).__wgpuUncaptured.slice(),
+            };
+        },
+        {
+            pref: expectedPowerPref,
+            discB64: discArchiveB64,
+            overlapB64: overlapArchiveB64,
+            isolateB64: isolateArchiveB64,
+        });
+
+        console.log('[Priority 2 Network Aesthetics Summary]', JSON.stringify(results));
+
+        // 1. SDF flat-core disc, Slate Dark (#121621) & Paper Light (#f8f9fb), 0 shimmer, overlap & containment pick
+        expect(results.shimmerDiffPixels).toBe(0);
+        expect(results.darkBgSample).toEqual([18, 22, 33]);
+        expect(results.darkCenterSample[0]).toBeGreaterThanOrEqual(230);
+        expect(results.darkInner5PxSample[0]).toBeGreaterThanOrEqual(230);
+        // 1px 4-step SDF AA rim transitions smoothly between crimson core (255) and #121621 slate background (18)
+        expect(results.darkRim9PxSample[2]).toBeGreaterThanOrEqual(4);
+        expect(results.darkRim9PxSample[0]).toBeGreaterThan(30);
+        expect(results.darkRim9PxSample[0]).toBeLessThan(240);
+        expect(results.darkRim9PxSample[1]).toBe(18);
+        expect(results.pickInsideHubId).toBe(10);
+        expect(results.pickEmpty15Px).toBeNull();
+        expect(results.paperBgSample[0]).toBeGreaterThanOrEqual(245);
+        expect(results.paperCenterSample[0]).toBeGreaterThanOrEqual(230);
+        expect(results.paperCenterSample[1]).toBeLessThanOrEqual(25);
+        expect(results.paperInner5PxSample[0]).toBeGreaterThanOrEqual(230);
+        // Multi-disc overlap 2:1 center dominance (wC=8u vs 4u): A (`0x0066ff`) stays strongly blue, B (`0xff0044`) stays strongly crimson!
+        expect(results.overlapSampleA[2]).toBeGreaterThan(190);
+        expect(results.overlapSampleA[2] - results.overlapSampleA[0]).toBeGreaterThan(120);
+        expect(results.overlapSampleB[0]).toBeGreaterThan(165);
+        expect(results.overlapSampleB[0] - results.overlapSampleB[2]).toBeGreaterThan(35);
+
+        // 2. `layer: 'below'` vs `'above'` vs `'auto'` (`mean_field`) Z-order proof
+        expect(results.belowDarkCenter[0]).toBeGreaterThanOrEqual(230);
+        expect(results.belowDarkCenter[1]).toBeLessThanOrEqual(15); // 0 cyan bleed inside crimson disc!
+        expect(results.belowDarkChordOutside[1]).toBeGreaterThanOrEqual(220);
+        expect(results.belowDarkChordOutside[2]).toBeGreaterThanOrEqual(220);
+        expect(results.belowPaperCenter[0]).toBeGreaterThanOrEqual(230);
+        expect(results.belowPaperCenter[1]).toBeLessThanOrEqual(20);
+        expect(results.aboveDarkCenter[1]).toBeGreaterThanOrEqual(200);
+        expect(results.aboveDarkCenter[2]).toBeGreaterThanOrEqual(200);
+        expect(results.autoMeanFieldCenter[1]).toBeGreaterThanOrEqual(180);
+        expect(results.autoMeanFieldCenter[2]).toBeGreaterThanOrEqual(180);
+
+        // 3. 48B undirected `'gradient'` + `patchLayerNonGeoFlags` persistence + 1D-RTO numeric gradient
+        expect(results.bytesPerEdgeInstance).toBe(48);
+        expect(results.runtimePackedEdgeStrideBytes).toBe(48);
+        expect(results.grad015).not.toEqual(results.grad085);
+        expect(results.gradAfter015).toEqual(results.grad015);
+        expect(results.gradAfter085).toEqual(results.grad085);
+        // 1D-RTO (`1.7e9 .. 1.7e9 + 100`, red `0xff0000` -> blue `0x0044ff`): R decreases monotonically, B increases monotonically!
+        expect(results.rto015[0]).toBeGreaterThan(results.rto050[0]);
+        expect(results.rto050[0]).toBeGreaterThan(results.rto085[0]);
+        expect(results.rto015[2]).toBeLessThan(results.rto050[2]);
+        expect(results.rto050[2]).toBeLessThan(results.rto085[2]);
+
+        // 4. 1-hop `'isolate'` focus (300 spokes, 2-hop lateral clique dimming, user filter intersection, 1-click hop, < 50ms reset)
+        expect(results.activeEgoSpokes300).toBe(300);
+        expect(results.nbr1DuringIso[0]).toBeGreaterThanOrEqual(results.nbr1Before[0] - 5);
+        expect(results.hubBDuringIso[0]).toBeLessThan(results.hubBBefore[0] * 0.25);
+        expect(results.cliqueDuringIso[1]).toBeLessThan(results.cliqueBefore[1] * 0.25);
+        expect(results.foregroundBeatOccludedId).toBe(0);
+        expect(results.nbr1FilteredOut[0]).toBeLessThan(results.nbr1DuringIso[0] * 0.2);
+        expect(results.egoStillActiveAfterUserClear).toBe(true);
+        expect(results.hoppedClickId).toBe(301);
+        expect(results.hubBAfterHop[0]).toBeGreaterThanOrEqual(220);
+        expect(results.emptyResetMs).toBeLessThan(50);
+        expect(results.cliqueAfterReset[1]).toBeGreaterThanOrEqual(220);
+
+        // 5. Zero-mutation `LabelOverlay` (`position: static` offset container, 0 overlaps, 0 idle redraws, 0 leaks)
+        expect(results.inlinePositionStyle).toBe('');
+        expect(results.computedStagePos).toBe('static');
+        expect(results.visiblePillCount).toBeGreaterThan(0);
+        expect(results.visiblePillCount).toBeLessThanOrEqual(22);
+        expect(results.hasOffscreenSentinel).toBe(false);
+        expect(results.allInsideStage).toBe(true);
+        expect(results.pairwiseOverlapCount).toBe(0);
+        expect(results.idleRenderCalls).toBe(0);
+        expect(results.remainingChildNodes).toBe(0);
+        expect(results.finalGpuStats.liveDevices).toBe(0);
+        expect(results.finalGpuStats.liveBuffers).toBe(0);
+        expect(results.finalGpuStats.liveTextures).toBe(0);
+        expect(results.finalGpuStats.liveBytes).toBe(0);
+        expect(results.uncapturedErrors).toEqual([]);
+        expect(pageErrors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+    });
+});

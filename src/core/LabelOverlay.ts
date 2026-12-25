@@ -10,7 +10,10 @@ import {
     type AxisProjectionContext,
 } from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
-import type { TileGpuStore } from './TileGpuStore.ts';
+import {
+    evaluateColorRampHex24,
+    type TileGpuStore,
+} from './TileGpuStore.ts';
 
 const DEFAULT_FIT_ZOOM = 1.61;
 const DEFAULT_MAX_VISIBLE = 28;
@@ -146,6 +149,42 @@ function projectLabelWorld(
 function sanitizeColorHex24(raw: number | undefined): number | null {
     if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
     return (Math.max(0, Math.min(0xffffff, Math.trunc(raw))) >>> 0) & 0xffffff;
+}
+
+function resolveAutoPillColorHex(
+    spec: LabelSpec,
+    tileStore: TileGpuStore
+): number | null {
+    const explicit = sanitizeColorHex24(spec.colorHex);
+    if (explicit !== null) return explicit;
+    const attrs = spec.attributes;
+    const colorCfg = tileStore.currentConfig.color;
+    const field = colorCfg.field;
+    if (!attrs || !field || field === 'x_u16' || field === 'y_u16') return null;
+    const raw = attrs[field];
+    if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+    const dict = tileStore.categoricalDictionaries[field];
+    if (dict && dict.length > 0) {
+        if (typeof raw === 'string') {
+            const idx = dict.indexOf(raw);
+            return idx >= 0 ? tileStore.getCategoryColorHex(idx) : null;
+        }
+        if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) {
+            return tileStore.getCategoryColorHex(raw);
+        }
+        return null;
+    }
+    const num =
+        typeof raw === 'number'
+            ? raw
+            : typeof raw === 'string' && raw.trim()
+              ? Number(raw.trim())
+              : Number.NaN;
+    if (!Number.isFinite(num)) return null;
+    const shifted = num - (tileStore.colOrigins[field] ?? 0);
+    const span = colorCfg.domain[1] - colorCfg.domain[0];
+    const t = Math.abs(span) < 1e-12 ? 0.5 : (shifted - colorCfg.domain[0]) / span;
+    return evaluateColorRampHex24(t, colorCfg.range, tileStore.customColorStops);
 }
 
 /**
@@ -354,7 +393,7 @@ function formatRgbaCss(hex24: number, alpha: number): string {
 /**
  * Zero-mutation, `0x0`-anchored screen-space pill overlay mounted strictly inside `container`.
  *
- * - Never mutates `container.style` (`container.style.position` stays untouched, supporting
+ * - Never mutates the host element's inline styles (`position` stays untouched, supporting
  *   `position: static`, `relative`, `absolute`, `flex`, and `grid` host elements identically).
  * - Updates strictly inside `RenderLoop`'s dirty-gated draw tick (`0` idle redraws or layout reads).
  * - Removes its single `.dg-label-anchor` node on `dispose()` (`container.childNodes.length === 0`).
@@ -807,8 +846,12 @@ export class LabelOverlay {
         if (this.focusHubSpec) {
             const hId = parseOptionalRowId64(this.focusHubSpec.id);
             if (hId !== null) emittedFocusIds.add(hId);
+            const autoHex = resolveAutoPillColorHex(this.focusHubSpec, tileStore);
             candidates.push({
-                spec: this.focusHubSpec,
+                spec:
+                    autoHex !== null && this.focusHubSpec.colorHex === undefined
+                        ? { ...this.focusHubSpec, colorHex: autoHex }
+                        : this.focusHubSpec,
                 tier: 2,
                 orderIndex: orderIdx++,
             });
@@ -817,15 +860,21 @@ export class LabelOverlay {
             const nb = this.focusNeighborSpecs[i];
             const nId = parseOptionalRowId64(nb.id);
             if (nId !== null) emittedFocusIds.add(nId);
+            const autoHex = resolveAutoPillColorHex(nb, tileStore);
             candidates.push({
-                spec: nb,
+                spec: autoHex !== null && nb.colorHex === undefined ? { ...nb, colorHex: autoHex } : nb,
                 tier: 1,
                 orderIndex: orderIdx++,
             });
         }
 
         for (let i = 0; i < this.userSpecs.length; i++) {
-            const u = this.userSpecs[i];
+            const rawU = this.userSpecs[i];
+            const autoHex = resolveAutoPillColorHex(rawU, tileStore);
+            const u =
+                autoHex !== null && rawU.colorHex === undefined
+                    ? { ...rawU, colorHex: autoHex }
+                    : rawU;
             const uId = parseOptionalRowId64(u.id);
             if (uId !== null && emittedFocusIds.has(uId)) {
                 continue;

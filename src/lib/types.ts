@@ -143,7 +143,7 @@ export interface LabelStyleOptions {
     fontSizePx?: number;
     /** Automatically display callout pills for the clicked hub and top 1-hop neighbors (`true` default when `labelField` is set). */
     autoFocusLabels?: boolean;
-    /** Attribute column name used to extract focus callout text on click (e.g. `'author_name'`, `'title'`). */
+    /** Attribute column name used to extract focus callout text on click (e.g. `'label'`, `'title'`). */
     labelField?: string | null;
     /** Maximum 1-hop neighbor callout pills emitted during click focus (`18` default). */
     maxFocusNeighbors?: number;
