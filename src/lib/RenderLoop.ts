@@ -312,8 +312,10 @@ export class RenderLoop {
                 const activeFilter = this.getActiveFilter();
                 const t3 = performance.now();
 
-                // Render order (`Step 3A`):
-                // ComputeRasterizer -> EdgeOverlay -> SelectionOverlay -> HighlightOverlay (rings on top)
+                // Render order (`Priority 2`):
+                // EdgeOverlay ('below') -> ComputeRasterizer Foreground Points -> EdgeOverlay ('above') -> SelectionOverlay -> HighlightOverlay
+                const hasBelowEdges =
+                    this.edgeOverlay.hasLayersForPlacement?.('below', this.tileStore) ?? false;
                 const drawn = this.computeRasterizer.render(
                     cam,
                     this.tileStore,
@@ -324,7 +326,8 @@ export class RenderLoop {
                             cam,
                             this.tileStore,
                             projContexts.current,
-                            projContexts.previous
+                            projContexts.previous,
+                            'above'
                         );
                         this.selectionOverlay.encodePass(
                             encoder,
@@ -345,7 +348,20 @@ export class RenderLoop {
                             projContexts.previous
                         );
                     },
-                    projContexts.current
+                    projContexts.current,
+                    hasBelowEdges
+                        ? (encoder, targetView) => {
+                              this.edgeOverlay.encodePass(
+                                  encoder,
+                                  targetView,
+                                  cam,
+                                  this.tileStore,
+                                  projContexts.current,
+                                  projContexts.previous,
+                                  'below'
+                              );
+                          }
+                        : undefined
                 );
 
                 if (drawn) this.trackSubmittedFrame();

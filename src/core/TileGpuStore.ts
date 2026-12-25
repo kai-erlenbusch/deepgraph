@@ -200,6 +200,107 @@ function sanitizeCustomColorStops(input: AnyColorScaleName): number[] {
     return out.length >= 2 ? out : [];
 }
 
+function smoothstep01Cpu(edge0: number, edge1: number, x: number): number {
+    const t = Math.max(0.0, Math.min(1.0, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+function ramp5Cpu(
+    t: number,
+    c1: readonly [number, number, number],
+    c2: readonly [number, number, number],
+    c3: readonly [number, number, number],
+    c4: readonly [number, number, number],
+    c5: readonly [number, number, number]
+): [number, number, number] {
+    const s1 = smoothstep01Cpu(0.0, 0.25, t);
+    const s2 = smoothstep01Cpu(0.25, 0.50, t);
+    const s3 = smoothstep01Cpu(0.50, 0.75, t);
+    const s4 = smoothstep01Cpu(0.75, 1.00, t);
+    let r = c1[0] + (c2[0] - c1[0]) * s1;
+    let g = c1[1] + (c2[1] - c1[1]) * s1;
+    let b = c1[2] + (c2[2] - c1[2]) * s1;
+    r += (c3[0] - r) * s2;
+    g += (c3[1] - g) * s2;
+    b += (c3[2] - b) * s2;
+    r += (c4[0] - r) * s3;
+    g += (c4[1] - g) * s3;
+    b += (c4[2] - b) * s3;
+    r += (c5[0] - r) * s4;
+    g += (c5[1] - g) * s4;
+    b += (c5[2] - b) * s4;
+    return [r, g, b];
+}
+
+/** Evaluates `ComputeRasterizer`'s continuous color ramps & custom stop arrays (`0xRRGGBB`). */
+export function evaluateColorRampHex24(
+    rawT: number,
+    scale: AnyColorScaleName | undefined,
+    customStops: ReadonlyArray<number>
+): number {
+    const t = Math.max(0.0, Math.min(1.0, rawT));
+    let rgb: [number, number, number];
+
+    if (Array.isArray(scale) && customStops.length >= 2) {
+        const nStops = Math.min(customStops.length, 16);
+        const scaled = t * (nStops - 1);
+        const idx0 = Math.min(Math.floor(scaled), nStops - 2);
+        const idx1 = idx0 + 1;
+        const localT = smoothstep01Cpu(0.0, 1.0, Math.max(0.0, Math.min(1.0, scaled - idx0)));
+        const h0 = customStops[idx0] >>> 0;
+        const h1 = customStops[idx1] >>> 0;
+        const r0 = ((h0 >>> 16) & 255) / 255.0;
+        const g0 = ((h0 >>> 8) & 255) / 255.0;
+        const b0 = (h0 & 255) / 255.0;
+        const r1 = ((h1 >>> 16) & 255) / 255.0;
+        const g1 = ((h1 >>> 8) & 255) / 255.0;
+        const b1 = (h1 & 255) / 255.0;
+        rgb = [r0 + (r1 - r0) * localT, g0 + (g1 - g0) * localT, b0 + (b1 - b0) * localT];
+    } else {
+        switch (scale) {
+            case 'plasma':
+                rgb = ramp5Cpu(t, [0.05, 0.03, 0.528], [0.494, 0.012, 0.658], [0.798, 0.28, 0.47], [0.973, 0.58, 0.254], [0.94, 0.975, 0.131]);
+                break;
+            case 'magma':
+                rgb = ramp5Cpu(t, [0.001, 0.0, 0.014], [0.316, 0.071, 0.485], [0.716, 0.215, 0.475], [0.987, 0.535, 0.382], [0.987, 0.991, 0.75]);
+                break;
+            case 'inferno':
+                rgb = ramp5Cpu(t, [0.001, 0.0, 0.014], [0.341, 0.062, 0.429], [0.735, 0.216, 0.33], [0.978, 0.557, 0.035], [0.988, 0.998, 0.645]);
+                break;
+            case 'rdbu':
+                rgb = ramp5Cpu(t, [0.035, 0.188, 0.42], [0.259, 0.573, 0.776], [0.965, 0.965, 0.965], [0.937, 0.396, 0.282], [0.502, 0.0, 0.149]);
+                break;
+            case 'coolwarm':
+                rgb = ramp5Cpu(t, [0.23, 0.299, 0.754], [0.553, 0.69, 0.996], [0.865, 0.865, 0.865], [0.957, 0.604, 0.482], [0.706, 0.016, 0.15]);
+                break;
+            case 'jet':
+                rgb = ramp5Cpu(t, [0.05, 0.05, 0.65], [0.0, 0.65, 0.95], [0.35, 0.9, 0.35], [0.98, 0.75, 0.05], [0.8, 0.05, 0.05]);
+                break;
+            case 'turbo': {
+                const x = t;
+                const x2 = x * x;
+                const x3 = x2 * x;
+                const x4 = x2 * x2;
+                const x5 = x3 * x2;
+                rgb = [
+                    Math.max(0.0, Math.min(1.0, 0.13572138 + 4.6153926 * x - 42.66032258 * x2 + 132.13108234 * x3 - 152.94239396 * x4 + 59.28637943 * x5)),
+                    Math.max(0.0, Math.min(1.0, 0.09140261 + 2.19418839 * x + 4.84296658 * x2 - 14.18503333 * x3 + 4.27729857 * x4 + 2.82956604 * x5)),
+                    Math.max(0.0, Math.min(1.0, 0.1066733 + 12.64194608 * x - 60.58204836 * x2 + 110.36276771 * x3 - 89.90310912 * x4 + 27.34824973 * x5)),
+                ];
+                break;
+            }
+            default:
+                rgb = ramp5Cpu(t, [0.267, 0.005, 0.329], [0.23, 0.322, 0.546], [0.128, 0.567, 0.551], [0.369, 0.789, 0.383], [0.993, 0.906, 0.144]);
+                break;
+        }
+    }
+
+    const r8 = Math.max(0, Math.min(255, Math.round(rgb[0] * 255)));
+    const g8 = Math.max(0, Math.min(255, Math.round(rgb[1] * 255)));
+    const b8 = Math.max(0, Math.min(255, Math.round(rgb[2] * 255)));
+    return ((r8 << 16) | (g8 << 8) | b8) >>> 0;
+}
+
 export const DEFAULT_CATEGORICAL_PALETTE: readonly number[] = [
     // 0..9: Tableau 10
     0x4e79a7, 0xf28e2c, 0xe15759, 0x76b7b2, 0x59a14f,

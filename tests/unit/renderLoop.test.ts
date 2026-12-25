@@ -39,7 +39,12 @@ function setup() {
             updateCameraUniforms: () => {},
             setAnimationLoop: (cb: (() => void) | null) => (raf = cb),
         },
-        edges: { isPulseAnimated: false, getLiveGpuBytes: () => 0, getRetainedCpuBytes: () => 0 },
+        edges: {
+            isPulseAnimated: false,
+            hasLayersForPlacement: () => false,
+            getLiveGpuBytes: () => 0,
+            getRetainedCpuBytes: () => 0,
+        },
         levels: [] as number[],
         loop: null as unknown as RenderLoop,
         async tick(gpuDone = true) {

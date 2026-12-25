@@ -102,6 +102,12 @@ export interface SelectionGeometryClause {
 /** Cross-filter evaluation policy for curved graph/ego arcs (`EdgeOverlay`). */
 export type EdgeFilterMode = 'auto' | 'both' | 'either' | 'ignore';
 
+/** Render-order placement of an `EdgeOverlay` layer relative to point glyphs (`'auto'` default: `'below'` in `'disc'` point mode, `'above'` otherwise). */
+export type EdgeLayerPlacement = 'auto' | 'below' | 'above';
+
+/** Endpoint color resolution mode for `EdgeOverlay` connectors (`'uniform'` default). */
+export type EdgeColorMode = 'uniform' | 'source' | 'target' | 'gradient';
+
 /** Curved quadratic Bézier graph/kNN arc specification (`EdgeOverlay`). */
 export interface EdgeSpec {
     sourceRowId?: number | bigint | string;
@@ -177,14 +183,22 @@ export interface EdgeStyleOptions {
     directed?: boolean;
     /** Optional subtle animated pulse along directed arcs (`false` default — stationary frames remain `0.0000%` shimmer!). */
     animatePulse?: boolean;
-    /**
-     * Cross-filter policy (`'auto'` default):
-     * - `'auto'`: requires active attribute/`row_id` filters on endpoints, and evaluates `rect`/`lasso` per endpoint that carries a `row_id`.
-     * - `'both'`: requires both endpoints to pass active geometric (`rect`/`lasso`) and attribute/`row_id` filters.
-     * - `'either'`: retains edges when at least one endpoint passes active filters.
-     * - `'ignore'`: renders edges unaffected by active point filters.
-     */
+    /** Cross-filter policy (`'auto'` default). */
     filterMode?: EdgeFilterMode;
+    /**
+     * Render-order placement relative to foreground point glyphs (`'auto'` default):
+     * - `'auto'`: draws `'below'` opaque node circles when `aggregation === 'points'` and `pointShape === 'disc'`, and `'above'` otherwise.
+     * - `'below'`: composites connectors strictly behind foreground points (`0 B` extra textures).
+     * - `'above'`: composites connectors on top of points (e.g. foreground vector overlays or streamlines).
+     */
+    layer?: EdgeLayerPlacement;
+    /**
+     * Connector coloring policy (`'uniform'` default):
+     * - `'uniform'`: uses per-edge `colorHex` override or `EdgeStyleOptions.colorHex`.
+     * - `'source'` / `'target'`: inherits the active `color` channel color of the source or target endpoint.
+     * - `'gradient'`: smoothly interpolates RGB along the ribbon from source endpoint color to target endpoint color (`48 B` stride preserved).
+     */
+    colorMode?: EdgeColorMode;
 }
 
 /** Async or synchronous 1-hop ego-network / kNN edge resolver invoked on point hover or click. */

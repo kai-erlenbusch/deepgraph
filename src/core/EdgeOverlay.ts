@@ -1,6 +1,8 @@
 import type {
     ColumnarEdgeBatch,
+    EdgeColorMode,
     EdgeFilterMode,
+    EdgeLayerPlacement,
     EdgeSpec,
     EdgeStyleOptions,
 } from '../lib/types.ts';
@@ -15,7 +17,7 @@ import {
     type AxisProjectionContext,
 } from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
-import type { TileGpuStore } from './TileGpuStore.ts';
+import { evaluateColorRampHex24, type TileGpuStore } from './TileGpuStore.ts';
 
 export const MAX_EDGES_PER_LAYER = 100_000;
 export type EdgeLayerSlotName = 'static' | 'pinnedEgo' | 'hoverEgo';
@@ -44,11 +46,13 @@ const EP_BATCH_HAS_COLOR_OVERRIDE = 16;
 // bit 4: dstNonGeoOk
 // bit 5: hasSrcRowId
 // bit 6: hasDstRowId
+// bit 7: hasDstColorGradient (bits 8..31 = 24-bit dstRgb in BGR order matching packColorRgbaU32)
 const INSTANCE_FLAG_DIRECTED = 1;
 const INSTANCE_FLAG_SRC_NON_GEO_OK = 8;
 const INSTANCE_FLAG_DST_NON_GEO_OK = 16;
 const INSTANCE_FLAG_HAS_SRC_ROW_ID = 32;
 const INSTANCE_FLAG_HAS_DST_ROW_ID = 64;
+const INSTANCE_FLAG_HAS_DST_COLOR = 128;
 
 export interface PackedEdgeLayer {
     specs: EdgeSpec[];
@@ -126,6 +130,13 @@ function packColorRgbaU32(hex: number, alpha01: number): number {
     return (r | (g << 8) | (b << 16) | (a << 24)) >>> 0;
 }
 
+function packRgb24BgrShift8(hex: number): number {
+    const r = (hex >>> 16) & 0xff;
+    const g = (hex >>> 8) & 0xff;
+    const b = hex & 0xff;
+    return ((r | (g << 8) | (b << 16)) << 8) >>> 0;
+}
+
 function estimateColumnarBatchCpuBytes(batch: ColumnarEdgeBatch | null): number {
     if (!batch) return 0;
     const seen = new Set<ArrayBufferLike>();
@@ -195,6 +206,8 @@ export class EdgeOverlay {
         directed: true,
         animatePulse: false,
         filterMode: 'auto',
+        layer: 'auto',
+        colorMode: 'uniform',
     };
 
     private pinnedStyle: Required<EdgeStyleOptions> = {
@@ -206,6 +219,8 @@ export class EdgeOverlay {
         directed: true,
         animatePulse: false,
         filterMode: 'auto',
+        layer: 'auto',
+        colorMode: 'uniform',
     };
 
     private pinnedExplicitKeys = new Set<keyof EdgeStyleOptions>();
@@ -341,6 +356,23 @@ export class EdgeOverlay {
             target.filterMode = patch.filterMode;
             needsInstanceRepack = true;
         }
+        if (
+            patch.layer === 'auto' ||
+            patch.layer === 'below' ||
+            patch.layer === 'above'
+        ) {
+            target.layer = patch.layer as EdgeLayerPlacement;
+        }
+        if (
+            (patch.colorMode === 'uniform' ||
+                patch.colorMode === 'source' ||
+                patch.colorMode === 'target' ||
+                patch.colorMode === 'gradient') &&
+            target.colorMode !== patch.colorMode
+        ) {
+            target.colorMode = patch.colorMode as EdgeColorMode;
+            needsInstanceRepack = true;
+        }
         return needsInstanceRepack;
     }
 
@@ -370,6 +402,12 @@ export class EdgeOverlay {
         }
         if (patch.filterMode !== undefined && !this.pinnedExplicitKeys.has('filterMode')) {
             inheritedForPinned.filterMode = patch.filterMode;
+        }
+        if (patch.layer !== undefined && !this.pinnedExplicitKeys.has('layer')) {
+            inheritedForPinned.layer = patch.layer;
+        }
+        if (patch.colorMode !== undefined && !this.pinnedExplicitKeys.has('colorMode')) {
+            inheritedForPinned.colorMode = patch.colorMode;
         }
         if (this.applyStylePatch(this.pinnedStyle, inheritedForPinned)) {
             this.invalidateLayerPacking(this.pinnedEgoLayer);
@@ -856,9 +894,20 @@ fn vs_main(in: VSIn) -> VSOut {
     let ndcY = 1.0 - (vertPx.y / screenH) * 2.0;
 
     let packedC = in.colorAndFlags.x;
-    let r = f32(packedC & 0xFFu) / 255.0;
-    let g = f32((packedC >> 8u) & 0xFFu) / 255.0;
-    let b = f32((packedC >> 16u) & 0xFFu) / 255.0;
+    let srcRgb = vec3<f32>(
+        f32(packedC & 0xFFu) / 255.0,
+        f32((packedC >> 8u) & 0xFFu) / 255.0,
+        f32((packedC >> 16u) & 0xFFu) / 255.0
+    );
+    var edgeRgb = srcRgb;
+    if ((eFlags & 128u) != 0u) {
+        let dstRgb = vec3<f32>(
+            f32((eFlags >> 8u) & 0xFFu) / 255.0,
+            f32((eFlags >> 16u) & 0xFFu) / 255.0,
+            f32((eFlags >> 24u) & 0xFFu) / 255.0
+        );
+        edgeRgb = mix(srcRgb, dstRgb, t);
+    }
     let a = (f32((packedC >> 24u) & 0xFFu) / 255.0) * filterAlphaMul;
 
     var out: VSOut;
@@ -866,7 +915,7 @@ fn vs_main(in: VSIn) -> VSOut {
     out.vCrossPx = side * halfQuadPx;
     out.vHalfStrokePx = halfStrokePx;
     out.vT = t;
-    out.vColor = vec4<f32>(r, g, b, a);
+    out.vColor = vec4<f32>(edgeRgb, a);
     out.vDirected = eFlags & 1u;
     return out;
 }
@@ -1189,7 +1238,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const n = layer.instanceCount;
         for (let validIdx = 0; validIdx < n; validIdx++) {
             const rawIdx = layer.packedEdgeIndices[validIdx];
-            u32[validIdx * 12 + 11] = this.computeEdgeFlagsWord(layer, rawIdx, style, cats);
+            const idx11 = validIdx * 12 + 11;
+            u32[idx11] = (
+                (u32[idx11] & 0xffffff80) |
+                (this.computeEdgeFlagsWord(layer, rawIdx, style, cats) & 0x7f)
+            ) >>> 0;
         }
         this.device.queue.writeBuffer(
             layer.gpuBuffer,
@@ -1198,6 +1251,96 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             0,
             n * BYTES_PER_EDGE_INSTANCE
         );
+    }
+
+    private evaluateEndpointColorHex(
+        rawAttrVal: unknown,
+        spatialX: number | undefined,
+        spatialY: number | undefined,
+        tileStore: TileGpuStore,
+        projCtx: AxisProjectionContext,
+        catLookup: Map<string, number> | null
+    ): number | null {
+        const colorCfg = tileStore.currentConfig.color;
+        const colorField = colorCfg.field;
+        if (!colorField) return null;
+
+        const dict = tileStore.categoricalDictionaries[colorField];
+        if (dict && dict.length > 0) {
+            if (typeof rawAttrVal === 'string') {
+                const idx = catLookup ? (catLookup.get(rawAttrVal) ?? -1) : dict.indexOf(rawAttrVal);
+                if (idx >= 0) return tileStore.getCategoryColorHex(idx);
+                const trimmed = rawAttrVal.trim();
+                if (!trimmed) return null;
+                const parsed = Number(trimmed);
+                if (Number.isFinite(parsed) && parsed >= 0) {
+                    return tileStore.getCategoryColorHex(
+                        Math.min(dict.length - 1, Math.trunc(parsed))
+                    );
+                }
+                return null;
+            }
+            if (typeof rawAttrVal === 'number' && Number.isFinite(rawAttrVal) && rawAttrVal >= 0) {
+                return tileStore.getCategoryColorHex(
+                    Math.min(dict.length - 1, Math.trunc(rawAttrVal))
+                );
+            }
+            return null;
+        }
+
+        let shiftedVal: number;
+        if (colorField === 'x_u16' || colorField === 'y_u16') {
+            if (
+                spatialX === undefined ||
+                spatialY === undefined ||
+                !Number.isFinite(spatialX) ||
+                !Number.isFinite(spatialY)
+            ) {
+                return null;
+            }
+            const db = projCtx.dataBounds;
+            const rb = projCtx.rootBounds;
+            if (colorField === 'x_u16') {
+                const minX = db ? db.min_x : rb.minX;
+                const spanX = (db ? db.max_x : rb.maxX) - minX;
+                shiftedVal = Math.abs(spanX) < 1e-12 ? 0.5 : (spatialX - minX) / spanX;
+            } else {
+                const minY = db ? db.min_y : rb.minY;
+                const maxY = db ? db.max_y : rb.maxY;
+                const spanY = maxY - minY;
+                shiftedVal =
+                    Math.abs(spanY) < 1e-12
+                        ? 0.5
+                        : db
+                          ? (maxY - spatialY) / spanY
+                          : projCtx.effectiveFlipY
+                            ? (spatialY - minY) / spanY
+                            : (maxY - spatialY) / spanY;
+            }
+        } else {
+            if (rawAttrVal === null || rawAttrVal === undefined || typeof rawAttrVal === 'boolean') {
+                return null;
+            }
+            let num: number;
+            if (typeof rawAttrVal === 'number') {
+                num = rawAttrVal;
+            } else if (typeof rawAttrVal === 'string') {
+                const trimmed = rawAttrVal.trim();
+                if (!trimmed) return null;
+                num = Number(trimmed);
+            } else {
+                return null;
+            }
+            if (!Number.isFinite(num)) return null;
+            shiftedVal = num - (tileStore.colOrigins[colorField] ?? 0);
+        }
+
+        const dom0 = colorCfg.domain[0];
+        const rawSpan = colorCfg.domain[1] - dom0;
+        const safeSpan = Math.abs(rawSpan) < 1e-6 ? 1e-6 : rawSpan;
+        let t = Math.max(0.0, Math.min(1.0, (shiftedVal - dom0) / safeSpan));
+        if (tileStore.invertColorScale) t = 1.0 - t;
+        return evaluateColorRampHex24(t, colorCfg.range, tileStore.customColorStops);
     }
 
     private ensureLayerPacked(
@@ -1235,6 +1378,19 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const wSpan = Math.max(1e-9, style.weightDomain[1] - wDom0);
         const cats = tileStore.categoricalDictionaries;
         const batch = layer.batch;
+        const colorMode = style.colorMode;
+        const activeColorField = tileStore.currentConfig.color.field;
+        const activeColorDict =
+            colorMode !== 'uniform' && activeColorField
+                ? cats[activeColorField]
+                : undefined;
+        let catColorMap: Map<string, number> | null = null;
+        if (activeColorDict && activeColorDict.length > 0) {
+            catColorMap = new Map<string, number>();
+            for (let ci = 0; ci < activeColorDict.length; ci++) {
+                catColorMap.set(activeColorDict[ci], ci);
+            }
+        }
 
         let validCount = 0;
         for (let i = 0; i < nMax; i++) {
@@ -1434,16 +1590,83 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 : 0.5;
             const weightAlpha = hasWeight ? 0.45 + 0.55 * normW : 1.0;
 
+            const fallbackHex = rawColor !== undefined ? rawColor : style.colorHex;
+            let srcHex = fallbackHex;
+            let dstHex = fallbackHex;
+            if (colorMode !== 'uniform') {
+                let rawSrcColorVal: unknown;
+                let rawDstColorVal: unknown;
+                let sSpatialX: number | undefined;
+                let sSpatialY: number | undefined;
+                let tSpatialX: number | undefined;
+                let tSpatialY: number | undefined;
+                if (batch) {
+                    sSpatialX = batch.sourceXY[2 * i];
+                    sSpatialY = batch.sourceXY[2 * i + 1];
+                    tSpatialX = batch.targetXY[2 * i];
+                    tSpatialY = batch.targetXY[2 * i + 1];
+                    const sCol = activeColorField ? batch.sourceAttributes?.[activeColorField] : undefined;
+                    const tCol = activeColorField ? batch.targetAttributes?.[activeColorField] : undefined;
+                    if (sCol && i < sCol.length) rawSrcColorVal = sCol[i];
+                    if (tCol && i < tCol.length) rawDstColorVal = tCol[i];
+                } else {
+                    const e = layer.specs[i];
+                    sSpatialX = e.source?.x;
+                    sSpatialY = e.source?.y;
+                    tSpatialX = e.target?.x;
+                    tSpatialY = e.target?.y;
+                    rawSrcColorVal = activeColorField ? e.sourceAttributes?.[activeColorField] : undefined;
+                    rawDstColorVal = activeColorField ? e.targetAttributes?.[activeColorField] : undefined;
+                }
+
+                if (colorMode === 'source' || colorMode === 'gradient') {
+                    const evalS = this.evaluateEndpointColorHex(
+                        rawSrcColorVal,
+                        sSpatialX,
+                        sSpatialY,
+                        tileStore,
+                        projCtx,
+                        catColorMap
+                    );
+                    if (evalS !== null) srcHex = evalS;
+                }
+                if (colorMode === 'target') {
+                    const evalT = this.evaluateEndpointColorHex(
+                        rawDstColorVal,
+                        tSpatialX,
+                        tSpatialY,
+                        tileStore,
+                        projCtx,
+                        catColorMap
+                    );
+                    srcHex = evalT !== null ? evalT : fallbackHex;
+                    dstHex = srcHex;
+                } else if (colorMode === 'gradient') {
+                    const evalT = this.evaluateEndpointColorHex(
+                        rawDstColorVal,
+                        tSpatialX,
+                        tSpatialY,
+                        tileStore,
+                        projCtx,
+                        catColorMap
+                    );
+                    dstHex = evalT !== null ? evalT : srcHex;
+                } else {
+                    dstHex = srcHex;
+                }
+            }
+
+            const lowFlags = this.computeEdgeFlagsWord(layer, i, style, cats) & 0x7f;
             f32[base + 8] = normW;
             f32[base + 9] =
                 rawCurv !== undefined && Number.isFinite(rawCurv)
                     ? Math.max(-1.5, Math.min(1.5, rawCurv))
                     : style.curvature;
-            u32[base + 10] = packColorRgbaU32(
-                rawColor !== undefined ? rawColor : style.colorHex,
-                weightAlpha
-            );
-            u32[base + 11] = this.computeEdgeFlagsWord(layer, i, style, cats);
+            u32[base + 10] = packColorRgbaU32(srcHex, weightAlpha);
+            u32[base + 11] =
+                dstHex !== srcHex
+                    ? ((lowFlags | INSTANCE_FLAG_HAS_DST_COLOR | packRgb24BgrShift8(dstHex)) >>> 0)
+                    : (lowFlags >>> 0);
             scratchIndices[validCount] = i;
             validCount++;
         }
@@ -1566,19 +1789,57 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         pass.end();
     }
 
+    private resolveEffectivePlacement(
+        style: Required<EdgeStyleOptions>,
+        tileStore: TileGpuStore
+    ): 'below' | 'above' {
+        if (style.layer === 'below') return 'below';
+        if (style.layer === 'above') return 'above';
+        return tileStore.computeMode === 1 && tileStore.pointShape === 'disc'
+            ? 'below'
+            : 'above';
+    }
+
+    public hasLayersForPlacement(
+        placement: 'below' | 'above',
+        tileStore: TileGpuStore
+    ): boolean {
+        if (this.disposed) return false;
+        const staticMatches =
+            this.staticLayer.rawCount > 0 &&
+            this.resolveEffectivePlacement(this.staticStyle, tileStore) === placement;
+        const pinnedMatches =
+            this.pinnedEgoLayer.rawCount > 0 &&
+            this.resolveEffectivePlacement(this.pinnedStyle, tileStore) === placement;
+        const hoverMatches =
+            this.hoverEgoLayer.rawCount > 0 &&
+            this.resolveEffectivePlacement(this.staticStyle, tileStore) === placement;
+        return staticMatches || pinnedMatches || hoverMatches;
+    }
+
     public encodePass(
         encoder: GPUCommandEncoder,
         targetView: GPUTextureView,
         camera: Camera2D,
         tileStore: TileGpuStore,
         projCtx: AxisProjectionContext,
-        prevProjCtx: AxisProjectionContext | null
+        prevProjCtx: AxisProjectionContext | null,
+        placement: 'all' | 'below' | 'above' = 'all'
     ): void {
         if (this.disposed) return;
-        const hasStatic = this.staticLayer.rawCount > 0;
-        const hasPinned = this.pinnedEgoLayer.rawCount > 0;
-        const hasHover = this.hoverEgoLayer.rawCount > 0;
-        if (!hasStatic && !hasPinned && !hasHover) return;
+        const wantStatic =
+            this.staticLayer.rawCount > 0 &&
+            (placement === 'all' ||
+                this.resolveEffectivePlacement(this.staticStyle, tileStore) === placement);
+        const wantPinned =
+            this.pinnedEgoLayer.rawCount > 0 &&
+            (placement === 'all' ||
+                this.resolveEffectivePlacement(this.pinnedStyle, tileStore) === placement);
+        const wantHover =
+            this.hoverEgoLayer.rawCount > 0 &&
+            (placement === 'all' ||
+                this.resolveEffectivePlacement(this.staticStyle, tileStore) === placement);
+        if (!wantStatic && !wantPinned && !wantHover) return;
         if (!this.init() || !this.uniformBuffer || !this.bindGroup) return;
 
         const computeMode = tileStore.computeMode;
@@ -1590,7 +1851,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const rb = projCtx.rootBounds;
         const xOrig = projCtx.colOrigins?.[projCtx.xAxis.field] ?? 0;
         const yOrig = projCtx.colOrigins?.[projCtx.yAxis.field] ?? 0;
-        const axisKey = [
+        const baseAxisKey = [
             projCtx.xAxis.field,
             projCtx.xAxis.transform,
             projCtx.xAxis.domain[0],
@@ -1613,34 +1874,45 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 : 'static',
         ].join('|');
 
-        if (hasStatic) {
+        const colorCfg = tileStore.currentConfig.color;
+        const colorOrigin = tileStore.colOrigins[colorCfg.field] ?? 0;
+        const colorRangeKey = Array.isArray(colorCfg.range)
+            ? colorCfg.range.join(',')
+            : colorCfg.range;
+        const colorDictLen = tileStore.categoricalDictionaries[colorCfg.field]?.length ?? 0;
+        const buildLayerKey = (st: Required<EdgeStyleOptions>): string =>
+            st.colorMode === 'uniform'
+                ? baseAxisKey
+                : `${baseAxisKey}|cm:${st.colorMode}:${colorCfg.field}:${colorCfg.domain[0]}:${colorCfg.domain[1]}:${colorOrigin}:${colorRangeKey}:${tileStore.invertColorScale ? 1 : 0}:${colorDictLen}:${tileStore.customColorStops.join(',')}`;
+
+        if (wantStatic) {
             this.ensureLayerPacked(
                 this.staticLayer,
                 this.staticStyle,
                 projCtx,
                 effPrevCtx,
                 tileStore,
-                axisKey
+                buildLayerKey(this.staticStyle)
             );
         }
-        if (hasPinned) {
+        if (wantPinned) {
             this.ensureLayerPacked(
                 this.pinnedEgoLayer,
                 this.pinnedStyle,
                 projCtx,
                 effPrevCtx,
                 tileStore,
-                axisKey
+                buildLayerKey(this.pinnedStyle)
             );
         }
-        if (hasHover) {
+        if (wantHover) {
             this.ensureLayerPacked(
                 this.hoverEgoLayer,
                 this.staticStyle,
                 projCtx,
                 effPrevCtx,
                 tileStore,
-                axisKey
+                buildLayerKey(this.staticStyle)
             );
         }
 
@@ -1656,7 +1928,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const invSpanX = 1.0 / Math.max(1e-12, camRight - camLeft);
         const invSpanY = 1.0 / Math.max(1e-12, camTop - camBottom);
 
-        if (hasStatic && this.staticLayer.instanceCount > 0) {
+        if (wantStatic && this.staticLayer.instanceCount > 0) {
             this.drawLayer(
                 encoder,
                 targetView,
@@ -1677,7 +1949,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 tileStore.globalTimeSec
             );
         }
-        if (hasPinned && this.pinnedEgoLayer.instanceCount > 0) {
+        if (wantPinned && this.pinnedEgoLayer.instanceCount > 0) {
             this.drawLayer(
                 encoder,
                 targetView,
@@ -1698,7 +1970,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 tileStore.globalTimeSec
             );
         }
-        if (hasHover && this.hoverEgoLayer.instanceCount > 0) {
+        if (wantHover && this.hoverEgoLayer.instanceCount > 0) {
             this.drawLayer(
                 encoder,
                 targetView,

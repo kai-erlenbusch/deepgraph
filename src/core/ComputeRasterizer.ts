@@ -1503,6 +1503,20 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         return vec4<f32>(litCol * cov, cov);
     }
 
+    if (u.mode == 2u) {
+        if (w1 == 0u) {
+            return vec4<f32>(0.0);
+        }
+        let meanEnc = f32(w0) / (f32(w1) * 1023.0);
+        var meanT = clamp((meanEnc - 0.5) * 3.0 + 0.5, 0.0, 1.0);
+        if ((u.extraFlags & 2u) != 0u) {
+            meanT = 1.0 - meanT;
+        }
+        let col = eval_ramp(meanT, (u.flags >> 8u) & 15u);
+        let coverage = smoothstep(0.0, 2.5, f32(w1));
+        return vec4<f32>(col * coverage, coverage);
+    }
+
     let r = f32(min(w0 & 0xFFFFu, 1024u)) / 1024.0;
     let g = f32(min(w0 >> 16u, 1024u)) / 1024.0;
     let b = f32(min(w1 & 0xFFFFu, 1024u)) / 1024.0;
@@ -1834,7 +1848,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         camera: Camera2D,
         tileStore: TileGpuStore,
         afterResolvePass?: (encoder: GPUCommandEncoder, targetView: GPUTextureView) => void,
-        projCtx?: AxisProjectionContext
+        projCtx?: AxisProjectionContext,
+        beforeForegroundPass?: (encoder: GPUCommandEncoder, targetView: GPUTextureView) => void
     ): boolean {
         if (!this.init()) return false;
         this.ensureScreenBuffers();
@@ -2329,6 +2344,10 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             bgResolve.draw(3, 1, 0, 0);
             bgResolve.end();
 
+            if (beforeForegroundPass) {
+                beforeForegroundPass(encoder, currentTextureView);
+            }
+
             // Subpass 2: Clear accumBuffer -> Splat selected (full ticket budget!) -> Premultiplied overlay resolve
             encoder.clearBuffer(this.accumBuffer);
             if (activeSlots.length > 0) {
@@ -2380,21 +2399,52 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 computePass.end();
             }
 
-            const renderPass = encoder.beginRenderPass({
-                label: 'ComputeRasterizer_ResolvePass',
-                colorAttachments: [
-                    {
-                        view: currentTextureView,
-                        clearValue: clearVal,
-                        loadOp: 'clear',
-                        storeOp: 'store',
-                    },
-                ],
-            });
-            renderPass.setPipeline(this.resolvePipeline);
-            renderPass.setBindGroup(0, this.resolveBindGroup);
-            renderPass.draw(3, 1, 0, 0);
-            renderPass.end();
+            if (beforeForegroundPass) {
+                const preClearPass = encoder.beginRenderPass({
+                    label: 'ComputeRasterizer_PreClearPass',
+                    colorAttachments: [
+                        {
+                            view: currentTextureView,
+                            clearValue: clearVal,
+                            loadOp: 'clear',
+                            storeOp: 'store',
+                        },
+                    ],
+                });
+                preClearPass.end();
+                beforeForegroundPass(encoder, currentTextureView);
+
+                const fgOverlayPass = encoder.beginRenderPass({
+                    label: 'ComputeRasterizer_ResolveOverBelowEdgesPass',
+                    colorAttachments: [
+                        {
+                            view: currentTextureView,
+                            loadOp: 'load',
+                            storeOp: 'store',
+                        },
+                    ],
+                });
+                fgOverlayPass.setPipeline(this.resolveFgOverlayPipeline);
+                fgOverlayPass.setBindGroup(0, this.resolveBindGroup);
+                fgOverlayPass.draw(3, 1, 0, 0);
+                fgOverlayPass.end();
+            } else {
+                const renderPass = encoder.beginRenderPass({
+                    label: 'ComputeRasterizer_ResolvePass',
+                    colorAttachments: [
+                        {
+                            view: currentTextureView,
+                            clearValue: clearVal,
+                            loadOp: 'clear',
+                            storeOp: 'store',
+                        },
+                    ],
+                });
+                renderPass.setPipeline(this.resolvePipeline);
+                renderPass.setBindGroup(0, this.resolveBindGroup);
+                renderPass.draw(3, 1, 0, 0);
+                renderPass.end();
+            }
         }
 
         if (afterResolvePass) {

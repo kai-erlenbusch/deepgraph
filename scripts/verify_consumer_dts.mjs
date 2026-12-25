@@ -68,7 +68,9 @@ import {
     type DeepgraphPlot,
     type DeepgraphEncoding,
     type DeepgraphFilter,
+    type EdgeColorMode,
     type EdgeFilterMode,
+    type EdgeLayerPlacement,
     type EdgeSpec,
     type InteractionMode,
     type PointHitEvent,
@@ -135,6 +137,8 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         { source: { x: 0, y: 0 }, target: { x: 1, y: 1 }, weight: 0.8, directed: true },
     ];
     const fMode: EdgeFilterMode = 'auto';
+    const eLayer: EdgeLayerPlacement = 'below';
+    const eColorMode: EdgeColorMode = 'gradient';
     const colBatch: ColumnarEdgeBatch = {
         count: 1,
         sourceXY: new Float64Array([0, 0]),
@@ -150,7 +154,7 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         interactionMode: mode,
         filter: filt,
         edges,
-        edgeStyle: { filterMode: fMode },
+        edgeStyle: { filterMode: fMode, layer: eLayer, colorMode: eColorMode },
         pinnedEdgeStyle: { colorHex: 0xfbbf24, opacity: 0.9 },
         resolveEdges: async (hit) => [
             {
