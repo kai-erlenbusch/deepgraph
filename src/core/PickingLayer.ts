@@ -411,7 +411,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
 
-    // Never pick filtered-out or dimmed context points (Step 3A parity with ComputeRasterizer)
+    // Never pick filtered-out points; during ego-only isolation (extraFlags & 16u), allow dimmed
+    // background nodes on click in a lower-priority distance tier (+2048u) for 1-click focus hopping
+    var isDimmedFocusCandidate = false;
     if (filterU.header.x != 0u) {
         var filtCVal = 0.0;
         if (hasColorBuf) { filtCVal = colorBuf[i]; }
@@ -421,8 +423,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (hasXBuf) { filtXVal = xBuf[i]; }
         var filtYVal = 0.0;
         if (hasYBuf) { filtYVal = yBuf[i]; }
-        if (!eval_filter_selected(
-            localIdx,
+        if (!eval_global_filter_clauses(
             relWorldX,
             fromTopY,
             globalX,
@@ -433,6 +434,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             filtYVal, hasYBuf
         )) {
             return;
+        }
+        if (!eval_slot_mask_selected(localIdx)) {
+            let allowDimmedSlotPick = (u.extraFlags & 16u) != 0u;
+            if (!allowDimmedSlotPick || filterU.styleParams.x <= 1e-4) {
+                return;
+            }
+            isDimmedFocusCandidate = true;
         }
     }
 
@@ -513,10 +521,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let mappedSizeP = mix(u.sizeRangeMin, u.sizeRangeMax, sTP);
         rowRadiusCss = 0.5 * min(u.sizeScaleCss * mappedSizeP, u.maxDiamCss);
     }
-    let hitRadiusCss = select(
+    let baseHitRadiusCss = select(
         u.halfWindowCssPx,
         max(u.halfWindowCssPx, rowRadiusCss + 1.0),
         u.mode == 1u && isDiscShape
+    );
+    let hitRadiusCss = select(
+        baseHitRadiusCss,
+        max(u.halfWindowCssPx, min(rowRadiusCss + 0.5, 6.0)),
+        isDimmedFocusCandidate
     );
 
     if (abs(dxCss) > hitRadiusCss || abs(dyCss) > hitRadiusCss) {
@@ -533,8 +546,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         u.mode == 1u && isDiscShape
     );
 
-    // Pack 12-bit distance in sixteenths of a CSS pixel (0..4094) + 20-bit localRowIdx
-    let dist16th = min(u32(round(effDistCss * 16.0)), 4094u);
+    // Pack 12-bit distance in sixteenths of a CSS pixel (0..2046 focused, 2048..4094 dimmed) + 20-bit localRowIdx
+    let baseDist16th = min(u32(round(effDistCss * 16.0)), 2046u);
+    let dist16th = baseDist16th + select(0u, 2048u, isDimmedFocusCandidate);
     let candidate = (dist16th << 20u) | (localIdx & 0xFFFFFu);
     atomicMin(&slotBestHit[u.slotIndex], candidate);
 }
@@ -726,7 +740,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         camera: Camera2D,
         tileStore: TileGpuStore,
         halfWindowCssPx = 4.5,
-        projCtx?: AxisProjectionContext
+        projCtx?: AxisProjectionContext,
+        allowDimmedSlotMaskPick = false
     ): Promise<GpuPickWinner | null> {
         if (this.disposed) return null;
         if (this.activePickPromise) {
@@ -740,7 +755,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             camera,
             tileStore,
             halfWindowCssPx,
-            projCtx
+            projCtx,
+            allowDimmedSlotMaskPick
         );
         this.activePickPromise = runPromise;
         try {
@@ -758,7 +774,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         camera: Camera2D,
         tileStore: TileGpuStore,
         halfWindowCssPx: number,
-        projCtx?: AxisProjectionContext
+        projCtx?: AxisProjectionContext,
+        allowDimmedSlotMaskPick = false
     ): Promise<GpuPickWinner | null> {
         if (!this.init()) return null;
         if (
@@ -829,6 +846,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const extraFlags =
             ((tileStore.hasZoomReveal ? 4 : 0) |
                 (isDiscShape ? 8 : 0) |
+                (allowDimmedSlotMaskPick ? 16 : 0) |
                 (isTransitioning ? 65536 : 0) |
                 (prevIsXSpatial ? 131072 : 0) |
                 (prevIsYSpatial ? 262144 : 0) |
@@ -1331,7 +1349,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             x: bestOverall.x,
             y: bestOverall.y,
             rawRowIdx: bestOverall.rawRowIdx,
-            distCssPx: bestOverall.dist16th / 16.0,
+            distCssPx: (bestOverall.dist16th & 2047) / 16.0,
             xU16,
             yU16,
             gpuAxisAttributes,

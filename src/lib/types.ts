@@ -102,6 +102,9 @@ export interface SelectionGeometryClause {
 /** Cross-filter evaluation policy for curved graph/ego arcs (`EdgeOverlay`). */
 export type EdgeFilterMode = 'auto' | 'both' | 'either' | 'ignore';
 
+/** Interactive click focus behavior for 1-hop ego neighborhoods (`'arcs'` default, or `'isolate'` to ghost unconnected nodes/links). */
+export type EgoFocusMode = 'arcs' | 'isolate';
+
 /** Render-order placement of an `EdgeOverlay` layer relative to point glyphs (`'auto'` default: `'below'` in `'disc'` point mode, `'above'` otherwise). */
 export type EdgeLayerPlacement = 'auto' | 'below' | 'above';
 
@@ -546,6 +549,14 @@ export interface DeepgraphOptions {
     resolveEdges?: EgoEdgeResolver;
     /** Whether `resolveEdges` runs on `'hover'` as well as `'click'` (`true` default when `resolveEdges` is set). */
     resolveEdgesOnHover?: boolean;
+    /**
+     * Click behavior for 1-hop ego neighborhoods (`'arcs'` default):
+     * - `'arcs'`: pins 1-hop arcs and neighbor rings without dimming the rest of the dataset.
+     * - `'isolate'`: keeps `[clickedHub, ...all1HopNeighbors]` and 1-hop spokes at `100%` brightness while ghosting unconnected nodes and static links to `focusUnselectedOpacity` (`0.12` default).
+     */
+    egoFocusMode?: EgoFocusMode;
+    /** Context opacity (`0..1`, `0.12` default) for unconnected nodes and static edges during `'isolate'` ego focus. */
+    focusUnselectedOpacity?: number;
     /** Optional async resolver for dropped/sidecar columns on point inspect (`D8(2)`). */
     resolveRowAttributes?: RowAttributeResolver;
     /**
@@ -624,6 +635,8 @@ export interface DeepgraphPlot {
     setEdgeStyle(style: EdgeStyleOptions): void;
     /** Updates visual styling for click-pinned ego-network arcs (`slot 1`). */
     setPinnedEdgeStyle(style: EdgeStyleOptions): void;
+    /** Switches 1-hop click behavior between `'arcs'` overlay and `'isolate'` subgraph dimming. */
+    setEgoFocusMode(mode: EgoFocusMode, options?: { focusUnselectedOpacity?: number }): void;
     on<K extends keyof DeepgraphEventMap>(
         event: K,
         handler: (payload: DeepgraphEventMap[K]) => void

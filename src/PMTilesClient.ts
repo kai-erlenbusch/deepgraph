@@ -550,9 +550,15 @@ export class PMTilesClient {
     public async setRowIdFilter(
         ids: Iterable<number | bigint | string> | Uint32Array | BigUint64Array | null,
         probeRowIds?: BigUint64Array | null
-    ): Promise<{ masks: Map<string, ArrayBuffer[]>; probeMatches: Uint8Array | null }> {
+    ): Promise<{
+        masks: Map<string, ArrayBuffer[]>;
+        probeMatches: Uint8Array | null;
+        hasEffectiveMask: boolean;
+    }> {
         const result = new Map<string, ArrayBuffer[]>();
-        if (this.destroyed) return { masks: result, probeMatches: null };
+        if (this.destroyed) {
+            return { masks: result, probeMatches: null, hasEffectiveMask: false };
+        }
         const myGen = ++this.rowIdFilterGen;
 
         if (ids === null) {
@@ -561,13 +567,17 @@ export class PMTilesClient {
             for (const tile of this.activeTiles.values()) {
                 delete tile.rowMaskSlices;
             }
-            await Promise.all(
+            let hasEffectiveMask = false;
+            const clearResponses = await Promise.all(
                 this.allWorkers.map(
                     (worker) =>
-                        new Promise<void>((resolve, reject) => {
+                        new Promise<{ key: string; slices: ArrayBuffer[] }[]>((resolve, reject) => {
                             const id = `rowfilt_${++this.nextReqId}`;
                             this.workerRpcResolvers.set(id, {
-                                resolve: () => resolve(),
+                                resolve: (res) => {
+                                    if (res?.hasEffectiveMask) hasEffectiveMask = true;
+                                    resolve(res?.masks ?? []);
+                                },
                                 reject,
                             });
                             worker.postMessage({
@@ -579,13 +589,23 @@ export class PMTilesClient {
                 )
             );
             if (this.destroyed || myGen !== this.rowIdFilterGen) {
-                return { masks: result, probeMatches: null };
+                return { masks: result, probeMatches: null, hasEffectiveMask };
             }
-            if (!this.retainRowIds) {
+            if (hasEffectiveMask) {
+                for (const masks of clearResponses) {
+                    for (const m of masks) {
+                        result.set(m.key, m.slices);
+                        const tile = this.activeTiles.get(m.key);
+                        if (tile && !tile.uploadedToGpu) {
+                            tile.rowMaskSlices = m.slices;
+                        }
+                    }
+                }
+            } else if (!this.retainRowIds) {
                 this.indexedTileKeys.clear();
                 this.tileRowIndexBytes.clear();
             }
-            return { masks: result, probeMatches: null };
+            return { masks: result, probeMatches: null, hasEffectiveMask };
         }
 
         // Pack into raw Uint32Array or BigUint64Array WITHOUT main-thread .sort() —
@@ -642,7 +662,7 @@ export class PMTilesClient {
         this.setRetainRowIds(true);
         await this.ensureResidentTilesIndexed();
         if (this.destroyed || myGen !== this.rowIdFilterGen) {
-            return { masks: result, probeMatches: null };
+            return { masks: result, probeMatches: null, hasEffectiveMask: false };
         }
         this.hasActiveRowIdFilter = true;
         const singleFilterBytes = rawU32?.byteLength ?? rawU64?.byteLength ?? 0;
@@ -690,7 +710,7 @@ export class PMTilesClient {
             )
         );
         if (this.destroyed || myGen !== this.rowIdFilterGen) {
-            return { masks: result, probeMatches: null };
+            return { masks: result, probeMatches: null, hasEffectiveMask: false };
         }
 
         for (const masks of workerResponses) {
@@ -702,7 +722,107 @@ export class PMTilesClient {
                 }
             }
         }
-        return { masks: result, probeMatches };
+        return { masks: result, probeMatches, hasEffectiveMask: true };
+    }
+
+    /**
+     * Updates or clears the lightweight 1-hop ego-focus `row_id` slot inside all workers
+     * (`0 B` main-thread retention of `userFilter`, intersecting with any active `userFilter` in-worker).
+     */
+    public async setEgoRowIdFilter(
+        egoIds: BigUint64Array | null
+    ): Promise<{ masks: Map<string, ArrayBuffer[]>; hasEffectiveMask: boolean }> {
+        const result = new Map<string, ArrayBuffer[]>();
+        if (this.destroyed) return { masks: result, hasEffectiveMask: false };
+        const myGen = ++this.rowIdFilterGen;
+
+        if (egoIds === null) {
+            for (const tile of this.activeTiles.values()) {
+                delete tile.rowMaskSlices;
+            }
+            let hasEffectiveMask = false;
+            const clearResponses = await Promise.all(
+                this.allWorkers.map(
+                    (worker) =>
+                        new Promise<{ key: string; slices: ArrayBuffer[] }[]>((resolve, reject) => {
+                            const id = `egofilt_${++this.nextReqId}`;
+                            this.workerRpcResolvers.set(id, {
+                                resolve: (res) => {
+                                    if (res?.hasEffectiveMask) hasEffectiveMask = true;
+                                    resolve(res?.masks ?? []);
+                                },
+                                reject,
+                            });
+                            worker.postMessage({
+                                action: 'set_ego_rowid_filter',
+                                id,
+                                hasFilter: false,
+                            });
+                        })
+                )
+            );
+            if (this.destroyed || myGen !== this.rowIdFilterGen) {
+                return { masks: result, hasEffectiveMask };
+            }
+            if (hasEffectiveMask) {
+                for (const masks of clearResponses) {
+                    for (const m of masks) {
+                        result.set(m.key, m.slices);
+                        const tile = this.activeTiles.get(m.key);
+                        if (tile && !tile.uploadedToGpu) {
+                            tile.rowMaskSlices = m.slices;
+                        }
+                    }
+                }
+            } else if (!this.retainRowIds && !this.hasActiveRowIdFilter) {
+                this.indexedTileKeys.clear();
+                this.tileRowIndexBytes.clear();
+            }
+            return { masks: result, hasEffectiveMask };
+        }
+
+        this.setRetainRowIds(true);
+        await this.ensureResidentTilesIndexed();
+        if (this.destroyed || myGen !== this.rowIdFilterGen) {
+            return { masks: result, hasEffectiveMask: false };
+        }
+
+        const workerResponses = await Promise.all(
+            this.allWorkers.map(
+                (worker) =>
+                    new Promise<{ key: string; slices: ArrayBuffer[] }[]>((resolve, reject) => {
+                        const id = `egofilt_${++this.nextReqId}`;
+                        const u64Copy = egoIds.slice().buffer as ArrayBuffer;
+                        this.workerRpcResolvers.set(id, {
+                            resolve: (res) => resolve(res?.masks ?? []),
+                            reject,
+                        });
+                        worker.postMessage(
+                            {
+                                action: 'set_ego_rowid_filter',
+                                id,
+                                hasFilter: true,
+                                isSorted: false,
+                                u64Buffer: u64Copy,
+                            },
+                            [u64Copy]
+                        );
+                    })
+            )
+        );
+        if (this.destroyed || myGen !== this.rowIdFilterGen) {
+            return { masks: result, hasEffectiveMask: false };
+        }
+        for (const masks of workerResponses) {
+            for (const m of masks) {
+                result.set(m.key, m.slices);
+                const tile = this.activeTiles.get(m.key);
+                if (tile && !tile.uploadedToGpu) {
+                    tile.rowMaskSlices = m.slices;
+                }
+            }
+        }
+        return { masks: result, hasEffectiveMask: true };
     }
 
     /**

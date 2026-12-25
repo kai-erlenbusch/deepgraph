@@ -3,6 +3,7 @@ import type { Camera2D, Renderer } from './Renderer.ts';
 import type { InternalAxisConfig, TileGpuStore } from './TileGpuStore.ts';
 
 export const MAX_OVERLAY_MARKERS = 64;
+export const MAX_NEIGHBOR_HIT_MARKERS = 2048;
 const FLOATS_PER_MARKER = 8; // posAndScreen.xyzw, ringParams.xyzw
 
 export interface HighlightMarkerSpec {
@@ -78,6 +79,8 @@ export class HighlightOverlay {
     public hoverMarker: HighlightMarkerSpec | null = null;
     public selectedMarkers: HighlightMarkerSpec[] = [];
     public neighborMarkers: HighlightMarkerSpec[] = [];
+    /** Suppresses GPU teal neighbor rings in `'isolate'` focus mode while retaining CPU click-to-hop targets. */
+    public showNeighborRings = true;
 
     private initialized = false;
     private disposed = false;
@@ -154,6 +157,28 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let rRing = m.ringParams.y;
     let halfStroke = m.ringParams.z;
     let kind = m.ringParams.w;
+
+    // Two-band white-gap contrast halo ring for crisp 'disc' / 'isolate' hub focus (3.0 = dark BG, 4.0 = light BG)
+    if (kind >= 2.5) {
+        let isLightBg = kind >= 3.5;
+        let ringDist = abs(d - rRing);
+        let coreAlpha = 1.0 - smoothstep(max(0.35, halfStroke - 0.55), halfStroke + 0.65, ringDist);
+        let innerGapStart = max(0.0, rRing - halfStroke - 2.35);
+        let outerHaloEnd = rRing + halfStroke + 1.45;
+        let collarMask =
+            smoothstep(max(0.0, innerGapStart - 0.8), innerGapStart + 0.4, d) *
+            (1.0 - smoothstep(outerHaloEnd - 0.5, outerHaloEnd + 0.9, d));
+        let collarAlpha = collarMask * select(0.92, 0.95, isLightBg);
+        let outAlpha = max(coreAlpha, collarAlpha);
+        if (outAlpha <= 0.01) {
+            discard;
+        }
+        let collarRgb = select(vec3<f32>(0.043, 0.055, 0.090), vec3<f32>(1.0, 1.0, 1.0), isLightBg);
+        let haloRgb = select(vec3<f32>(0.973, 0.980, 0.988), vec3<f32>(0.059, 0.090, 0.165), isLightBg);
+        let fgMix = clamp(coreAlpha / max(0.001, outAlpha), 0.0, 1.0);
+        return vec4<f32>(mix(collarRgb, haloRgb, fgMix), outAlpha);
+    }
+
     let isSelected = kind >= 0.5 && kind < 1.5;
     let isNeighbor = kind >= 1.5;
 
@@ -452,6 +477,82 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
      * Finds the closest visible 1-hop `neighborMarkers` entry within `maxRadiusCssPx` of `(cssX, cssY)`
      * in **CSS pixel space** (`bx / dpr`, `by / dpr`), enabling click-to-hop onto unloaded deep-tile neighbors.
      */
+    private computeMarkerNodeRadiusCss(
+        m: HighlightMarkerSpec,
+        tileStore: TileGpuStore,
+        projCtx?: AxisProjectionContext
+    ): number {
+        if (tileStore.computeMode !== 1) return 3.0;
+        const cfg = tileStore.currentConfig;
+        const sizeField = cfg.size.field;
+        const logZoom = Math.max(0.0, this.rendererWrapper.logZoom);
+        const pointSizeScale = Math.max(0.1, tileStore.pointSize);
+        const zoomBalance = Math.max(0.0, Math.min(1.0, tileStore.zoomBalance));
+        const sizeScaleCss = pointSizeScale * Math.pow(2.0, logZoom * zoomBalance);
+        const smoothT = Math.max(0.0, Math.min(1.0, (logZoom - 2.5) / 6.0));
+        const smoothReveal = smoothT * smoothT * (3.0 - 2.0 * smoothT);
+        const baseMaxDiamCss =
+            (2.25 + (6.5 - 2.25) * smoothReveal) * Math.max(1.0, pointSizeScale);
+        const isDisc = tileStore.pointShape === 'disc';
+        const maxDiamCss = isDisc
+            ? Math.min(
+                  20.0,
+                  Math.max(
+                      baseMaxDiamCss,
+                      sizeScaleCss * Math.max(cfg.size.range[0], cfg.size.range[1])
+                  )
+              )
+            : baseMaxDiamCss;
+
+        let shiftedVal = 0.0;
+        if (sizeField === 'x_u16' || sizeField === 'y_u16') {
+            if (m.rawRowIdx >= 0) {
+                const scale = Math.pow(2.0, -m.tileZ);
+                shiftedVal =
+                    sizeField === 'y_u16'
+                        ? (m.tileY + m.yU16 / 65535.0) * scale
+                        : (m.tileX + m.xU16 / 65535.0) * scale;
+            } else {
+                const dataVal = sizeField === 'y_u16' ? m.spatialY : m.spatialX;
+                const db = projCtx?.dataBounds;
+                const rb = projCtx?.rootBounds ?? tileStore.rootBounds;
+                if (dataVal !== undefined && Number.isFinite(dataVal)) {
+                    if (sizeField === 'x_u16') {
+                        const minX = db ? db.min_x : rb.minX;
+                        const spanX = Math.max(1e-12, (db ? db.max_x : rb.maxX) - minX);
+                        shiftedVal = (dataVal - minX) / spanX;
+                    } else {
+                        const minY = db ? db.min_y : rb.minY;
+                        const maxY = db ? db.max_y : rb.maxY;
+                        const spanY = Math.max(1e-12, maxY - minY);
+                        shiftedVal = db
+                            ? (maxY - dataVal) / spanY
+                            : projCtx?.effectiveFlipY
+                              ? (dataVal - minY) / spanY
+                              : (maxY - dataVal) / spanY;
+                    }
+                }
+            }
+        } else if (sizeField) {
+            const raw = m.attributes[sizeField];
+            const num =
+                typeof raw === 'number'
+                    ? raw
+                    : typeof raw === 'string' && raw.trim()
+                      ? Number(raw.trim())
+                      : Number.NaN;
+            if (Number.isFinite(num)) {
+                shiftedVal = num - (tileStore.colOrigins[sizeField] ?? 0);
+            }
+        }
+
+        const domSpan = cfg.size.domain[1] - cfg.size.domain[0];
+        const safeSpan = Math.abs(domSpan) < 1e-6 ? 1e-6 : domSpan;
+        const sT = Math.max(0.0, Math.min(1.0, (shiftedVal - cfg.size.domain[0]) / safeSpan));
+        const mappedSize = cfg.size.range[0] + (cfg.size.range[1] - cfg.size.range[0]) * sT;
+        return 0.5 * Math.min(sizeScaleCss * mappedSize, maxDiamCss);
+    }
+
     public findNearestNeighborMarkerCss(
         cssX: number,
         cssY: number,
@@ -463,8 +564,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         maxRadiusCssPx = 7.0
     ): { marker: HighlightMarkerSpec; distCssPx: number } | null {
         if (this.disposed || this.neighborMarkers.length === 0) return null;
-        const { neighbors: budgetedNeighbors } = this.getBudgetedMarkers();
-        if (budgetedNeighbors.length === 0) return null;
 
         const canvas = this.rendererWrapper.canvas;
         const dpr = Math.max(1, this.rendererWrapper.dpr);
@@ -485,10 +584,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const isTransitioning = tileStore.isTransitioning;
 
         let bestMarker: HighlightMarkerSpec | null = null;
-        let bestDistSq = maxRadiusCssPx * maxRadiusCssPx;
+        let bestDist = Infinity;
 
-        for (let i = 0; i < budgetedNeighbors.length; i++) {
-            const m = budgetedNeighbors[i];
+        for (let i = 0; i < this.neighborMarkers.length; i++) {
+            const m = this.neighborMarkers[i];
+            if (this.selectedMarkers.some((s) => isSameHighlightMarker(s, m))) continue;
             if (isMarkerVisible && !isMarkerVisible(m)) continue;
             const proj = this.projectMarkerBackingPx(
                 m,
@@ -511,14 +611,19 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             const mCssY = proj.by / dpr;
             const dx = mCssX - cssX;
             const dy = mCssY - cssY;
-            const dSq = dx * dx + dy * dy;
-            if (dSq <= bestDistSq) {
-                bestDistSq = dSq;
+            const hitRad = Math.max(
+                maxRadiusCssPx,
+                this.computeMarkerNodeRadiusCss(m, tileStore, projCtx) + 1.5
+            );
+            if (Math.abs(dx) > hitRad || Math.abs(dy) > hitRad) continue;
+            const dist = Math.hypot(dx, dy);
+            if (dist <= hitRad && dist < bestDist) {
+                bestDist = dist;
                 bestMarker = m;
             }
         }
 
-        return bestMarker ? { marker: bestMarker, distCssPx: Math.sqrt(bestDistSq) } : null;
+        return bestMarker ? { marker: bestMarker, distCssPx: bestDist } : null;
     }
 
     public encodePass(
@@ -533,7 +638,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         if (this.disposed) return;
         const hasHover = Boolean(this.hoverMarker);
         const hasSelected = this.selectedMarkers.length > 0;
-        const hasNeighbors = this.neighborMarkers.length > 0;
+        const hasNeighbors = this.showNeighborRings && this.neighborMarkers.length > 0;
         if (!hasHover && !hasSelected && !hasNeighbors) return;
         if (!this.init() || !this.markerBuffer || !this.bindGroup) return;
 
@@ -564,10 +669,14 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
         // Painter's draw order: `neighbors` underneath -> `selected` -> `hover` on top
         const drawList: HighlightMarkerSpec[] = [
-            ...budgetedNeighbors,
+            ...(this.showNeighborRings ? budgetedNeighbors : []),
             ...budgetedSelected,
             ...(budgetedHover ? [budgetedHover] : []),
         ];
+
+        const useDiscHalo =
+            tileStore.computeMode === 1 &&
+            (tileStore.pointShape === 'disc' || !this.showNeighborRings);
 
         let count = 0;
         for (const m of drawList) {
@@ -590,17 +699,39 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             );
             if (!proj) continue;
             const { bx, by } = proj;
-            const margin = 24 * dpr;
+            const margin = 32 * dpr;
             if (bx < -margin || bx > screenW + margin || by < -margin || by > screenH + margin) {
                 continue;
             }
 
             const isSelected = m.kind === 'selected';
             const isNeighbor = m.kind === 'neighbor';
-            const ringRadiusPx = (isSelected ? 8.5 : isNeighbor ? 5.2 : 6.5) * dpr;
-            const halfStrokePx = (isSelected ? 1.35 : isNeighbor ? 0.95 : 1.05) * dpr;
-            const outerQuadPx = ringRadiusPx + halfStrokePx + 4.0 * dpr;
-            const styleKind = isSelected ? 1.0 : isNeighbor ? 2.0 : 0.0;
+            const nodeRadCss =
+                useDiscHalo && (isSelected || !isNeighbor)
+                    ? this.computeMarkerNodeRadiusCss(m, tileStore, projCtx)
+                    : 3.0;
+            const ringRadiusCss = isSelected
+                ? useDiscHalo
+                    ? Math.max(5.5, nodeRadCss + 2.75)
+                    : 8.5
+                : isNeighbor
+                  ? 5.2
+                  : useDiscHalo
+                    ? Math.max(5.5, nodeRadCss + 2.25)
+                    : 6.5;
+            const ringRadiusPx = ringRadiusCss * dpr;
+            const halfStrokePx =
+                (isSelected ? (useDiscHalo ? 1.15 : 1.35) : isNeighbor ? 0.95 : 1.05) * dpr;
+            const outerQuadPx = ringRadiusPx + halfStrokePx + 4.5 * dpr;
+            const styleKind = isSelected
+                ? useDiscHalo
+                    ? tileStore.lightBackground
+                        ? 4.0
+                        : 3.0
+                    : 1.0
+                : isNeighbor
+                  ? 2.0
+                  : 0.0;
 
             const base = count * FLOATS_PER_MARKER;
             this.stagingF32[base + 0] = bx;

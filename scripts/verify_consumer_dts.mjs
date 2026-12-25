@@ -72,6 +72,7 @@ import {
     type EdgeFilterMode,
     type EdgeLayerPlacement,
     type EdgeSpec,
+    type EgoFocusMode,
     type InteractionMode,
     type PointHitEvent,
     type PointSelectEvent,
@@ -139,6 +140,7 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     const fMode: EdgeFilterMode = 'auto';
     const eLayer: EdgeLayerPlacement = 'below';
     const eColorMode: EdgeColorMode = 'gradient';
+    const focusMode: EgoFocusMode = 'isolate';
     const colBatch: ColumnarEdgeBatch = {
         count: 1,
         sourceXY: new Float64Array([0, 0]),
@@ -156,6 +158,8 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         edges,
         edgeStyle: { filterMode: fMode, layer: eLayer, colorMode: eColorMode },
         pinnedEdgeStyle: { colorHex: 0xfbbf24, opacity: 0.9 },
+        egoFocusMode: focusMode,
+        focusUnselectedOpacity: 0.14,
         resolveEdges: async (hit) => [
             {
                 source: { x: hit.spatialX, y: hit.spatialY },
@@ -182,6 +186,7 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     });
     plot.setEdges(colBatch, { filterMode: 'either' });
     plot.setPinnedEdgeStyle({ width: [1.2, 2.8] });
+    plot.setEgoFocusMode('arcs', { focusUnselectedOpacity: 0.12 });
     const meta: DatasetMetadataSummary | null = plot.getMetadata();
     void meta;
     const canGpu: boolean = plot.canApplyFilterOnGpu(filt);

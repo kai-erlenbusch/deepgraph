@@ -31,6 +31,7 @@ export type {
     EdgeSpec,
     EdgeStyleOptions,
     EgoEdgeResolver,
+    EgoFocusMode,
     InteractionMode,
     LassoPolygonClause,
     LoadDatasetOptions,

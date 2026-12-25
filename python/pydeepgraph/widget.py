@@ -702,6 +702,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
     static_edges = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
     edge_style = traitlets.Dict(default_value={}).tag(sync=True)
     pinned_edge_style = traitlets.Dict(default_value={}).tag(sync=True)
+    ego_focus_mode = traitlets.Unicode("arcs").tag(sync=True)
+    focus_unselected_opacity = traitlets.Float(0.12).tag(sync=True)
 
     has_sidecar = traitlets.Bool(False).tag(sync=True)
     has_edge_resolver = traitlets.Bool(False).tag(sync=True)
@@ -731,6 +733,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
         categorical_columns: list[str] | None = None,
         sort_col: str | None = None,
         max_capacity: int = 25_000,
+        point_shape: str | None = None,
+        background_color: str | int | None = None,
         encoding: dict[str, Any] | None = None,
         view_options: dict[str, Any] | None = None,
         interaction_mode: str = "pan",
@@ -740,10 +744,13 @@ class DeepgraphWidget(anywidget.AnyWidget):
         static_edges: Any | None = None,
         edge_style: dict[str, Any] | None = None,
         pinned_edge_style: dict[str, Any] | None = None,
+        ego_focus_mode: str = "arcs",
+        focus_unselected_opacity: float = 0.12,
         resolve_edges: EdgeResolverCallable | None = None,
         resolve_edges_on_hover: bool = True,
         bidirectional_edges: bool = False,
         max_ego_neighbors: int = 48,
+        max_click_neighbors: int | None = None,
         max_selected_row_ids: int = 10_000,
         max_filtered_row_ids: int = DEFAULT_MAX_FILTERED_ROW_IDS,
         transport: str = "auto",  # "auto" | "http" | "comm"
@@ -791,11 +798,29 @@ class DeepgraphWidget(anywidget.AnyWidget):
             "has_edge_resolver": False,
         }
 
+        norm_focus_mode = "isolate" if str(ego_focus_mode).strip().lower() == "isolate" else "arcs"
+        safe_focus_op = max(0.0, min(1.0, float(focus_unselected_opacity)))
+        self._max_hover_neighbors: int = max(1, int(max_ego_neighbors))
+        self._explicit_max_click_neighbors: bool = max_click_neighbors is not None
+        self._max_click_neighbors: int = (
+            max(1, int(max_click_neighbors))
+            if max_click_neighbors is not None
+            else (
+                max(2048, self._max_hover_neighbors)
+                if norm_focus_mode == "isolate"
+                else self._max_hover_neighbors
+            )
+        )
+
         merged_enc: dict[str, Any] = dict(encoding or {})
         if color is not None and "color" not in merged_enc:
             merged_enc["color"] = {"field": color} if isinstance(color, str) else color
         if size is not None and "size" not in merged_enc:
             merged_enc["size"] = {"field": size} if isinstance(size, str) else size
+        if point_shape is not None and "pointShape" not in merged_enc:
+            merged_enc["pointShape"] = str(point_shape)
+        if background_color is not None and "backgroundColor" not in merged_enc:
+            merged_enc["backgroundColor"] = background_color
 
         super().__init__(
             width=width,
@@ -808,6 +833,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
             filter_spec=filter_spec,
             edge_style=dict(edge_style or {}),
             pinned_edge_style=dict(pinned_edge_style or {}),
+            ego_focus_mode=norm_focus_mode,
+            focus_unselected_opacity=safe_focus_op,
             resolve_edges_on_hover=resolve_edges_on_hover,
             max_selected_row_ids=max(0, int(max_selected_row_ids)),
             **kwargs,
@@ -1229,8 +1256,16 @@ class DeepgraphWidget(anywidget.AnyWidget):
                 if self._custom_edge_callable is not None:
                     edges_out = self._custom_edge_callable(row_id, trigger, dx, dy)
                 elif self._duck_edge_resolver is not None:
+                    lim = (
+                        self._max_click_neighbors
+                        if trigger == "click"
+                        else self._max_hover_neighbors
+                    )
                     edges_out = self._duck_edge_resolver.resolve_ego_specs(
-                        row_id, data_x=dx, data_y=dy
+                        row_id,
+                        data_x=dx,
+                        data_y=dy,
+                        max_neighbors_override=lim,
                     )
                 else:
                     edges_out = []
@@ -1421,7 +1456,12 @@ class DeepgraphWidget(anywidget.AnyWidget):
         try:
             fx = float(dx) if dx is not None and not isinstance(dx, bool) else None
             fy = float(dy) if dy is not None and not isinstance(dy, bool) else None
-            return self._duck_edge_resolver.query_neighbors_arrow(rid, data_x=fx, data_y=fy)
+            return self._duck_edge_resolver.query_neighbors_arrow(
+                rid,
+                data_x=fx,
+                data_y=fy,
+                max_neighbors_override=self._max_click_neighbors,
+            )
         except (TypeError, ValueError, OverflowError):
             return None
 
@@ -1521,6 +1561,19 @@ class DeepgraphWidget(anywidget.AnyWidget):
 
     def set_pinned_edge_style(self, style: dict[str, Any]) -> None:
         self.pinned_edge_style = dict(style)
+
+    def set_ego_focus_mode(
+        self,
+        mode: str,
+        *,
+        unselected_opacity: float | None = None,
+    ) -> None:
+        norm = "isolate" if str(mode).strip().lower() == "isolate" else "arcs"
+        self.ego_focus_mode = norm
+        if unselected_opacity is not None:
+            self.focus_unselected_opacity = max(0.0, min(1.0, float(unselected_opacity)))
+        if norm == "isolate" and not self._explicit_max_click_neighbors:
+            self._max_click_neighbors = max(2048, self._max_hover_neighbors)
 
     def set_encoding(self, encoding: dict[str, Any]) -> None:
         self.encoding = dict(encoding)

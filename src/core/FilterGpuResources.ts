@@ -1023,8 +1023,19 @@ fn eval_cat_channel_val(
     return hasY;
 }
 
-fn eval_filter_selected(
-    localMaskIdx: u32,
+fn eval_slot_mask_selected(localMaskIdx: u32) -> bool {
+    let activeFlags = filterU.header.x;
+    if ((activeFlags & 2u) == 0u) {
+        return true;
+    }
+    if (localMaskIdx >= 262144u) {
+        return false;
+    }
+    let w = rowMaskU.words[localMaskIdx >> 7u][(localMaskIdx >> 5u) & 3u];
+    return ((w >> (localMaskIdx & 31u)) & 1u) != 0u;
+}
+
+fn eval_global_filter_clauses(
     targetRelX: f32,
     targetFromTopY: f32,
     globalX: f32,
@@ -1035,20 +1046,6 @@ fn eval_filter_selected(
     yVal: f32, hasY: bool
 ) -> bool {
     let activeFlags = filterU.header.x;
-    if (activeFlags == 0u) {
-        return true;
-    }
-
-    if ((activeFlags & 2u) != 0u) {
-        if (localMaskIdx >= 262144u) {
-            return false;
-        }
-        let w = rowMaskU.words[localMaskIdx >> 7u][(localMaskIdx >> 5u) & 3u];
-        if (((w >> (localMaskIdx & 31u)) & 1u) == 0u) {
-            return false;
-        }
-    }
-
     if ((activeFlags & 1u) == 0u) {
         return true;
     }
@@ -1144,6 +1141,32 @@ fn eval_filter_selected(
 
     return true;
 }
+
+fn eval_filter_selected(
+    localMaskIdx: u32,
+    targetRelX: f32,
+    targetFromTopY: f32,
+    globalX: f32,
+    globalY: f32,
+    cVal: f32, hasC: bool,
+    sVal: f32, hasS: bool,
+    xVal: f32, hasX: bool,
+    yVal: f32, hasY: bool
+) -> bool {
+    if (!eval_slot_mask_selected(localMaskIdx)) {
+        return false;
+    }
+    return eval_global_filter_clauses(
+        targetRelX,
+        targetFromTopY,
+        globalX,
+        globalY,
+        cVal, hasC,
+        sVal, hasS,
+        xVal, hasX,
+        yVal, hasY
+    );
+}
 `;
 }
 
@@ -1169,7 +1192,9 @@ export class FilterGpuResources {
 
     public currentFilter: DeepgraphFilter | null = null;
     public baseUnselectedOpacity = 0.0;
+    public egoFocusUnselectedOpacity: number | null = null;
     public hasSlotBitmask = false;
+    public hasUserSlotBitmask = false;
     public lastActiveFlags = 0;
     public lastUnselectedOpacity = 0.0;
     public maskBufferGeneration = 1;
@@ -1418,7 +1443,10 @@ export class FilterGpuResources {
             projCtx,
             boundChannelCols,
             categories: tileStore.categoricalDictionaries,
-            fallbackUnselectedOpacity: this.baseUnselectedOpacity,
+            fallbackUnselectedOpacity:
+                this.egoFocusUnselectedOpacity !== null
+                    ? this.egoFocusUnselectedOpacity
+                    : this.baseUnselectedOpacity,
         });
 
         this.lastActiveFlags = packed.activeFlags;

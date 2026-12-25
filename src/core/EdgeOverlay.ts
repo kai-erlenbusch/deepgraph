@@ -5,6 +5,7 @@ import type {
     EdgeLayerPlacement,
     EdgeSpec,
     EdgeStyleOptions,
+    PointHitEvent,
 } from '../lib/types.ts';
 import {
     buildGlobalFilterUniformsAndLassoWGSL,
@@ -225,6 +226,8 @@ export class EdgeOverlay {
 
     private pinnedExplicitKeys = new Set<keyof EdgeStyleOptions>();
     private activeRowIdFilterSeq = 0;
+    /** $O(1)$ uniform opacity multiplier applied to selected `staticLayer` edges during `'isolate'` ego focus (`1.0` idle). */
+    public egoFocusStaticOpacityMul = 1.0;
 
     private initialized = false;
     private disposed = false;
@@ -708,7 +711,7 @@ struct EdgeUniforms {
     projAndScreen: vec4<f32>,
     // x = dpr, y = minWidthCssPx, z = maxWidthCssPx, w = transitionT
     widthAndTrans: vec4<f32>,
-    // x = baseOpacity, y = globalTime, z = flags (bit0=isTrans, bit1=animatePulse, bit2=isLightBg, bit3=allowUnselectedDim), w = pad
+    // x = baseOpacity, y = globalTime, z = flags (bit0=isTrans, bit1=animatePulse, bit2=isLightBg, bit3=allowUnselectedDim), w = selectedOpacityMul
     styleAndFlags: vec4<f32>,
 };
 
@@ -805,7 +808,7 @@ fn vs_main(in: VSIn) -> VSOut {
     // Evaluate 2D brush/lasso in target space BEFORE transition mix() (ComputeRasterizer parity)
     let eFlags = in.colorAndFlags.y;
     let modeCode = (eFlags >> 1u) & 3u;
-    var filterAlphaMul = 1.0;
+    var filterAlphaMul = u.styleAndFlags.w;
 
     if (modeCode != 0u) {
         let activeFlags = filterU.header.x;
@@ -1125,7 +1128,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     ): number {
         const modeCode = encodeFilterModeCode(style.filterMode);
         const filter = this.filterResources.currentFilter;
-        const hasBitmask = this.filterResources.hasSlotBitmask;
+        const hasBitmask = this.filterResources.hasUserSlotBitmask;
         const rowMaskReady =
             !hasBitmask ||
             (layer.rowIdEndpointMask !== null &&
@@ -1755,7 +1758,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         this.uniformF32[base + 12] = style.opacity;
         this.uniformF32[base + 13] = globalTime;
         this.uniformF32[base + 14] = flags;
-        this.uniformF32[base + 15] = 0;
+        this.uniformF32[base + 15] = slotIndex === 0 ? this.egoFocusStaticOpacityMul : 1.0;
 
         const byteOff = slotIndex * EDGE_UNIFORM_SLOT_STRIDE;
         this.device.queue.writeBuffer(
@@ -1991,6 +1994,98 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 tileStore.globalTimeSec
             );
         }
+    }
+
+    /**
+     * Extracts 1-hop incident `EdgeSpec`s for `hubHit` directly from `staticLayer` when
+     * `egoFocusMode === 'isolate'` is used on a standalone static-edge plot without `resolveEdges`.
+     */
+    public extractStaticIncidentEdges(
+        hubHit: PointHitEvent,
+        maxEdges = 2048
+    ): EdgeSpec[] {
+        const hubId64 = parseOptionalRowId64(hubHit.rowIdBigInt ?? hubHit.rowId);
+        if (hubId64 === null || this.staticLayer.rawCount <= 0) return [];
+        const out: EdgeSpec[] = [];
+        const layer = this.staticLayer;
+
+        if (layer.batch) {
+            const b = layer.batch;
+            const ep = b.endpointFlags;
+            if (!b.sourceRowIds && !b.targetRowIds) return [];
+            for (let i = 0; i < layer.rawCount && out.length < maxEdges; i++) {
+                const hasSrc = ep
+                    ? (ep[i] & EP_BATCH_HAS_SRC_ID) !== 0 && Boolean(b.sourceRowIds)
+                    : Boolean(b.sourceRowIds && i < b.sourceRowIds.length);
+                const hasDst = ep
+                    ? (ep[i] & EP_BATCH_HAS_DST_ID) !== 0 && Boolean(b.targetRowIds)
+                    : Boolean(b.targetRowIds && i < b.targetRowIds.length);
+                const sRaw = hasSrc && b.sourceRowIds ? b.sourceRowIds[i] : undefined;
+                const tRaw = hasDst && b.targetRowIds ? b.targetRowIds[i] : undefined;
+                const sId =
+                    sRaw !== undefined
+                        ? typeof sRaw === 'bigint'
+                            ? BigInt.asUintN(64, sRaw)
+                            : BigInt(sRaw >>> 0)
+                        : null;
+                const tId =
+                    tRaw !== undefined
+                        ? typeof tRaw === 'bigint'
+                            ? BigInt.asUintN(64, tRaw)
+                            : BigInt(tRaw >>> 0)
+                        : null;
+                if (sId !== hubId64 && tId !== hubId64) continue;
+
+                const sAttrs: Record<string, unknown> = {};
+                const tAttrs: Record<string, unknown> = {};
+                if (b.sourceAttributes) {
+                    for (const [col, arr] of Object.entries(b.sourceAttributes)) {
+                        if (arr && i < arr.length) sAttrs[col] = arr[i];
+                    }
+                }
+                if (b.targetAttributes) {
+                    for (const [col, arr] of Object.entries(b.targetAttributes)) {
+                        if (arr && i < arr.length) tAttrs[col] = arr[i];
+                    }
+                }
+                let colorHex: number | undefined;
+                if (b.colorHexes && i < b.colorHexes.length) {
+                    const useOverride = ep ? (ep[i] & EP_BATCH_HAS_COLOR_OVERRIDE) !== 0 : true;
+                    if (useOverride) colorHex = b.colorHexes[i];
+                }
+                let directed: boolean | undefined;
+                if (ep && (ep[i] & EP_BATCH_HAS_DIR_OVERRIDE) !== 0) {
+                    directed = (ep[i] & EP_BATCH_DIR_VALUE) !== 0;
+                }
+                out.push({
+                    ...(sRaw !== undefined ? { sourceRowId: sRaw } : {}),
+                    ...(tRaw !== undefined ? { targetRowId: tRaw } : {}),
+                    source: { x: b.sourceXY[2 * i], y: b.sourceXY[2 * i + 1] },
+                    target: { x: b.targetXY[2 * i], y: b.targetXY[2 * i + 1] },
+                    ...(Object.keys(sAttrs).length > 0 ? { sourceAttributes: sAttrs } : {}),
+                    ...(Object.keys(tAttrs).length > 0 ? { targetAttributes: tAttrs } : {}),
+                    ...(b.weights && i < b.weights.length && Number.isFinite(b.weights[i])
+                        ? { weight: b.weights[i] }
+                        : {}),
+                    ...(b.curvatures && i < b.curvatures.length && Number.isFinite(b.curvatures[i])
+                        ? { curvature: b.curvatures[i] }
+                        : {}),
+                    ...(colorHex !== undefined ? { colorHex } : {}),
+                    ...(directed !== undefined ? { directed } : {}),
+                });
+            }
+            return out;
+        }
+
+        for (let i = 0; i < layer.rawCount && out.length < maxEdges; i++) {
+            const e = layer.specs[i];
+            const sId = parseOptionalRowId64(e.sourceRowId);
+            const tId = parseOptionalRowId64(e.targetRowId);
+            if (sId === hubId64 || tId === hubId64) {
+                out.push(e);
+            }
+        }
+        return out;
     }
 
     public getLiveGpuBytes(): number {

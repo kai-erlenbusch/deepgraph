@@ -474,8 +474,18 @@ export class DatasetSession {
     public setRowIdFilter(
         ids: Iterable<number | bigint | string> | Uint32Array | BigUint64Array | null,
         probeRowIds?: BigUint64Array | null
-    ): Promise<{ masks: Map<string, ArrayBuffer[]>; probeMatches: Uint8Array | null }> {
+    ): Promise<{
+        masks: Map<string, ArrayBuffer[]>;
+        probeMatches: Uint8Array | null;
+        hasEffectiveMask: boolean;
+    }> {
         return this.tileClient.setRowIdFilter(ids, probeRowIds);
+    }
+
+    public setEgoRowIdFilter(
+        egoIds: BigUint64Array | null
+    ): Promise<{ masks: Map<string, ArrayBuffer[]>; hasEffectiveMask: boolean }> {
+        return this.tileClient.setEgoRowIdFilter(egoIds);
     }
 
     public probeRowIdsInFilter(probeRowIds: BigUint64Array): Promise<Uint8Array | null> {

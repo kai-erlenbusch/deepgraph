@@ -1380,3 +1380,142 @@ def test_goldfish_v013_signed_dge1_bool_attrs_csr_collisions_and_deep_or(
             assert w_nr.query_clicked_neighbors() is None
     finally:
         sc_no_rid.close()
+
+
+def test_priority2_ego_focus_mode_hover_vs_click_limits_and_disc_kwargs(
+    tmp_path: Path,
+) -> None:
+    """Verifies Priority 2 Commit 3:
+    1. `point_shape` & `background_color` kwargs merge cleanly into `encoding`.
+    2. `ego_focus_mode='isolate'` auto-raises click neighbor resolution (`max_click_neighbors=2048` default)
+       while keeping `'hover'` capped at `max_ego_neighbors`.
+    3. `max_neighbors_override` works identically across all 4 `DuckDbEdgeResolver` paths (CSR Parquet,
+       `2d_euclidean_knn`, inline-XY DuckDB, and joined DuckDB) for both `resolve_ego_specs` and `query_neighbors_arrow`.
+    """
+    sample = _find_lmsys_sample(tmp_path)
+    n_nodes = 140
+    nodes_tbl = pa.table(
+        {
+            "row_id": pa.array(list(range(n_nodes)), type=pa.uint64()),
+            "x": (np.cos(np.arange(n_nodes, dtype=np.float64) * 0.11) * 20.0).tolist(),
+            "y": (np.sin(np.arange(n_nodes, dtype=np.float64) * 0.11) * 20.0).tolist(),
+            "community": [f"c_{i % 4}" for i in range(n_nodes)],
+        }
+    )
+    nodes_pq = tmp_path / "p2_nodes.parquet"
+    pq.write_table(nodes_tbl, nodes_pq)
+
+    hub_degree = 110
+    raw_edges = pa.table(
+        {
+            "source_row_id": pa.array([0] * hub_degree, type=pa.uint64()),
+            "target_row_id": pa.array(list(range(1, hub_degree + 1)), type=pa.uint64()),
+            "weight": np.linspace(1.0, 0.1, hub_degree),
+        }
+    )
+    csr_pq = build_canonical_edges_parquet(
+        raw_edges,
+        tmp_path / "p2_csr.parquet",
+        nodes=nodes_pq,
+        x_column="x",
+        y_column="y",
+        bidirectional=True,
+    )
+
+    sc = dg.SidecarStore(nodes_pq)
+    try:
+        # 1. Joined DuckDB path
+        joined_res = dg.DuckDbEdgeResolver(
+            raw_edges, nodes_sidecar=sc, x_column="x", y_column="y", max_neighbors=8
+        )
+        try:
+            assert len(joined_res.resolve_ego_specs(0)) == 8
+            assert len(joined_res.resolve_ego_specs(0, max_neighbors_override=95)) == 95
+            assert joined_res.query_neighbors_arrow(0, max_neighbors_override=95).num_rows == 95
+        finally:
+            joined_res.close()
+
+        # 2. Inline-XY DuckDB path
+        inline_tbl = pa.table(
+            {
+                "source_row_id": pa.array([0] * hub_degree, type=pa.uint64()),
+                "target_row_id": pa.array(list(range(1, hub_degree + 1)), type=pa.uint64()),
+                "sx": [20.0] * hub_degree,
+                "sy": [0.0] * hub_degree,
+                "tx": [float(i) for i in range(1, hub_degree + 1)],
+                "ty": [1.0] * hub_degree,
+                "weight": np.linspace(1.0, 0.1, hub_degree),
+            }
+        )
+        inline_res = dg.DuckDbEdgeResolver(inline_tbl, max_neighbors=8)
+        try:
+            assert len(inline_res.resolve_ego_specs(0)) == 8
+            assert len(inline_res.resolve_ego_specs(0, max_neighbors_override=80)) == 80
+            assert inline_res.query_neighbors_arrow(0, max_neighbors_override=80).num_rows == 80
+        finally:
+            inline_res.close()
+
+        # 3. 2D Euclidean kNN path
+        knn_res = dg.DuckDbEdgeResolver(
+            "2d_euclidean_knn", nodes_sidecar=sc, x_column="x", y_column="y", max_neighbors=6
+        )
+        try:
+            assert len(knn_res.resolve_ego_specs(0)) == 6
+            assert len(knn_res.resolve_ego_specs(0, max_neighbors_override=45)) == 45
+            assert knn_res.query_neighbors_arrow(0, max_neighbors_override=45).num_rows == 45
+        finally:
+            knn_res.close()
+    finally:
+        sc.close()
+
+    # 4. Widget RPC hover (`max_ego_neighbors=12`) vs click (`ego_focus_mode='isolate'` -> all 110 neighbors!)
+    with plot(
+        sample,
+        x="x",
+        y="y",
+        point_shape="disc",
+        background_color="#121621",
+        sidecar=nodes_pq,
+        edges=csr_pq,
+        ego_focus_mode="isolate",
+        focus_unselected_opacity=0.14,
+        max_ego_neighbors=12,
+        transport="comm",
+    ) as w:
+        assert w.encoding.get("pointShape") == "disc"
+        assert w.encoding.get("backgroundColor") == "#121621"
+        assert w.ego_focus_mode == "isolate"
+        assert w.focus_unselected_opacity == pytest.approx(0.14)
+
+        sends: list[dict] = []
+        w.send = lambda msg, buffers=None: sends.append(msg)  # type: ignore[method-assign]
+
+        _dispatch_custom_msg(
+            w,
+            {
+                "type": "resolve_edges",
+                "reqId": "hov1",
+                "rowId": 0,
+                "trigger": "hover",
+                "spatialX": 20.0,
+                "spatialY": 0.0,
+            },
+        )
+        assert len(sends[-1]["edges"]) == 12
+
+        _dispatch_custom_msg(
+            w,
+            {
+                "type": "resolve_edges",
+                "reqId": "clk1",
+                "rowId": 0,
+                "trigger": "click",
+                "spatialX": 20.0,
+                "spatialY": 0.0,
+            },
+        )
+        assert len(sends[-1]["edges"]) == hub_degree
+
+        w.clicked_row = {"rowId": 0, "dataX": 20.0, "dataY": 0.0, "spatialX": 20.0, "spatialY": 0.0}
+        nbr_tbl = w.query_clicked_neighbors()
+        assert nbr_tbl is not None and nbr_tbl.num_rows == hub_degree

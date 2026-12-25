@@ -932,7 +932,13 @@ class DuckDbEdgeResolver:
         if self.bidirectional:
             self._con.execute("CREATE INDEX idx_dg_edges_dst ON _dg_edges (dst_id)")
 
-    def _read_csr_matching_table_locked(self, rid: int) -> pa.Table | None:
+    def _read_csr_matching_table_locked(
+        self,
+        rid: int,
+        *,
+        limit: int | None = None,
+    ) -> pa.Table | None:
+        eff_limit = max(1, int(limit)) if limit is not None else self.max_neighbors
         if self._id_sql_type == "UBIGINT":
             if rid < 0 or rid > 0xFFFFFFFFFFFFFFFF:
                 return None
@@ -957,8 +963,8 @@ class DuckDbEdgeResolver:
                     sort_keys=[("weight", "descending"), ("dst_id", "ascending")],
                 )
                 filtered = filtered.take(sort_idx)
-            if filtered.num_rows > self.max_neighbors:
-                filtered = filtered.slice(0, self.max_neighbors)
+            if filtered.num_rows > eff_limit:
+                filtered = filtered.slice(0, eff_limit)
             return filtered
 
         if self._csr_duck_fallback_expr is not None:
@@ -970,7 +976,7 @@ class DuckDbEdgeResolver:
             sql = (
                 f"SELECT {cols_sql} FROM {self._csr_duck_fallback_expr} "
                 f"WHERE src_id = {ph} "
-                f"ORDER BY weight DESC, dst_id ASC LIMIT {self.max_neighbors}"
+                f"ORDER BY weight DESC, dst_id ASC LIMIT {eff_limit}"
             )
             tbl = _to_arrow_table(self._con.sql(sql, params=[bound_id]))
             return tbl if tbl.num_rows > 0 else None
@@ -983,6 +989,7 @@ class DuckDbEdgeResolver:
         *,
         data_x: float | None = None,
         data_y: float | None = None,
+        limit: int | None = None,
     ) -> tuple[float, float, dict[str, Any], list[tuple[Any, ...]], float] | None:
         bound_id = self._bind_id_param(rid)
         if bound_id is None:
@@ -1014,7 +1021,7 @@ class DuckDbEdgeResolver:
         if not (math.isfinite(qx) and math.isfinite(qy)):
             return None
 
-        k = self.max_neighbors
+        k = max(1, int(limit)) if limit is not None else self.max_neighbors
         box_sql = (
             f"SELECT node_id, nx, ny, "
             f"(nx - ?) * (nx - ?) + (ny - ?) * (ny - ?) AS d2{attr_sel} "
@@ -1072,6 +1079,7 @@ class DuckDbEdgeResolver:
         *,
         data_x: float | None = None,
         data_y: float | None = None,
+        max_neighbors_override: int | None = None,
     ) -> list[dict[str, Any]]:
         if isinstance(row_id, bool):
             return []
@@ -1079,6 +1087,11 @@ class DuckDbEdgeResolver:
             rid = int(row_id)
         except (TypeError, ValueError, OverflowError):
             return []
+        eff_limit = (
+            max(1, int(max_neighbors_override))
+            if max_neighbors_override is not None
+            else self.max_neighbors
+        )
 
         def _compact_ego_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
             return {
@@ -1088,7 +1101,7 @@ class DuckDbEdgeResolver:
         # Fast Path 0: Out-of-core Canonical CSR Parquet (`ParquetFile.read_row_groups`)
         if self._csr_pq_file is not None or self._csr_duck_fallback_expr is not None:
             with self._lock:
-                csr_tbl = self._read_csr_matching_table_locked(rid)
+                csr_tbl = self._read_csr_matching_table_locked(rid, limit=eff_limit)
             if csr_tbl is None or csr_tbl.num_rows == 0:
                 return []
 
@@ -1143,7 +1156,9 @@ class DuckDbEdgeResolver:
 
         if self._is_spatial_knn:
             with self._lock:
-                res = self._query_spatial_knn_locked(rid, data_x=data_x, data_y=data_y)
+                res = self._query_spatial_knn_locked(
+                    rid, data_x=data_x, data_y=data_y, limit=eff_limit
+                )
             if res is None:
                 return []
             qx, qy, src_attrs, cand, _ = res
@@ -1209,7 +1224,7 @@ class DuckDbEdgeResolver:
                 if not self.bidirectional:
                     sql = (
                         f"SELECT src_id, dst_id, weight, sx, sy, tx, ty{color_fwd}{fwd_attrs} "
-                        f"FROM _dg_edges WHERE src_id = {ph} ORDER BY weight DESC LIMIT {self.max_neighbors}"
+                        f"FROM _dg_edges WHERE src_id = {ph} ORDER BY weight DESC LIMIT {eff_limit}"
                     )
                     params = [bound_id]
                 else:
@@ -1219,7 +1234,7 @@ class DuckDbEdgeResolver:
                         f"  UNION ALL "
                         f"  SELECT dst_id AS src_id, src_id AS dst_id, weight, tx AS sx, ty AS sy, sx AS tx, sy AS ty{color_fwd}{rev_attrs} "
                         f"  FROM _dg_edges WHERE dst_id = {ph} AND src_id <> {ph}"
-                        f") ORDER BY weight DESC LIMIT {self.max_neighbors}"
+                        f") ORDER BY weight DESC LIMIT {eff_limit}"
                     )
                     params = [bound_id, bound_id, bound_id]
             elif self._has_node_table and self._node_attr_cols:
@@ -1242,14 +1257,14 @@ class DuckDbEdgeResolver:
                     f"FROM ({ego_sub}) e "
                     f"LEFT JOIN _dg_nodes s ON s.node_id = e.src_id "
                     f"LEFT JOIN _dg_nodes t ON t.node_id = e.dst_id "
-                    f"ORDER BY e.weight DESC LIMIT {self.max_neighbors}"
+                    f"ORDER BY e.weight DESC LIMIT {eff_limit}"
                 )
             else:
                 attr_names = []
                 if not self.bidirectional:
                     sql = (
                         f"SELECT src_id, dst_id, weight, sx, sy, tx, ty{color_fwd} "
-                        f"FROM _dg_edges WHERE src_id = {ph} ORDER BY weight DESC LIMIT {self.max_neighbors}"
+                        f"FROM _dg_edges WHERE src_id = {ph} ORDER BY weight DESC LIMIT {eff_limit}"
                     )
                     params = [bound_id]
                 else:
@@ -1259,7 +1274,7 @@ class DuckDbEdgeResolver:
                         f"  UNION ALL "
                         f"  SELECT dst_id AS src_id, src_id AS dst_id, weight, tx AS sx, ty AS sy, sx AS tx, sy AS ty{color_fwd} "
                         f"  FROM _dg_edges WHERE dst_id = {ph} AND src_id <> {ph}"
-                        f") ORDER BY weight DESC LIMIT {self.max_neighbors}"
+                        f") ORDER BY weight DESC LIMIT {eff_limit}"
                     )
                     params = [bound_id, bound_id, bound_id]
 
@@ -1322,7 +1337,7 @@ class DuckDbEdgeResolver:
             f"FROM ({ego_rel}) e "
             f"JOIN _dg_nodes s ON s.node_id = e.src_id "
             f"JOIN _dg_nodes t ON t.node_id = e.dst_id "
-            f"ORDER BY e.weight DESC LIMIT {self.max_neighbors}"
+            f"ORDER BY e.weight DESC LIMIT {eff_limit}"
         )
 
         with self._lock:
@@ -1446,8 +1461,14 @@ class DuckDbEdgeResolver:
         *,
         data_x: float | None = None,
         data_y: float | None = None,
+        max_neighbors_override: int | None = None,
     ) -> pa.Table:
         """Returns a PyArrow Table of 1-hop neighbors + node attributes for live Marimo table verification."""
+        eff_limit = (
+            max(1, int(max_neighbors_override))
+            if max_neighbors_override is not None
+            else self.max_neighbors
+        )
         id_pa_type = pa.uint64() if self._id_sql_type == "UBIGINT" else pa.int64()
         if isinstance(row_id, bool):
             bound_id = None
@@ -1469,7 +1490,7 @@ class DuckDbEdgeResolver:
                     }
                 )
             with self._lock:
-                csr_tbl = self._read_csr_matching_table_locked(rid)
+                csr_tbl = self._read_csr_matching_table_locked(rid, limit=eff_limit)
             if csr_tbl is None or csr_tbl.num_rows == 0:
                 return pa.table(
                     {
@@ -1500,7 +1521,9 @@ class DuckDbEdgeResolver:
                 else ""
             )
             with self._lock:
-                res = self._query_spatial_knn_locked(rid, data_x=data_x, data_y=data_y)
+                res = self._query_spatial_knn_locked(
+                    rid, data_x=data_x, data_y=data_y, limit=eff_limit
+                )
                 if res is None or not res[3]:
                     return pa.table(
                         {
@@ -1528,7 +1551,7 @@ class DuckDbEdgeResolver:
                     f"  FROM _dg_nodes "
                     f"  WHERE nx BETWEEN ? AND ? AND ny BETWEEN ? AND ? "
                     f"  AND node_id <> {ph} AND isfinite(nx) AND isfinite(ny) "
-                    f"  ORDER BY d2 ASC, node_id ASC LIMIT {self.max_neighbors}"
+                    f"  ORDER BY d2 ASC, node_id ASC LIMIT {eff_limit}"
                     f") sub"
                 )
                 return _to_arrow_table(
@@ -1574,7 +1597,7 @@ class DuckDbEdgeResolver:
                 if not self.bidirectional:
                     sql = (
                         f"SELECT src_id AS source_row_id, dst_id AS target_row_id, weight, tx AS target_x, ty AS target_y{fwd_dst} "
-                        f"FROM _dg_edges WHERE src_id = {ph} ORDER BY weight DESC LIMIT {self.max_neighbors}"
+                        f"FROM _dg_edges WHERE src_id = {ph} ORDER BY weight DESC LIMIT {eff_limit}"
                     )
                     params = [bound_id]
                 else:
@@ -1584,7 +1607,7 @@ class DuckDbEdgeResolver:
                         f"  UNION ALL "
                         f"  SELECT dst_id AS src_id, src_id AS dst_id, weight, sx AS tx, sy AS ty{rev_dst} "
                         f"  FROM _dg_edges WHERE dst_id = {ph} AND src_id <> {ph}"
-                        f") ORDER BY weight DESC LIMIT {self.max_neighbors}"
+                        f") ORDER BY weight DESC LIMIT {eff_limit}"
                     )
                     params = [bound_id, bound_id, bound_id]
             elif self._has_node_table and self._node_attr_cols:
@@ -1607,13 +1630,13 @@ class DuckDbEdgeResolver:
                     f"e.tx AS target_x, e.ty AS target_y{extra_dst} "
                     f"FROM ({ego_rel}) e "
                     f"LEFT JOIN _dg_nodes t ON t.node_id = e.dst_id "
-                    f"ORDER BY e.weight DESC LIMIT {self.max_neighbors}"
+                    f"ORDER BY e.weight DESC LIMIT {eff_limit}"
                 )
             else:
                 if not self.bidirectional:
                     sql = (
                         f"SELECT src_id AS source_row_id, dst_id AS target_row_id, weight, tx AS target_x, ty AS target_y "
-                        f"FROM _dg_edges WHERE src_id = {ph} ORDER BY weight DESC LIMIT {self.max_neighbors}"
+                        f"FROM _dg_edges WHERE src_id = {ph} ORDER BY weight DESC LIMIT {eff_limit}"
                     )
                     params = [bound_id]
                 else:
@@ -1623,7 +1646,7 @@ class DuckDbEdgeResolver:
                         f"  UNION ALL "
                         f"  SELECT dst_id AS src_id, src_id AS dst_id, weight, sx AS tx, sy AS ty "
                         f"  FROM _dg_edges WHERE dst_id = {ph} AND src_id <> {ph}"
-                        f") ORDER BY weight DESC LIMIT {self.max_neighbors}"
+                        f") ORDER BY weight DESC LIMIT {eff_limit}"
                     )
                     params = [bound_id, bound_id, bound_id]
             with self._lock:
@@ -1652,7 +1675,7 @@ class DuckDbEdgeResolver:
                         f"ROUND(e.weight, 4) AS weight, t.nx AS target_x, t.ny AS target_y{extra_dst} "
                         f"FROM ({ego_rel}) e "
                         f"JOIN _dg_nodes t ON t.node_id = e.dst_id "
-                        f"ORDER BY e.weight DESC LIMIT {self.max_neighbors}",
+                        f"ORDER BY e.weight DESC LIMIT {eff_limit}",
                         params=params,
                     )
                 )

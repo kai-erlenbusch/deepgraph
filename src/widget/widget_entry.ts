@@ -8,6 +8,7 @@ import {
     type DeepgraphPlot,
     type EdgeSpec,
     type EdgeStyleOptions,
+    type EgoFocusMode,
     type InteractionMode,
     type PointHitEvent,
     type PointSelectEvent,
@@ -171,7 +172,27 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     rootWrap.style.position = 'relative';
     rootWrap.style.width = String(model.get('width') || '100%');
     rootWrap.style.height = `${Number(model.get('height') || 560)}px`;
-    rootWrap.style.background = '#111111';
+    const syncContainerBackground = () => {
+        const snap = plot?.getViewState();
+        if (snap) {
+            rootWrap.style.background =
+                snap.backgroundColor ?? (snap.lightBackground ? '#f9f9fb' : '#111111');
+            return;
+        }
+        const vo = model.get('view_options') as ViewOptionsPatch | undefined;
+        const enc = model.get('encoding') as DeepgraphEncoding | undefined;
+        const rawBg = vo?.backgroundColor !== undefined ? vo.backgroundColor : enc?.backgroundColor;
+        if (typeof rawBg === 'string' && rawBg.trim()) {
+            rootWrap.style.background = rawBg.trim();
+        } else if (typeof rawBg === 'number' && Number.isFinite(rawBg)) {
+            rootWrap.style.background =
+                '#' + (Math.max(0, Math.min(0xffffff, Math.trunc(rawBg))) >>> 0).toString(16).padStart(6, '0');
+        } else {
+            const isLight = Boolean(vo?.lightBackground ?? enc?.lightBackground);
+            rootWrap.style.background = isLight ? '#f9f9fb' : '#111111';
+        }
+    };
+    syncContainerBackground();
     rootWrap.style.borderRadius = '8px';
     rootWrap.style.overflow = 'hidden';
     rootWrap.style.userSelect = 'none';
@@ -666,6 +687,10 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     const initEdgeStyle = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
     const initPinnedEdgeStyle =
         (model.get('pinned_edge_style') as EdgeStyleOptions | undefined) || undefined;
+    const initEgoFocusMode: EgoFocusMode =
+        model.get('ego_focus_mode') === 'isolate' ? 'isolate' : 'arcs';
+    const rawFocusOp = Number(model.get('focus_unselected_opacity'));
+    const initFocusUnselectedOpacity = Number.isFinite(rawFocusOp) ? rawFocusOp : 0.12;
     const powerPref: 'high-performance' | 'low-power' =
         model.get('power_preference') === 'low-power' ? 'low-power' : 'high-performance';
 
@@ -693,6 +718,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
             ...(initPinnedEdgeStyle && Object.keys(initPinnedEdgeStyle).length > 0
                 ? { pinnedEdgeStyle: initPinnedEdgeStyle }
                 : {}),
+            egoFocusMode: initEgoFocusMode,
+            focusUnselectedOpacity: initFocusUnselectedOpacity,
             resolveEdgesOnHover: model.get('resolve_edges_on_hover') !== false,
             resolveRowAttributes: async (rowId, retained, rowIdBigInt, signal) => {
                 if (!model.get('has_sidecar')) return retained;
@@ -777,6 +804,7 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     if (initViewOpts && Object.keys(initViewOpts).length > 0) {
         plot.setViewOptions(initViewOpts);
     }
+    syncContainerBackground();
     if (initialSource) {
         plot.fitView();
     }
@@ -865,10 +893,12 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     const onEncodingChange = () => {
         const enc = model.get('encoding') as DeepgraphEncoding | undefined;
         if (enc && plot) plot.setEncoding(enc);
+        syncContainerBackground();
     };
     const onViewOptionsChange = () => {
         const vo = model.get('view_options') as ViewOptionsPatch | undefined;
         if (vo && plot) plot.setViewOptions(vo);
+        syncContainerBackground();
     };
     const onModeChange = () => {
         if (suppressModeSync || !plot) return;
@@ -900,6 +930,15 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         if (!plot) return;
         const style = model.get('pinned_edge_style') as EdgeStyleOptions | undefined;
         if (style) plot.setPinnedEdgeStyle(style);
+    };
+    const onEgoFocusChange = () => {
+        if (!plot) return;
+        const mode: EgoFocusMode =
+            model.get('ego_focus_mode') === 'isolate' ? 'isolate' : 'arcs';
+        const op = Number(model.get('focus_unselected_opacity'));
+        plot.setEgoFocusMode(mode, {
+            ...(Number.isFinite(op) ? { focusUnselectedOpacity: op } : {}),
+        });
     };
     let archiveChangeSeq = 0;
     const onArchiveChange = async () => {
@@ -938,6 +977,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     model.on('change:static_edges', onStaticEdgesChange);
     model.on('change:edge_style', onEdgeStyleChange);
     model.on('change:pinned_edge_style', onPinnedEdgeStyleChange);
+    model.on('change:ego_focus_mode', onEgoFocusChange);
+    model.on('change:focus_unselected_opacity', onEgoFocusChange);
     model.on('change:archive_key', onArchiveChange);
     model.on('change:height', onHeightChange);
     model.on('change:show_toolbar', onToolbarVisChange);
@@ -956,6 +997,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         model.off('change:static_edges', onStaticEdgesChange);
         model.off('change:edge_style', onEdgeStyleChange);
         model.off('change:pinned_edge_style', onPinnedEdgeStyleChange);
+        model.off('change:ego_focus_mode', onEgoFocusChange);
+        model.off('change:focus_unselected_opacity', onEgoFocusChange);
         model.off('change:archive_key', onArchiveChange);
         model.off('change:height', onHeightChange);
         model.off('change:show_toolbar', onToolbarVisChange);
