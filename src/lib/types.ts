@@ -216,9 +216,9 @@ export interface EdgeStyleOptions {
     weightDomain?: [number, number];
     /** Signed normal bow ratio relative to chord length (`0.18` default; `0` = straight segments). */
     curvature?: number;
-    /** Base edge opacity (`0.68` default). */
+    /** Base edge opacity (`0.40` default for static edges, `0.80` for hover arcs, `0.86` for click-pinned arcs). */
     opacity?: number;
-    /** Default `0xRRGGBB` edge tint when `EdgeSpec.colorHex` is omitted (`0x7dd3fc` cyan-sky default). */
+    /** Default `0xRRGGBB` edge tint when `EdgeSpec.colorHex` is omitted (`0x8a94a6` slate-grey default for static edges, `0x7dd3fc` for hover arcs, `0xfbbf24` for pinned arcs). */
     colorHex?: number;
     /** Taper alpha & brightness from source -> target (`true` default). */
     directed?: boolean;
@@ -240,6 +240,14 @@ export interface EdgeStyleOptions {
      * - `'gradient'`: smoothly interpolates RGB along the ribbon from source endpoint color to target endpoint color (`48 B` stride preserved).
      */
     colorMode?: EdgeColorMode;
+    /**
+     * Optional screen-space CSS-pixel length fade `[nearCssPx, farCssPx]` for static background edges (`null` / off by default).
+     * Static edges with chord length `<= nearCssPx` keep `100%` of their opacity and fade smoothly to `lengthFadeMinAlpha`
+     * (`0.15` default) at `>= farCssPx`. Never applied to hovered or click-pinned ego-network arcs.
+     */
+    lengthFade?: [number, number] | null;
+    /** Minimum opacity multiplier (`0..1`, `0.15` default) at `>= lengthFade[1]` CSS pixels when `lengthFade` is enabled. */
+    lengthFadeMinAlpha?: number;
 }
 
 /** Async or synchronous 1-hop ego-network / kNN edge resolver invoked on point hover or click. */

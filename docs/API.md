@@ -101,9 +101,11 @@ interface DeepgraphOptions {
   filter?: DeepgraphFilter | null;
   /** Initial static curved quadratic Bézier graph/kNN arcs (`<= 100,000` `EdgeSpec[]` or `ColumnarEdgeBatch`). */
   edges?: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch;
-  /** Initial visual styling for static and hover ego-network arcs (`width`, `curvature`, `opacity`, `colorHex`, `directed`, `animatePulse`, `filterMode`, `layer`, `colorMode`). */
+  /** Initial visual styling for static `EdgeOverlay` arcs (`slot 0`, defaults: `colorHex: 0x8a94a6`, `opacity: 0.40`, `lengthFade: null`). */
   edgeStyle?: EdgeStyleOptions;
-  /** Optional distinct visual styling for click-pinned ego-network arcs (`slot 1`). */
+  /** Optional distinct visual styling for hover-preview ego-network arcs (`slot 2`, defaults: `colorHex: 0x7dd3fc`, `opacity: 0.80`). */
+  hoverEdgeStyle?: EdgeStyleOptions;
+  /** Optional distinct visual styling for click-pinned ego-network arcs (`slot 1`, defaults: `colorHex: 0xfbbf24`, `opacity: 0.86`). */
   pinnedEdgeStyle?: EdgeStyleOptions;
   /** Click behavior for 1-hop ego neighborhoods (`'arcs'` overlay default, or `'isolate'` to ghost unconnected nodes & static links). */
   egoFocusMode?: 'arcs' | 'isolate';
@@ -197,6 +199,8 @@ interface DeepgraphEncoding {
   aggregation?: AggregationStrategy;
   /** Point glyph profile in `'points'` mode: `'soft'` radial density kernel (`'soft'` default) or `'disc'` flat-opaque 1px SDF circular node (`<= 20 CSS px`). */
   pointShape?: 'soft' | 'disc';
+  /** Painted-pixel area ceiling per frame (`12_000_000` default) for `pointShape: 'disc'` in `'points'` mode (`null` or `<= 0` disables). */
+  maxDiscPixels?: number | null;
   /** Explicit 24-bit canvas background color (`0xRRGGBB` or `'#RRGGBB'`, e.g. `'#121621'` slate dark or `'#f8f9fb'` paper light; auto-derives `lightBackground` contrast). */
   backgroundColor?: number | string | null;
   /** Switch canvas background + blending to high-contrast light mode (`false` default). */
@@ -211,6 +215,50 @@ interface DeepgraphEncoding {
   pointOpacity?: 'auto' | number;
   /** Tone-mapping exposure multiplier, or `'auto'` (`'auto'` default). */
   exposure?: 'auto' | number;
+}
+```
+
+### Graph Edges & Screen-Space Pill Labels (`EdgeStyleOptions`, `LabelSpec`, `LabelStyleOptions`)
+
+```ts
+interface EdgeStyleOptions {
+  width?: number | [number, number];
+  weightDomain?: [number, number];
+  curvature?: number;
+  /** Base opacity (`0.40` default for static edges, `0.80` for hover arcs, `0.86` for click-pinned arcs). */
+  opacity?: number;
+  /** Default `0xRRGGBB` tint (`0x8a94a6` slate-grey default for static edges, `0x7dd3fc` for hover arcs, `0xfbbf24` for pinned arcs). */
+  colorHex?: number;
+  directed?: boolean;
+  animatePulse?: boolean;
+  filterMode?: 'auto' | 'both' | 'either' | 'ignore';
+  layer?: 'auto' | 'below' | 'above';
+  colorMode?: 'uniform' | 'source' | 'target' | 'gradient';
+  /** Opt-in screen-space CSS-pixel length fade `[nearCssPx, farCssPx]` for static background edges (`null` / off by default; never fades hover or click-pinned ego arcs). */
+  lengthFade?: [number, number] | null;
+  /** Minimum opacity multiplier (`0..1`, `0.15` default) at `>= lengthFade[1]` CSS pixels. */
+  lengthFadeMinAlpha?: number;
+}
+
+interface LabelSpec {
+  id?: number | bigint | string;
+  text: string;
+  x: number;
+  y: number;
+  attributes?: Record<string, unknown>;
+  priority?: number;
+  colorHex?: number;
+  kind?: 'cluster' | 'node';
+  zoomRange?: [number, number];
+}
+
+interface LabelStyleOptions {
+  maxVisible?: number;
+  collisionPaddingPx?: number;
+  fontSizePx?: number;
+  autoFocusLabels?: boolean;
+  labelField?: string | null;
+  maxFocusNeighbors?: number;
 }
 ```
 
@@ -238,11 +286,11 @@ interface DeepgraphEncoding {
 | **`setFilteredRowIds`** | `setFilteredRowIds(ids: Iterable<number \| bigint \| string> \| Uint32Array \| BigUint64Array \| null): Promise<void>` | Compiles per-slot `32 KiB` (`262,144`-bit, `vec4<u32>`-aligned) `@binding(11)` visibility bitmasks in Web Workers (`0` main-thread $O(N)$ loops; lazily allocated and `.destroy()`ed when cleared). |
 | **`clearSelection`** | `clearSelection(): void` | Clears any active interactive `rect`/`lasso` selection, selected/neighbor point rings, and click-pinned + hover ego-graph arcs. |
 | **`getSelectedRowIds`** | `getSelectedRowIds(maxCount?: number): Promise<{ rowIds: number[]; rowIdsBigInt: bigint[]; totalMatched: number; truncated: boolean }>` | Queries loaded visible spatial tiles in Web Workers (intersected with any active `setFilteredRowIds` bitmask, capped to `maxCount` / `options.maxSelectedRowIds` without main-thread `Set<bigint>` allocation) for `row_id`s matching the active spatial brush/lasso or clicked point. On non-spatial chart axes (or to query all `N` rows including unloaded deep tiles), evaluate `PointSelectEvent.clause` in DuckDB/Mosaic. |
-| **`setEdges` / `setEdgeStyle` / `setPinnedEdgeStyle`** | `setEdges(edges: ReadonlyArray<EdgeSpec> \| ColumnarEdgeBatch, style?: EdgeStyleOptions): void` | Renders up to `100,000` anti-aliased curved quadratic Bézier arcs per layer across 3 independent dynamic-uniform slots (`static`, `pinnedEgo`, `hoverEgo` — `3 × 256 B = 768 B`) using 34-vertex `triangle-strip` ribbons (`0` storage buffers, `layer: 'auto' \| 'below' \| 'above'` zero-extra-texture node layering, `colorMode: 'uniform' \| 'source' \| 'target' \| 'gradient'` `48 B`-stride endpoint color interpolation, `@binding(1)` 180 FPS brush/lasso cross-filtering, and up to `2,048` 1-hop neighbor click-to-hop targets). |
+| **`setEdges` / `setEdgeStyle` / `setHoverEdgeStyle` / `setPinnedEdgeStyle`** | `setEdges(edges: ReadonlyArray<EdgeSpec> \| ColumnarEdgeBatch, style?: EdgeStyleOptions): void` | Renders up to `100,000` anti-aliased curved quadratic Bézier arcs per layer across 3 independent dynamic-uniform slots (`static`, `pinnedEgo`, `hoverEgo` — `3 × 256 B = 768 B`) using 34-vertex `triangle-strip` ribbons (`0` storage buffers, `layer: 'auto' \| 'below' \| 'above'` zero-extra-texture node layering, `colorMode: 'uniform' \| 'source' \| 'target' \| 'gradient'` `48 B`-stride endpoint color interpolation, opt-in static `lengthFade`, `@binding(1)` 180 FPS brush/lasso cross-filtering, and up to `2,048` 1-hop neighbor click-to-hop targets). |
 | **`setEgoFocusMode`** | `setEgoFocusMode(mode: 'arcs' \| 'isolate', opts?: { focusUnselectedOpacity?: number }): void` | Switches 1-hop click focus between `'arcs'` overlay and `'isolate'` subgraph isolation (retaining dual worker `userFilter` + `egoFilter` slots with `O(1)` uniform static-edge dimming, two-tier `+2048u` single-click focus hopping, and two-band contrast halo rings). |
-| **`setLabels` / `setLabelStyle`** | `setLabels(labels: ReadonlyArray<LabelSpec> \| null, style?: LabelStyleOptions): void` | Updates the zero-mutation `0×0`-anchored screen-space pill `LabelOverlay` inside `container` (`0` mutations to `container.style`, pre-clamped greedy AABB collision culling with `0` pairwise overlaps, off-screen frustum rejection, 2-second chart transition interpolation, and automatic `labelField` click-focus callouts). |
+| **`setLabels` / `setLabelStyle`** | `setLabels(labels: ReadonlyArray<LabelSpec> \| null, style?: LabelStyleOptions): void` | Updates the zero-mutation `0×0`-anchored screen-space pill `LabelOverlay` inside `container` (`0` mutations to `container.style`, pre-clamped greedy AABB collision culling with `0` pairwise overlaps, active filter & `row_id` membership evaluation, off-screen frustum rejection, 2-second chart transition interpolation, and automatic `labelField` click-focus callouts). |
 | **`on` / `off`** | `on(event, handler): () => void` / `off(event, handler): void` | Subscribes or unsubscribes from typed events (`click`, `hover`, `select`, `brush`, `telemetry`, `load`, `error`). `on(...)` returns an unsubscribe function. |
-| **`destroy`** | `destroy(): void` | Cancels any in-flight `load()`, terminates Web Workers, destroys all `TileGpuStore`, `ComputeRasterizer`, `FilterGpuResources`, `PickingLayer`, `EdgeOverlay`, `SelectionOverlay`, and `HighlightOverlay` `GPUBuffer`s, unconfigures the WebGPU swapchain context, calls `device.destroy()`, removes `ResizeObserver` & pointer/wheel listeners, and removes `<canvas>` from `container`. |
+| **`destroy`** | `destroy(): void` | Cancels any in-flight `load()`, terminates Web Workers, destroys all `TileGpuStore`, `ComputeRasterizer`, `FilterGpuResources`, `PickingLayer`, `EdgeOverlay`, `SelectionOverlay`, and `HighlightOverlay` `GPUBuffer`s, unconfigures the WebGPU swapchain context, calls `device.destroy()`, removes `ResizeObserver` & pointer/wheel listeners, and removes `<canvas>` and `.dg-label-anchor` (`LabelOverlay`) from `container`. |
 
 ---
 
@@ -336,7 +384,7 @@ const skySurveyPreset: DeepgraphPreset = {
 | `npm run verify:types` | Runs external consumer `tsc --noEmit` under both `"moduleResolution": "bundler"` and `"moduleResolution": "nodenext"` (`allowImportingTsExtensions` disabled, `skipLibCheck: false`, `types: []`, testing `"."`, `"./standalone"`, and `"./mosaic"` without requiring `@uwdata/mosaic-*` installed) **plus** a real `vite build` consumer application. |
 | `npm run test:unit` | Runs fast Node.js (`node:test`) unit tests covering `@uwdata/flechette` worker IPC codecs (`Utf8View`, `Decimal128`, `Timestamp`, `Date32`, `Float16`, `Dictionary`, `BigInt > 2^53-1`, `1D RTO` `colOrigins`, Zstd bomb rejection), `ViewState`, Ramer–Douglas–Peucker lasso simplification, `32 KiB` `u32`/`u64` bitmask slicing, and `DeepgraphMosaicClient` Path A/Path B + division-free DuckDB SQL. |
 | `npm run build:demo` | Builds the standalone interactive `lil-gui` demo application into `dist-demo/` (`copyPublicDir: false`). |
-| `npm run test:e2e` | Runs the 8 fast Playwright WebGPU specs (`library-embed`, `phase8b-hdr-density`, `picking-layer`, `brush-mosaic`, `ego-edges`, `marimo-anywidget`, `idle-redraw`, `reference-images`) on Intel iGPU against `< 5 MiB` sample archives in sibling `../arrowtiles/samples/`. |
+| `npm run test:e2e` | Runs the 9 fast Playwright WebGPU specs (`library-embed`, `phase8b-hdr-density`, `picking-layer`, `brush-mosaic`, `ego-edges`, `network-aesthetics`, `marimo-anywidget`, `idle-redraw`, `reference-images`) on Intel iGPU against `< 5 MiB` sample archives in sibling `../arrowtiles/samples/`. |
 | `npm run test:e2e:heavy` | Runs the 5-gate VRAM & LRU lifecycle stress suite (`gpu-vram-lifecycle.spec.ts`) against local `public/gaia_full.arrowtiles` (or `DEEPGRAPH_GAIA_FILE`) and `../arrowtiles/samples/lmsys_d7_proportional_25k.arrowtiles`. |
 
 ### Bundled vs. Externalized Dependencies & Zero-Config Worker / WASM Loading

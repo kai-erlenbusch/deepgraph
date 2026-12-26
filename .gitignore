@@ -11,8 +11,6 @@ data/
 *.arrowtiles
 *.pmtiles
 *.parquet
-!python/examples/data/
-!python/examples/data/arxiv_coauthorship.parquet
 *.feather
 public/*.arrowtiles
 public/*.pmtiles

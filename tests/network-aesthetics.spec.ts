@@ -3707,4 +3707,301 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
         expect(pageErrors).toEqual([]);
         expect(consoleErrors).toEqual([]);
     });
+
+    test('Commit 8: calmer default static-edge styling (0x8a94a6 / 0.40) and opt-in screen-space lengthFade fade long static links without fading ego arcs', async ({
+        page,
+    }) => {
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+
+        await page.setViewportSize({ width: 960, height: 640 });
+        await page.route('**/__commit8_length_fade.html', (route) =>
+            route.fulfill({
+                status: 200,
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><html><body style="margin:0;background:#121621">
+                    <div id="stage" style="width:960px;height:640px;"></div>
+                </body></html>`,
+            })
+        );
+        await page.goto('/__commit8_length_fade.html');
+
+        const rows: SyntheticFixtureRow[] = [
+            { id: 1n, x: -75, y: 40, catIdx: 0, deg: 10, epochVal: 1, name: 'LongL' },
+            { id: 2n, x: 75, y: 40, catIdx: 0, deg: 10, epochVal: 2, name: 'LongR' },
+            { id: 3n, x: -5, y: -40, catIdx: 0, deg: 10, epochVal: 3, name: 'ShortL' },
+            { id: 4n, x: 5, y: -40, catIdx: 0, deg: 10, epochVal: 4, name: 'ShortR' },
+        ];
+        const b64 = buildSingleTileArchiveB64(rows, ['g0']);
+
+        const result = await page.evaluate(
+            async ({ pref, b64Data }) => {
+                const { installGpuStatsInstrumentation, getGpuStats } = await import(
+                    '/tests/helpers/gpuStats.ts'
+                );
+                installGpuStatsInstrumentation();
+                const { Deepgraph } = await import('/src/index.ts');
+                const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+                const { projectDataToWorld64 } = await import('/src/core/FilterGpuResources.ts');
+
+                const bin = atob(b64Data);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const source = {
+                    key: 'commit8-length-fade',
+                    async getBytes(offset: number, length: number) {
+                        const s = Math.max(0, Math.min(bytes.byteLength, offset));
+                        const e = Math.max(s, Math.min(bytes.byteLength, s + length));
+                        return { data: bytes.slice(s, e).buffer };
+                    },
+                };
+
+                const stage = document.getElementById('stage')!;
+                const plot = await Deepgraph.create(stage, {
+                    url: source,
+                    powerPreference: pref,
+                    egoFocusMode: 'arcs',
+                    encoding: {
+                        color: { field: 'group_cat' },
+                        size: { field: 'deg', domain: [0, 20], range: [3.0, 3.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#121621',
+                    },
+                    resolveEdges: async (hit) => {
+                        if (hit.rowId === 1) {
+                            return [
+                                {
+                                    sourceRowId: 1,
+                                    targetRowId: 2,
+                                    source: { x: -75, y: 40 },
+                                    target: { x: 75, y: 40 },
+                                    curvature: 0.0,
+                                },
+                            ];
+                        }
+                        return [];
+                    },
+                });
+                const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+                const eo: any = diag.edgeOverlay;
+
+                const defaults = {
+                    staticColor: eo.staticStyle.colorHex,
+                    staticOpacity: eo.staticStyle.opacity,
+                    staticLengthFade: eo.staticStyle.lengthFade,
+                    hoverColor: eo.hoverStyle.colorHex,
+                    hoverOpacity: eo.hoverStyle.opacity,
+                    pinnedColor: eo.pinnedStyle.colorHex,
+                    pinnedOpacity: eo.pinnedStyle.opacity,
+                };
+
+                const waitFrames = async () => {
+                    const dev: GPUDevice = (plot as any).device;
+                    await dev.queue.onSubmittedWorkDone();
+                    await new Promise((r) =>
+                        requestAnimationFrame(() => requestAnimationFrame(r))
+                    );
+                    await dev.queue.onSubmittedWorkDone();
+                };
+
+                const dl = performance.now() + 5000;
+                while (performance.now() < dl) {
+                    const tm = diag.getTileManager();
+                    const shown = diag.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0
+                    );
+                    if (
+                        shown.length > 0 &&
+                        shown.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+                        tm.loadingTiles.size === 0
+                    ) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+
+                // Draw one long (~446 CSS px) horizontal edge at y=+40 and one short (~30 CSS px) horizontal edge at y=-40
+                plot.setEdges(
+                    [
+                        {
+                            sourceRowId: 1,
+                            targetRowId: 2,
+                            source: { x: -75, y: 40 },
+                            target: { x: 75, y: 40 },
+                            curvature: 0.0,
+                        },
+                        {
+                            sourceRowId: 3,
+                            targetRowId: 4,
+                            source: { x: -5, y: -40 },
+                            target: { x: 5, y: -40 },
+                            curvature: 0.0,
+                        },
+                    ],
+                    {
+                        width: 5.0,
+                        curvature: 0.0,
+                        opacity: 0.85,
+                        colorHex: 0xffffff,
+                        directed: false,
+                        lengthFade: null,
+                    }
+                );
+                await waitFrames();
+
+                const canvas = stage.querySelector('canvas')!;
+                const { current } = (plot as any).buildProjectionContexts((plot as any).session);
+                const cam = (plot as any).rendererWrapper.camera;
+                const cl = cam.position.x + cam.left / cam.zoom;
+                const cr = cam.position.x + cam.right / cam.zoom;
+                const cb = cam.position.y + cam.bottom / cam.zoom;
+                const ct = cam.position.y + cam.top / cam.zoom;
+                const rect = canvas.getBoundingClientRect();
+                const toCss = (dx: number, dy: number) => {
+                    const w = projectDataToWorld64(dx, dy, current);
+                    return {
+                        x: ((w.worldX - cl) / (cr - cl)) * rect.width,
+                        y: ((ct - w.worldY) / (ct - cb)) * rect.height,
+                    };
+                };
+
+                const readSnapshot = async () => {
+                    const url = canvas.toDataURL('image/png');
+                    const img = new Image();
+                    img.src = url;
+                    await img.decode();
+                    const c = document.createElement('canvas');
+                    c.width = img.width;
+                    c.height = img.height;
+                    const ctx = c.getContext('2d')!;
+                    ctx.drawImage(img, 0, 0);
+                    return {
+                        width: c.width,
+                        height: c.height,
+                        data: ctx.getImageData(0, 0, c.width, c.height).data,
+                    };
+                };
+                const sampleDeltaAboveBg = (
+                    snap: { width: number; height: number; data: Uint8ClampedArray },
+                    cssX: number,
+                    cssY: number
+                ) => {
+                    const bgPxX = 8;
+                    const bgPxY = 8;
+                    const bgOff = (bgPxY * snap.width + bgPxX) * 4;
+                    const bgLum =
+                        (snap.data[bgOff] + snap.data[bgOff + 1] + snap.data[bgOff + 2]) / 3;
+                    const cx = Math.round((cssX / rect.width) * snap.width);
+                    const cy = Math.round((cssY / rect.height) * snap.height);
+                    let best = 0;
+                    for (let dy = -2; dy <= 2; dy++) {
+                        const py = Math.max(0, Math.min(snap.height - 1, cy + dy));
+                        const off = (py * snap.width + cx) * 4;
+                        const lum =
+                            (snap.data[off] + snap.data[off + 1] + snap.data[off + 2]) / 3;
+                        if (lum - bgLum > best) best = lum - bgLum;
+                    }
+                    return best;
+                };
+
+                const longMid = toCss(0, 40);
+                const shortMid = toCss(0, -40);
+                const hub1Css = toCss(-75, 40);
+
+                // 1. `lengthFade: null` (default off) -> long and short edges have identical full strength!
+                const snapOff = await readSnapshot();
+                const longDeltaOff = sampleDeltaAboveBg(snapOff, longMid.x, longMid.y);
+                const shortDeltaOff = sampleDeltaAboveBg(snapOff, shortMid.x, shortMid.y);
+
+                // 2. Enable `lengthFade: [40, 240]` (`lengthFadeMinAlpha: 0.15` default) — uniform-only (`0` vertex repack!)
+                plot.setEdgeStyle({ lengthFade: [40, 240] });
+                const keptPackedOnFadeToggle = Boolean(eo.staticLayer.isPackedForAxisKey);
+                await waitFrames();
+                const snapOn = await readSnapshot();
+                const longDeltaFaded = sampleDeltaAboveBg(snapOn, longMid.x, longMid.y);
+                const shortDeltaFaded = sampleDeltaAboveBg(snapOn, shortMid.x, shortMid.y);
+
+                // 2b. Degenerate zero-width threshold `lengthFade: [120, 120]` (`lfNear == lfFar`): no WGSL `smoothstep` NaN/UB!
+                plot.setEdgeStyle({ lengthFade: [120, 120] });
+                await waitFrames();
+                const snapStep = await readSnapshot();
+                const longDeltaStep = sampleDeltaAboveBg(snapStep, longMid.x, longMid.y);
+                const shortDeltaStep = sampleDeltaAboveBg(snapStep, shortMid.x, shortMid.y);
+                plot.setEdgeStyle({ lengthFade: [40, 240] });
+                await waitFrames();
+
+                // 3. Click node 1 -> pins long ego arc on `pinnedEgoLayer` (`slot 1`), which MUST NOT length-fade!
+                plot.setPinnedEdgeStyle({
+                    width: 5.0,
+                    curvature: 0.0,
+                    opacity: 0.85,
+                    colorHex: 0xffffff,
+                    directed: false,
+                    lengthFade: [40, 240], // Even if passed here, slot 1 must ignore lengthFade!
+                });
+                await (plot as any).handleCanvasClick(hub1Css.x, hub1Css.y);
+                await new Promise((r) => setTimeout(r, 60));
+                await waitFrames();
+                const snapPinned = await readSnapshot();
+                const longDeltaPinned = sampleDeltaAboveBg(snapPinned, longMid.x, longMid.y);
+
+                // 4. Clear selection and set `lengthFade: null` -> long static edge returns to full brightness!
+                plot.clearSelection();
+                plot.setEdgeStyle({ lengthFade: null });
+                await waitFrames();
+                const snapRestored = await readSnapshot();
+                const longDeltaRestored = sampleDeltaAboveBg(snapRestored, longMid.x, longMid.y);
+
+                plot.destroy();
+                return {
+                    defaults,
+                    keptPackedOnFadeToggle,
+                    longDeltaOff,
+                    shortDeltaOff,
+                    longDeltaFaded,
+                    shortDeltaFaded,
+                    longDeltaStep,
+                    shortDeltaStep,
+                    longDeltaPinned,
+                    longDeltaRestored,
+                    gpuStats: getGpuStats(),
+                };
+            },
+            { pref: expectedPowerPref, b64Data: b64 }
+        );
+
+        expect(result.defaults).toEqual({
+            staticColor: 0x8a94a6,
+            staticOpacity: 0.4,
+            staticLengthFade: null,
+            hoverColor: 0x7dd3fc,
+            hoverOpacity: 0.8,
+            pinnedColor: 0xfbbf24,
+            pinnedOpacity: 0.86,
+        });
+        expect(result.keptPackedOnFadeToggle).toBe(true);
+        expect(result.longDeltaOff).toBeGreaterThan(170);
+        expect(Math.abs(result.longDeltaOff - result.shortDeltaOff)).toBeLessThan(6);
+        // Short edge (<= 40 CSS px) stays at 100% strength; long edge (>= 240 CSS px) fades to ~15%
+        expect(Math.abs(result.shortDeltaFaded - result.shortDeltaOff)).toBeLessThan(4);
+        expect(result.longDeltaFaded).toBeLessThan(result.longDeltaOff * 0.25);
+        expect(result.longDeltaFaded).toBeGreaterThan(result.longDeltaOff * 0.08);
+        expect(Math.abs(result.shortDeltaStep - result.shortDeltaOff)).toBeLessThan(4);
+        expect(result.longDeltaStep).toBeLessThan(result.longDeltaOff * 0.25);
+        expect(result.longDeltaStep).toBeGreaterThan(result.longDeltaOff * 0.08);
+        // Clicked pinned ego arc stays at >= full brightness!
+        expect(result.longDeltaPinned).toBeGreaterThanOrEqual(result.longDeltaOff - 4);
+        // Turning `lengthFade: null` off restores full static brightness!
+        expect(Math.abs(result.longDeltaRestored - result.longDeltaOff)).toBeLessThan(4);
+        expect(result.gpuStats.liveDevices).toBe(0);
+        expect(result.gpuStats.liveBuffers).toBe(0);
+        expect(result.gpuStats.liveBytes).toBe(0);
+        expect(pageErrors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+    });
 });

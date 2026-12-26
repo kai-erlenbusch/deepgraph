@@ -41,7 +41,8 @@ src/
 │   ├── SelectionOverlay.ts  # Plain-WebGPU interactive 2D brush & freehand lasso overlay
 │   ├── EdgeOverlay.ts       # Instanced quadratic Bézier graph & 1-hop ego-arc WebGPU pass
 │   ├── PickingLayer.ts      # 9×9 CSS px GPU compute hit-testing (<= 8 storage buffers/stage)
-│   └── HighlightOverlay.ts  # Plain-WebGPU hover & selection ring pass
+│   ├── HighlightOverlay.ts  # Plain-WebGPU hover & selection ring pass
+│   └── LabelOverlay.ts      # Zero-mutation 0×0-anchored collision-culled pill label overlay
 ├── lib/
 │   ├── ViewerLayer.ts       # Public `Deepgraph` facade (`create`, `isSupported`, plot lifecycle)
 │   ├── DatasetSession.ts    # SPEC v0.1 validation (`0.x` minor <= 1, `tiling`, `required_features`)
@@ -54,7 +55,7 @@ src/
 apps/gaia/                   # Gaia demo app (`index.html`): `main.ts`, `ControlsPanel.ts`, `gaiaPreset.ts` (real measured columns only)
 python/
 ├── pydeepgraph/             # `pydeepgraph` Python package (`widget.py`, `_http_range.py`, `_ingest.py`, `_edges.py`)
-├── examples/                # Reactive Marimo showcases (`marimo_lmsys_mosaic.py`, `marimo_gaia_1_35b.py`)
+├── examples/                # Reactive Marimo showcases (`marimo_lmsys_mosaic.py`, `marimo_research_network.py`, `marimo_gaia_1_35b.py`)
 └── tests/                   # `pytest` protocol, ingest, HTTP 206 & RDP lasso parity tests
 ```
 

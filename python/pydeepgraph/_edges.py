@@ -539,7 +539,7 @@ class DuckDbEdgeResolver:
         mode_str = edges.strip().lower() if isinstance(edges, str) else ""
         if mode_str in DEPRECATED_SPATIAL_KNN_MODES:
             warnings.warn(
-                "edges='spatial_knn' is deprecated and will be removed in v0.2.0; "
+                "edges='spatial_knn' is deprecated and will be removed in v1.0.0; "
                 "use edges='2d_euclidean_knn' (exact 2D coordinates, not high-dimensional cosine kNN).",
                 DeprecationWarning,
                 stacklevel=2,

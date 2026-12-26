@@ -202,13 +202,15 @@ export class EdgeOverlay {
         width: 1.35,
         weightDomain: [0.0, 1.0],
         curvature: 0.18,
-        opacity: 0.68,
-        colorHex: 0x7dd3fc,
+        opacity: 0.40,
+        colorHex: 0x8a94a6,
         directed: true,
         animatePulse: false,
         filterMode: 'auto',
         layer: 'auto',
         colorMode: 'uniform',
+        lengthFade: null,
+        lengthFadeMinAlpha: 0.15,
     };
 
     private pinnedStyle: Required<EdgeStyleOptions> = {
@@ -222,6 +224,8 @@ export class EdgeOverlay {
         filterMode: 'auto',
         layer: 'auto',
         colorMode: 'uniform',
+        lengthFade: null,
+        lengthFadeMinAlpha: 0.15,
     };
 
     private hoverStyle: Required<EdgeStyleOptions> = {
@@ -235,6 +239,8 @@ export class EdgeOverlay {
         filterMode: 'auto',
         layer: 'auto',
         colorMode: 'uniform',
+        lengthFade: null,
+        lengthFadeMinAlpha: 0.15,
     };
 
     private pinnedExplicitKeys = new Set<keyof EdgeStyleOptions>();
@@ -394,74 +400,61 @@ export class EdgeOverlay {
             target.colorMode = patch.colorMode as EdgeColorMode;
             needsInstanceRepack = true;
         }
+        if (patch.lengthFade !== undefined) {
+            if (patch.lengthFade === null) {
+                target.lengthFade = null;
+            } else if (
+                Array.isArray(patch.lengthFade) &&
+                patch.lengthFade.length >= 2 &&
+                Number.isFinite(patch.lengthFade[0]) &&
+                Number.isFinite(patch.lengthFade[1])
+            ) {
+                const lo = Math.max(0.0, patch.lengthFade[0]);
+                const hi = Math.max(lo, patch.lengthFade[1]);
+                target.lengthFade = [lo, hi];
+            }
+        }
+        if (
+            patch.lengthFadeMinAlpha !== undefined &&
+            Number.isFinite(patch.lengthFadeMinAlpha)
+        ) {
+            target.lengthFadeMinAlpha = Math.max(0.0, Math.min(1.0, patch.lengthFadeMinAlpha));
+        }
         return needsInstanceRepack;
     }
 
     public setStyle(patch: EdgeStyleOptions): void {
-        const repackStatic = this.applyStylePatch(this.staticStyle, patch);
-        if (repackStatic) {
+        if (this.applyStylePatch(this.staticStyle, patch)) {
             this.invalidateLayerPacking(this.staticLayer);
         }
 
-        // Propagate shared geometry/filter/colorMode defaults to `hoverStyle` unless explicitly customized via `setHoverStyle`
-        const inheritedForHover: EdgeStyleOptions = {};
-        if (patch.width !== undefined && !this.hoverExplicitKeys.has('width')) {
-            inheritedForHover.width = patch.width;
-        }
-        if (patch.weightDomain !== undefined && !this.hoverExplicitKeys.has('weightDomain')) {
-            inheritedForHover.weightDomain = patch.weightDomain;
-        }
-        if (patch.curvature !== undefined && !this.hoverExplicitKeys.has('curvature')) {
-            inheritedForHover.curvature = patch.curvature;
-        }
-        if (patch.directed !== undefined && !this.hoverExplicitKeys.has('directed')) {
-            inheritedForHover.directed = patch.directed;
-        }
-        if (patch.animatePulse !== undefined && !this.hoverExplicitKeys.has('animatePulse')) {
-            inheritedForHover.animatePulse = patch.animatePulse;
-        }
-        if (patch.filterMode !== undefined && !this.hoverExplicitKeys.has('filterMode')) {
-            inheritedForHover.filterMode = patch.filterMode;
-        }
-        if (patch.layer !== undefined && !this.hoverExplicitKeys.has('layer')) {
-            inheritedForHover.layer = patch.layer;
-        }
-        if (patch.colorMode !== undefined && !this.hoverExplicitKeys.has('colorMode')) {
-            inheritedForHover.colorMode = patch.colorMode;
-        }
-        if (this.applyStylePatch(this.hoverStyle, inheritedForHover)) {
-            this.invalidateLayerPacking(this.hoverEgoLayer);
-        }
-
-        // Propagate shared geometry/filter defaults to `pinnedStyle` unless explicitly customized via `setPinnedStyle`
-        const inheritedForPinned: EdgeStyleOptions = {};
-        if (patch.width !== undefined && !this.pinnedExplicitKeys.has('width')) {
-            inheritedForPinned.width = patch.width;
-        }
-        if (patch.weightDomain !== undefined && !this.pinnedExplicitKeys.has('weightDomain')) {
-            inheritedForPinned.weightDomain = patch.weightDomain;
-        }
-        if (patch.curvature !== undefined && !this.pinnedExplicitKeys.has('curvature')) {
-            inheritedForPinned.curvature = patch.curvature;
-        }
-        if (patch.directed !== undefined && !this.pinnedExplicitKeys.has('directed')) {
-            inheritedForPinned.directed = patch.directed;
-        }
-        if (patch.animatePulse !== undefined && !this.pinnedExplicitKeys.has('animatePulse')) {
-            inheritedForPinned.animatePulse = patch.animatePulse;
-        }
-        if (patch.filterMode !== undefined && !this.pinnedExplicitKeys.has('filterMode')) {
-            inheritedForPinned.filterMode = patch.filterMode;
-        }
-        if (patch.layer !== undefined && !this.pinnedExplicitKeys.has('layer')) {
-            inheritedForPinned.layer = patch.layer;
-        }
-        if (patch.colorMode !== undefined && !this.pinnedExplicitKeys.has('colorMode')) {
-            inheritedForPinned.colorMode = patch.colorMode;
-        }
-        if (this.applyStylePatch(this.pinnedStyle, inheritedForPinned)) {
-            this.invalidateLayerPacking(this.pinnedEgoLayer);
-        }
+        const inheritedKeys = [
+            'width',
+            'weightDomain',
+            'curvature',
+            'directed',
+            'animatePulse',
+            'filterMode',
+            'layer',
+            'colorMode',
+        ] as const;
+        const propagate = (
+            target: Required<EdgeStyleOptions>,
+            explicit: Set<keyof EdgeStyleOptions>,
+            layer: PackedEdgeLayer
+        ) => {
+            const sub: EdgeStyleOptions = {};
+            for (const k of inheritedKeys) {
+                if (patch[k] !== undefined && !explicit.has(k)) {
+                    (sub as Record<string, unknown>)[k] = patch[k];
+                }
+            }
+            if (this.applyStylePatch(target, sub)) {
+                this.invalidateLayerPacking(layer);
+            }
+        };
+        propagate(this.hoverStyle, this.hoverExplicitKeys, this.hoverEgoLayer);
+        propagate(this.pinnedStyle, this.pinnedExplicitKeys, this.pinnedEgoLayer);
     }
 
     public setHoverStyle(patch: EdgeStyleOptions): void {
@@ -764,15 +757,11 @@ export class EdgeOverlay {
 
         const shaderCode = /* wgsl */ `
 struct EdgeUniforms {
-    // x = rtcOffsetX (anchorWorldX - camLeft), y = rtcOffsetY (camTop - anchorWorldY),
-    // z = prevRtcOffsetX, w = prevRtcOffsetY
     rtcOffsets: vec4<f32>,
-    // x = invCamSpanX, y = invCamSpanY, z = screenW, w = screenH
     projAndScreen: vec4<f32>,
-    // x = dpr, y = minWidthCssPx, z = maxWidthCssPx, w = transitionT
     widthAndTrans: vec4<f32>,
-    // x = baseOpacity, y = globalTime, z = flags (bit0=isTrans, bit1=animatePulse, bit2=isLightBg, bit3=allowUnselectedDim), w = selectedOpacityMul
     styleAndFlags: vec4<f32>,
+    lengthFadeParams: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: EdgeUniforms;
@@ -780,10 +769,10 @@ ${buildGlobalFilterUniformsAndLassoWGSL(1)}
 
 struct VSIn {
     @builtin(vertex_index) vid: u32,
-    @location(0) curEndpoints: vec4<f32>,  // srcRelX, srcRelY, dstRelX, dstRelY
-    @location(1) prevEndpoints: vec4<f32>, // prevSrcRelX, prevSrcRelY, prevDstRelX, prevDstRelY
-    @location(2) weightCurv: vec2<f32>,    // normWeight, curvature
-    @location(3) colorAndFlags: vec2<u32>, // rgbaPacked, edgeFlags
+    @location(0) curEndpoints: vec4<f32>,
+    @location(1) prevEndpoints: vec4<f32>,
+    @location(2) weightCurv: vec2<f32>,
+    @location(3) colorAndFlags: vec2<u32>,
 };
 
 struct VSOut {
@@ -932,6 +921,21 @@ fn vs_main(in: VSIn) -> VSOut {
     let p1 = 0.5 * (p0 + p2) + perp * (in.weightCurv.y * chordLen);
 
     let dpr = max(1.0, u.widthAndTrans.x);
+    var lengthAlphaMul = 1.0;
+    if (u.lengthFadeParams.w > 0.5) {
+        let chordCssPx = chordLen / dpr;
+        let lfNear = u.lengthFadeParams.x;
+        let lfFar = u.lengthFadeParams.y;
+        let lfT = select(
+            smoothstep(lfNear, max(lfNear + 1e-4, lfFar), chordCssPx),
+            select(0.0, 1.0, chordCssPx > lfNear),
+            lfFar <= lfNear + 1e-4
+        );
+        lengthAlphaMul = mix(1.0, u.lengthFadeParams.z, lfT);
+        if (lengthAlphaMul <= 0.001) {
+            return cull_vertex();
+        }
+    }
     let widthCss = mix(u.widthAndTrans.y, u.widthAndTrans.z, clamp(in.weightCurv.x, 0.0, 1.0));
     let halfStrokePx = max(0.45 * dpr, 0.5 * widthCss * dpr);
     let halfQuadPx = halfStrokePx + 1.25 * dpr;
@@ -971,7 +975,7 @@ fn vs_main(in: VSIn) -> VSOut {
         );
         edgeRgb = mix(srcRgb, dstRgb, t);
     }
-    let a = (f32((packedC >> 24u) & 0xFFu) / 255.0) * filterAlphaMul;
+    let a = (f32((packedC >> 24u) & 0xFFu) / 255.0) * filterAlphaMul * lengthAlphaMul;
 
     var out: VSOut;
     out.pos = vec4<f32>(ndcX, ndcY, 0.0, 1.0);
@@ -1820,6 +1824,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         this.uniformF32[base + 14] = flags;
         this.uniformF32[base + 15] = slotIndex === 0 ? this.egoFocusStaticOpacityMul : 1.0;
 
+        const lf = slotIndex === 0 ? style.lengthFade : null;
+        this.uniformF32[base + 16] = lf ? lf[0] : 0.0;
+        this.uniformF32[base + 17] = lf ? lf[1] : 0.0;
+        this.uniformF32[base + 18] = lf ? style.lengthFadeMinAlpha : 1.0;
+        this.uniformF32[base + 19] = lf ? 1.0 : 0.0;
+
         const byteOff = slotIndex * EDGE_UNIFORM_SLOT_STRIDE;
         this.device.queue.writeBuffer(
             this.uniformBuffer,
@@ -1948,35 +1958,22 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 ? baseAxisKey
                 : `${baseAxisKey}|cm:${st.colorMode}:${colorCfg.field}:${colorCfg.domain[0]}:${colorCfg.domain[1]}:${colorOrigin}:${colorRangeKey}:${tileStore.invertColorScale ? 1 : 0}:${colorDictLen}:${tileStore.customColorStops.join(',')}`;
 
-        if (wantStatic) {
-            this.ensureLayerPacked(
-                this.staticLayer,
-                this.staticStyle,
-                projCtx,
-                effPrevCtx,
-                tileStore,
-                buildLayerKey(this.staticStyle)
-            );
-        }
-        if (wantPinned) {
-            this.ensureLayerPacked(
-                this.pinnedEgoLayer,
-                this.pinnedStyle,
-                projCtx,
-                effPrevCtx,
-                tileStore,
-                buildLayerKey(this.pinnedStyle)
-            );
-        }
-        if (wantHover) {
-            this.ensureLayerPacked(
-                this.hoverEgoLayer,
-                this.hoverStyle,
-                projCtx,
-                effPrevCtx,
-                tileStore,
-                buildLayerKey(this.hoverStyle)
-            );
+        const activeEntries: [0 | 1 | 2, boolean, PackedEdgeLayer, Required<EdgeStyleOptions>][] = [
+            [0, wantStatic, this.staticLayer, this.staticStyle],
+            [1, wantPinned, this.pinnedEgoLayer, this.pinnedStyle],
+            [2, wantHover, this.hoverEgoLayer, this.hoverStyle],
+        ];
+        for (const [, want, layer, st] of activeEntries) {
+            if (want) {
+                this.ensureLayerPacked(
+                    layer,
+                    st,
+                    projCtx,
+                    effPrevCtx,
+                    tileStore,
+                    buildLayerKey(st)
+                );
+            }
         }
 
         const canvas = this.rendererWrapper.canvas;
@@ -1991,68 +1988,28 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const invSpanX = 1.0 / Math.max(1e-12, camRight - camLeft);
         const invSpanY = 1.0 / Math.max(1e-12, camTop - camBottom);
 
-        if (wantStatic && this.staticLayer.instanceCount > 0) {
-            this.drawLayer(
-                encoder,
-                targetView,
-                this.staticLayer,
-                this.staticStyle,
-                0,
-                camLeft,
-                camTop,
-                invSpanX,
-                invSpanY,
-                screenW,
-                screenH,
-                dpr,
-                isTransitioning,
-                tileStore.transitionT,
-                tileStore.lightBackground,
-                allowUnselectedDim,
-                tileStore.globalTimeSec
-            );
-        }
-        if (wantPinned && this.pinnedEgoLayer.instanceCount > 0) {
-            this.drawLayer(
-                encoder,
-                targetView,
-                this.pinnedEgoLayer,
-                this.pinnedStyle,
-                1,
-                camLeft,
-                camTop,
-                invSpanX,
-                invSpanY,
-                screenW,
-                screenH,
-                dpr,
-                isTransitioning,
-                tileStore.transitionT,
-                tileStore.lightBackground,
-                allowUnselectedDim,
-                tileStore.globalTimeSec
-            );
-        }
-        if (wantHover && this.hoverEgoLayer.instanceCount > 0) {
-            this.drawLayer(
-                encoder,
-                targetView,
-                this.hoverEgoLayer,
-                this.hoverStyle,
-                2,
-                camLeft,
-                camTop,
-                invSpanX,
-                invSpanY,
-                screenW,
-                screenH,
-                dpr,
-                isTransitioning,
-                tileStore.transitionT,
-                tileStore.lightBackground,
-                allowUnselectedDim,
-                tileStore.globalTimeSec
-            );
+        for (const [slotIdx, want, layer, st] of activeEntries) {
+            if (want && layer.instanceCount > 0) {
+                this.drawLayer(
+                    encoder,
+                    targetView,
+                    layer,
+                    st,
+                    slotIdx,
+                    camLeft,
+                    camTop,
+                    invSpanX,
+                    invSpanY,
+                    screenW,
+                    screenH,
+                    dpr,
+                    isTransitioning,
+                    tileStore.transitionT,
+                    tileStore.lightBackground,
+                    allowUnselectedDim,
+                    tileStore.globalTimeSec
+                );
+            }
         }
     }
 

@@ -37,10 +37,18 @@ view = mo.ui.anywidget(
         "lmsys_full_v01.arrowtiles",
         x="x",
         y="y",
+        point_shape="disc",
+        max_disc_pixels=12_000_000,
+        background_color="#121621",
         sidecar="nodes_sorted.parquet",
         edges="edges_csr.parquet",
         static_edges="overview_bridges.parquet",  # chunked <= 512 KiB `DGE1` binary stream
+        edge_style={"layer": "below", "colorMode": "gradient", "lengthFade": [40, 240]},
+        hover_edge_style={"opacity": 0.85, "animatePulse": True},
         pinned_edge_style={"width": [1.5, 3.2], "colorHex": 0xFBBF24},
+        ego_focus_mode="isolate",
+        labels=cluster_labels_df,
+        label_style={"maxVisible": 26, "labelField": "name"},
         interaction_mode="brush",
     )
 )

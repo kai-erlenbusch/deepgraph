@@ -787,6 +787,7 @@ def _(
             "opacity": 0.28,
             "directed": False,
             "animatePulse": False,
+            "lengthFade": [40, 240],
         },
         pinned_edge_style={
             "layer": "below",
@@ -847,6 +848,7 @@ def _(
                 "opacity": 0.22 if is_light else 0.28,
                 "directed": False,
                 "animatePulse": False,
+                "lengthFade": [40, 240],
             }
         )
         if reset_camera:
@@ -886,6 +888,7 @@ def _(
                 "opacity": 0.22 if is_light else 0.28,
                 "directed": False,
                 "animatePulse": False,
+                "lengthFade": [40, 240],
             }
             if enabled
             else None,
