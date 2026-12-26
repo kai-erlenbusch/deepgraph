@@ -366,3 +366,64 @@ test('TileGpuStore.resolveDiscScaleFactor invalidates empty-region & axis-domain
         }
     }
 });
+
+test('RenderLoop promotes queuedAxes BEFORE getVisibleTiles and updateVisibleTiles on the handover frame', async () => {
+    const c = setup();
+    try {
+        await c.tick();
+        const callOrder: string[] = [];
+        const observedCullArgs: Array<[boolean, boolean, boolean]> = [];
+
+        (c.loop as any).viewState.effectiveFlipY = true;
+        (c.loop as any).viewState.isSpatialX = true;
+        (c.loop as any).viewState.isSpatialY = true;
+
+        // Settling chart axes (`isSpatialX=false, isSpatialY=false, flipY=false`) waiting to promote to spatial (`queuedAxes`)
+        (c.store as any).isTransitioning = true;
+        (c.store as any).currentConfig = {
+            x: { field: 'col_a', range: [-1, 1] },
+            y: { field: 'col_b', range: [-1, 1] },
+        };
+        (c.store as any).queuedAxes = {
+            x: { field: 'x_u16', range: [-1, 1] },
+            y: { field: 'y_u16', range: [-1, 1] },
+        };
+        (c.store as any).advanceTransitions = () => {
+            callOrder.push('advanceTransitions');
+            if ((c.store as any).queuedAxes) {
+                (c.store as any).currentConfig = (c.store as any).queuedAxes;
+                (c.store as any).queuedAxes = null;
+                c.session.cacheChanged = true;
+            }
+        };
+        (c.session as any).getVisibleTiles = (
+            _box: unknown,
+            _z: number,
+            flipY: boolean,
+            spX: boolean,
+            spY: boolean
+        ) => {
+            callOrder.push('getVisibleTiles');
+            observedCullArgs.push([flipY, spX, spY]);
+            return [];
+        };
+        c.store.updateVisibleTiles = () => {
+            callOrder.push('updateVisibleTiles');
+            return false;
+        };
+        c.store.updateFrameState = () => {
+            callOrder.push('updateFrameState');
+        };
+
+        await c.tick();
+        assert.deepEqual(callOrder, [
+            'advanceTransitions',
+            'getVisibleTiles',
+            'updateVisibleTiles',
+            'updateFrameState',
+        ]);
+        assert.deepEqual(observedCullArgs, [[true, true, true]]);
+    } finally {
+        c.loop.stop();
+    }
+});

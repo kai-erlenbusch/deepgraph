@@ -441,6 +441,34 @@ export interface GpuTileSlot {
  * Manages deterministic, exact-sized `GPUBuffer` lifecycles per tile and column
  * directly on `GPUDevice` without Three.js geometry or node-material wrappers.
  */
+const AXIS_MOVE_MS = 2000;
+const AXIS_SETTLE_MS = 250;
+
+type AxisPair = Pick<InternalEncodingConfig, 'x' | 'y'>;
+
+const copyAxes = (c: AxisPair): AxisPair => ({
+    x: { ...c.x, domain: [...c.x.domain], range: [...c.x.range] },
+    y: { ...c.y, domain: [...c.y.domain], range: [...c.y.range] },
+});
+
+const axesDiffer = (a: AxisPair, b: AxisPair): boolean =>
+    a.x.field !== b.x.field ||
+    a.y.field !== b.y.field ||
+    Math.sign(a.y.range[1] - a.y.range[0]) !== Math.sign(b.y.range[1] - b.y.range[0]);
+
+const axesSameGeometry = (a: AxisPair, b: AxisPair): boolean =>
+    !axesDiffer(a, b) &&
+    a.x.transform === b.x.transform &&
+    a.y.transform === b.y.transform &&
+    a.x.domain[0] === b.x.domain[0] &&
+    a.x.domain[1] === b.x.domain[1] &&
+    a.y.domain[0] === b.y.domain[0] &&
+    a.y.domain[1] === b.y.domain[1] &&
+    a.x.range[0] === b.x.range[0] &&
+    a.x.range[1] === b.x.range[1] &&
+    a.y.range[0] === b.y.range[0] &&
+    a.y.range[1] === b.y.range[1];
+
 export class TileGpuStore {
     public readonly maxSlots: number;
     private device: GPUDevice;
@@ -459,7 +487,11 @@ export class TileGpuStore {
     public isTransitioning = false;
     public transitionT = 1.0;
     private transitionStartMs = 0;
-    private readonly transitionDurationMs = 2000;
+    private transitionDurationMs = AXIS_MOVE_MS;
+    /** Target axes queued while a mid-flight move finishes its `<= 250 ms` settle (`null` when none). */
+    public queuedAxes: AxisPair | null = null;
+    /** Invoked when `queuedAxes` are promoted into `currentConfig` at the end of a short settle. */
+    public onQueuedAxesApplied: (() => void) | null = null;
 
     // Shader mode & uniform state
     public computeMode = 1; // 0 = Additive Optical, 1 = Log-Density Points, 2 = Mean Field
@@ -601,6 +633,10 @@ export class TileGpuStore {
             addIfColumn(this.previousConfig.x.field);
             addIfColumn(this.previousConfig.y.field);
         }
+        if (this.queuedAxes) {
+            addIfColumn(this.queuedAxes.x.field);
+            addIfColumn(this.queuedAxes.y.field);
+        }
 
         return Array.from(cols);
     }
@@ -615,14 +651,140 @@ export class TileGpuStore {
         }
     }
 
+    public resetTransition(): void {
+        this.isTransitioning = false;
+        this.transitionT = 1.0;
+        this.transitionStartMs = 0;
+        this.transitionDurationMs = AXIS_MOVE_MS;
+        this.queuedAxes = null;
+        this.previousConfig = this.currentConfig;
+    }
+
+    private rawMoveProgress(nowMs: number): number {
+        return Math.min(
+            1.0,
+            Math.max(0.0, (nowMs - this.transitionStartMs) / Math.max(1e-6, this.transitionDurationMs))
+        );
+    }
+
+    private reverseMove(nowMs: number, durationMs = AXIS_MOVE_MS): void {
+        const p = 1.0 - this.rawMoveProgress(nowMs);
+        const from = this.currentConfig;
+        this.currentConfig = { ...from, ...copyAxes(this.previousConfig) };
+        this.previousConfig = from;
+        this.transitionDurationMs = durationMs;
+        this.transitionStartMs = nowMs - p * durationMs;
+        this.transitionT = p * p * (3.0 - 2.0 * p);
+    }
+
+    private advanceCompletedTransitions(nowMs: number): void {
+        while (this.isTransitioning && this.rawMoveProgress(nowMs) >= 1.0) {
+            if (this.queuedAxes) {
+                const endMs = this.transitionStartMs + this.transitionDurationMs;
+                const settled = this.currentConfig;
+                this.previousConfig = settled;
+                this.currentConfig = { ...settled, ...this.queuedAxes };
+                this.queuedAxes = null;
+                this.transitionStartMs = Math.min(nowMs, endMs);
+                this.transitionDurationMs = AXIS_MOVE_MS;
+                const nextP = this.rawMoveProgress(nowMs);
+                this.transitionT = nextP * nextP * (3.0 - 2.0 * nextP);
+                this.onQueuedAxesApplied?.();
+                this.hideSlotsMissingAxes();
+            } else {
+                this.isTransitioning = false;
+                this.transitionT = 1.0;
+                this.transitionDurationMs = AXIS_MOVE_MS;
+                this.previousConfig = this.currentConfig;
+                break;
+            }
+        }
+    }
+
+    public advanceTransitions(nowMs = performance.now()): void {
+        if (this.isTransitioning) {
+            this.advanceCompletedTransitions(nowMs);
+        }
+    }
+
+    public hideSlotsMissingAxes(): void {
+        for (let i = 0; i < this.maxSlots; i++) {
+            const s = this.slots[i];
+            if (s && s.visible && !this.isSlotReadyForCurrentAxes(s)) {
+                s.visible = false;
+            }
+        }
+    }
+
     public updateEncoding(nextConfig: InternalEncodingConfig, animateAxes = true): string[] {
+        const nowMs = performance.now();
+        this.advanceCompletedTransitions(nowMs);
+
+        const waiting = this.queuedAxes;
+        this.queuedAxes = null;
+        if (animateAxes && this.isTransitioning && !waiting && this.rawMoveProgress(nowMs) <= 0.0) {
+            // Transition started in this exact tick (`0` progress): collapse back to `previousConfig`
+            // so back-to-back synchronous axis updates neither queue a settle nor request unused intermediate columns.
+            this.currentConfig = { ...this.currentConfig, ...copyAxes(this.previousConfig) };
+            this.isTransitioning = false;
+            this.transitionT = 1.0;
+            this.transitionDurationMs = AXIS_MOVE_MS;
+        }
+        if (
+            this.isTransitioning &&
+            waiting &&
+            (!animateAxes ? !axesDiffer(waiting, nextConfig) : axesSameGeometry(waiting, nextConfig))
+        ) {
+            // Same waiting view while colour, size, or dictionary domain changed: keep waiting
+            this.queuedAxes = copyAxes(nextConfig);
+            nextConfig = { ...nextConfig, ...copyAxes(this.currentConfig) };
+        } else if (
+            animateAxes &&
+            this.isTransitioning &&
+            !axesSameGeometry(this.currentConfig, nextConfig)
+        ) {
+            if (axesSameGeometry(this.previousConfig, nextConfig)) {
+                // Returning to the origin of the active move: reverse in place with zero jump
+                this.reverseMove(nowMs, AXIS_MOVE_MS);
+            } else {
+                // Moving to a third view: settle at the nearer endpoint in <= 250 ms, then start
+                this.queuedAxes = copyAxes(nextConfig);
+                if (this.rawMoveProgress(nowMs) < 0.5) {
+                    this.reverseMove(nowMs, this.transitionDurationMs);
+                }
+                const p = this.rawMoveProgress(nowMs);
+                this.transitionDurationMs = Math.min(
+                    this.transitionDurationMs,
+                    AXIS_SETTLE_MS / Math.max(1e-6, 1.0 - p)
+                );
+                this.transitionStartMs = nowMs - p * this.transitionDurationMs;
+                nextConfig = { ...nextConfig, ...copyAxes(this.currentConfig) };
+            }
+        } else if (
+            animateAxes &&
+            this.isTransitioning &&
+            waiting &&
+            axesSameGeometry(this.currentConfig, nextConfig)
+        ) {
+            const p = this.rawMoveProgress(nowMs);
+            this.transitionDurationMs = AXIS_MOVE_MS;
+            this.transitionStartMs = nowMs - p * AXIS_MOVE_MS;
+        } else if (
+            !animateAxes &&
+            this.isTransitioning &&
+            axesDiffer(waiting ?? this.currentConfig, nextConfig)
+        ) {
+            this.isTransitioning = false;
+            this.transitionT = 1.0;
+            this.transitionDurationMs = AXIS_MOVE_MS;
+        }
+
         const prev = this.currentConfig;
         const axesChanged =
             animateAxes &&
-            (prev.x.field !== nextConfig.x.field ||
-                prev.y.field !== nextConfig.y.field ||
-                Math.sign(prev.y.range[1] - prev.y.range[0]) !==
-                    Math.sign(nextConfig.y.range[1] - nextConfig.y.range[0]));
+            (this.isTransitioning
+                ? !axesSameGeometry(prev, nextConfig)
+                : axesDiffer(prev, nextConfig));
 
         if (axesChanged) {
             this.previousConfig = {
@@ -643,7 +805,8 @@ export class TileGpuStore {
                 },
             };
             this.isTransitioning = true;
-            this.transitionStartMs = performance.now();
+            this.transitionStartMs = nowMs;
+            this.transitionDurationMs = AXIS_MOVE_MS;
             this.transitionT = 0.0;
         }
 
@@ -675,13 +838,11 @@ export class TileGpuStore {
                 zoomReveal: cloneZoomReveal(nextConfig.size.zoomReveal),
             },
         };
-
-        for (let i = 0; i < this.maxSlots; i++) {
-            const s = this.slots[i];
-            if (s && s.visible && !this.isSlotReadyForCurrentAxes(s)) {
-                s.visible = false;
-            }
+        if (!this.isTransitioning) {
+            this.previousConfig = this.currentConfig;
         }
+
+        this.hideSlotsMissingAxes();
         return this.getActiveColumns(this.currentConfig);
     }
 
@@ -704,16 +865,11 @@ export class TileGpuStore {
         this.globalTimeSec = nowMs * 0.001;
 
         if (this.isTransitioning) {
-            const rawProgress = Math.min(
-                1.0,
-                Math.max(0.0, (nowMs - this.transitionStartMs) / this.transitionDurationMs)
-            );
-            // Smoothstep cubic easing
-            this.transitionT = rawProgress * rawProgress * (3.0 - 2.0 * rawProgress);
-            if (rawProgress >= 1.0) {
-                this.isTransitioning = false;
-                this.transitionT = 1.0;
-                this.previousConfig = this.currentConfig;
+            this.advanceCompletedTransitions(nowMs);
+            if (this.isTransitioning) {
+                const rawProgress = this.rawMoveProgress(nowMs);
+                // Smoothstep cubic easing
+                this.transitionT = rawProgress * rawProgress * (3.0 - 2.0 * rawProgress);
             }
         } else {
             this.transitionT = 1.0;
@@ -1079,6 +1235,7 @@ export class TileGpuStore {
             }
         }
         this.tileKeyToSlot.clear();
+        this.resetTransition();
         this.tileClearGeneration = (this.tileClearGeneration + 1) >>> 0;
         this.currentDiscScaleFactor = 1.0;
         this.lastTargetDiscScaleFactor = 1.0;

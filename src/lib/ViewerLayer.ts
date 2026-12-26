@@ -360,6 +360,12 @@ export class ViewerLayer implements DeepgraphPlot {
             onTelemetry: (snap) => this.emit('telemetry', snap),
             onError: (err) => this.emit('error', err),
         });
+        this.tileStore.onQueuedAxesApplied = () => {
+            if (!this.session) return;
+            this.syncFilterExtraColumns();
+            this.session.cacheChanged = true;
+            this.renderLoop.markDirty();
+        };
 
         if (this.device) {
             this.boundUncapturedError = (event: any) => {
@@ -482,19 +488,42 @@ export class ViewerLayer implements DeepgraphPlot {
         return viewer;
     }
 
+    private getDrawnAxesState(): {
+        xField: string | null;
+        yField: string | null;
+        isSpatialX: boolean;
+        isSpatialY: boolean;
+        effectiveFlipY: boolean;
+    } {
+        const cfg = this.tileStore.currentConfig;
+        const xf = cfg.x.field;
+        const yf = cfg.y.field;
+        return {
+            xField: xf === 'x_u16' ? null : xf,
+            yField: yf === 'y_u16' ? null : yf,
+            isSpatialX: xf === 'x_u16' || xf === 'y_u16',
+            isSpatialY: yf === 'y_u16' || yf === 'x_u16',
+            effectiveFlipY:
+                this.tileStore.queuedAxes && yf === 'y_u16'
+                    ? cfg.y.range[0] < cfg.y.range[1]
+                    : this.viewState.effectiveFlipY,
+        };
+    }
+
     private buildProjectionContexts(session: DatasetSession): {
         current: AxisProjectionContext;
         previous: AxisProjectionContext | null;
     } {
         const cfg = this.tileStore.currentConfig;
         const prevCfg = this.tileStore.previousConfig;
+        const currentEffectiveFlipY = this.getDrawnAxesState().effectiveFlipY;
 
         const current: AxisProjectionContext = {
             xAxis: cfg.x,
             yAxis: cfg.y,
             rootBounds: session.summary.rootBounds,
             dataBounds: session.summary.dataBounds,
-            effectiveFlipY: this.viewState.effectiveFlipY,
+            effectiveFlipY: currentEffectiveFlipY,
             colOrigins: this.tileStore.colOrigins,
         };
 
@@ -502,7 +531,7 @@ export class ViewerLayer implements DeepgraphPlot {
         const prevEffectiveFlipY =
             prevCfg.y.field === 'y_u16'
                 ? prevCfg.y.range[0] < prevCfg.y.range[1]
-                : this.viewState.effectiveFlipY;
+                : currentEffectiveFlipY;
         const previous: AxisProjectionContext | null = isTransitioning
             ? {
                   xAxis: prevCfg.x,
@@ -567,7 +596,8 @@ export class ViewerLayer implements DeepgraphPlot {
         }
         if (!filter) return true;
 
-        const vs = this.viewState.snapshot();
+        const drawn = this.getDrawnAxesState();
+        const effFlip = drawn.effectiveFlipY;
         let spatialX: number;
         let spatialY: number;
         if (
@@ -583,7 +613,6 @@ export class ViewerLayer implements DeepgraphPlot {
             const yNorm = (marker.tileY + marker.yU16 / 65535.0) * scale;
             const db = session.summary.dataBounds;
             const rb = session.summary.rootBounds;
-            const effFlip = vs.effectiveFlipY;
 
             spatialX = db
                 ? db.min_x + xNorm * (db.max_x - db.min_x)
@@ -616,8 +645,8 @@ export class ViewerLayer implements DeepgraphPlot {
             return null;
         };
 
-        const dataX = resolveCoord(vs.xField, spatialX);
-        const dataY = resolveCoord(vs.yField, spatialY);
+        const dataX = resolveCoord(drawn.xField, spatialX);
+        const dataY = resolveCoord(drawn.yField, spatialY);
         if (dataX === null || dataY === null) return false;
         return evaluatePointMatchesFilterCpu(
             dataX,
@@ -632,10 +661,12 @@ export class ViewerLayer implements DeepgraphPlot {
         );
     }
 
-    private getGpuFilterCapabilityContext() {
+    private getGpuFilterCapabilityContext(
+        axes: { x: { field: string }; y: { field: string } } = this.tileStore.currentConfig
+    ) {
         const cfg = this.tileStore.currentConfig;
-        const xField = cfg.x.field;
-        const yField = cfg.y.field;
+        const xField = axes.x.field;
+        const yField = axes.y.field;
         const isXSpatial = xField === 'x_u16' || xField === 'y_u16';
         const isYSpatial = yField === 'y_u16' || yField === 'x_u16';
 
@@ -667,6 +698,7 @@ export class ViewerLayer implements DeepgraphPlot {
         this.tileStore.filterExtraField2 = next2;
 
         if (changed) {
+            this.tileStore.hideSlotsMissingAxes();
             const activeCols = this.tileStore.getActiveColumns(this.tileStore.currentConfig);
             this.session.setRequestedColumns(activeCols);
         }
@@ -699,28 +731,28 @@ export class ViewerLayer implements DeepgraphPlot {
     }
 
     private buildCurrentGeometryClause(): SelectionGeometryClause {
-        const vs = this.viewState.snapshot();
+        const drawn = this.getDrawnAxesState();
         const f = this.filterResources.currentFilter;
         if (f?.lasso && f.lasso.points.length >= 3) {
             return {
                 kind: 'lasso',
-                xField: vs.xField,
-                yField: vs.yField,
+                xField: drawn.xField,
+                yField: drawn.yField,
                 lasso: { points: f.lasso.points.map((p) => [p[0], p[1]] as const) },
             };
         }
         if (f?.rect) {
             return {
                 kind: 'rect',
-                xField: vs.xField,
-                yField: vs.yField,
+                xField: drawn.xField,
+                yField: drawn.yField,
                 rect: { ...f.rect },
             };
         }
         return {
             kind: 'none',
-            xField: vs.xField,
-            yField: vs.yField,
+            xField: drawn.xField,
+            yField: drawn.yField,
         };
     }
 
@@ -907,11 +939,11 @@ export class ViewerLayer implements DeepgraphPlot {
                 this.filterResources.currentFilter = hasAnyFilterClause(next) ? next : null;
                 this.renderLoop.markDirty();
 
-                const vs = this.viewState.snapshot();
+                const drawn = this.getDrawnAxesState();
                 const noneClause: SelectionGeometryClause = {
                     kind: 'none',
-                    xField: vs.xField,
-                    yField: vs.yField,
+                    xField: drawn.xField,
+                    yField: drawn.yField,
                 };
                 this.emit('brush', noneClause);
                 this.emit('select', {
@@ -948,11 +980,12 @@ export class ViewerLayer implements DeepgraphPlot {
         this.renderLoop.markDirty();
         this.emit('brush', clause);
 
+        const drawn = this.getDrawnAxesState();
         if (
             this.enableRowIdIndex &&
             this.maxSelectedRowIds !== 0 &&
-            this.viewState.isSpatialX &&
-            this.viewState.isSpatialY
+            drawn.isSpatialX &&
+            drawn.isSpatialY
         ) {
             const gen = this.loadGeneration;
             const sess = this.session;
@@ -961,7 +994,7 @@ export class ViewerLayer implements DeepgraphPlot {
                     {
                         rect: clause.rect ?? null,
                         lasso: clause.lasso?.points ?? null,
-                        effectiveFlipY: this.viewState.effectiveFlipY,
+                        effectiveFlipY: drawn.effectiveFlipY,
                     },
                     this.maxSelectedRowIds
                 )
@@ -1531,6 +1564,7 @@ export class ViewerLayer implements DeepgraphPlot {
             this.enableRowIdIndex = true;
             session.setRetainRowIds(true);
         }
+        this.tileStore.resetTransition();
         this.tileStore.setRootBounds(session.summary.rootBounds);
         this.tileStore.colOrigins = { ...session.colOrigins };
         if (Object.keys(session.summary.categories).length > 0) {
@@ -1735,7 +1769,7 @@ export class ViewerLayer implements DeepgraphPlot {
         const yNorm = (tileY + yU16 / 65535.0) * scale;
         const db = this.session.summary.dataBounds;
         const rb = this.session.summary.rootBounds;
-        const effFlip = this.viewState.effectiveFlipY;
+        const effFlip = this.getDrawnAxesState().effectiveFlipY;
         return {
             spatialX: db
                 ? db.min_x + xNorm * (db.max_x - db.min_x)
@@ -1757,7 +1791,7 @@ export class ViewerLayer implements DeepgraphPlot {
         spatialY: number,
         attrs: Record<string, unknown>
     ): PointHitEvent {
-        const vs = this.viewState.snapshot();
+        const drawn = this.getDrawnAxesState();
         const resolveAxisHitCoord = (field: string | null, fallbackSpatial: number): number => {
             if (!field) return fallbackSpatial;
             if (field === 'x_u16') return spatialX;
@@ -1771,14 +1805,15 @@ export class ViewerLayer implements DeepgraphPlot {
             }
             return fallbackSpatial;
         };
-        const isOptical = vs.pipeline === 'optical' || this.tileStore.computeMode === 0;
+        const isOpticalSpatial =
+            this.tileStore.computeMode === 0 && drawn.isSpatialX && drawn.isSpatialY;
         return {
             rowId,
             ...(rowIdBigInt !== undefined ? { rowIdBigInt } : {}),
             screenX: cssX,
             screenY: cssY,
-            dataX: isOptical ? spatialX : resolveAxisHitCoord(vs.xField, spatialX),
-            dataY: isOptical ? spatialY : resolveAxisHitCoord(vs.yField, spatialY),
+            dataX: isOpticalSpatial ? spatialX : resolveAxisHitCoord(drawn.xField, spatialX),
+            dataY: isOpticalSpatial ? spatialY : resolveAxisHitCoord(drawn.yField, spatialY),
             spatialX,
             spatialY,
             attributes: attrs,
@@ -1937,12 +1972,12 @@ export class ViewerLayer implements DeepgraphPlot {
                 nearNeighbor !== null &&
                 (!winner || nearNeighbor.distCssPx + 0.75 < winner.distCssPx);
 
-            const vs = this.viewState.snapshot();
+            const drawn = this.getDrawnAxesState();
             if (!winner && !useNeighborHit) {
                 const noneClause: SelectionGeometryClause = {
                     kind: 'none',
-                    xField: vs.xField,
-                    yField: vs.yField,
+                    xField: drawn.xField,
+                    yField: drawn.yField,
                 };
                 let clearedBrushOrLasso = false;
                 if (this.rendererWrapper.interactionMode === 'pan') {
@@ -2021,7 +2056,7 @@ export class ViewerLayer implements DeepgraphPlot {
             this.emit('click', resolved.hit);
             this.emit('select', {
                 points: [resolved.hit],
-                clause: { kind: 'point', xField: vs.xField, yField: vs.yField },
+                clause: { kind: 'point', xField: drawn.xField, yField: drawn.yField },
                 rowIds: [resolved.hit.rowId],
                 ...(resolved.hit.rowIdBigInt !== undefined
                     ? { rowIdsBigInt: [resolved.hit.rowIdBigInt] }
@@ -2212,7 +2247,19 @@ export class ViewerLayer implements DeepgraphPlot {
 
     public canApplyFilterOnGpu(filter: DeepgraphFilter | null): boolean {
         if (!filter) return true;
-        return planGpuFilterExecution(filter, this.getGpuFilterCapabilityContext()).supported;
+        if (!planGpuFilterExecution(filter, this.getGpuFilterCapabilityContext()).supported) {
+            return false;
+        }
+        if (
+            this.tileStore.queuedAxes &&
+            !planGpuFilterExecution(
+                filter,
+                this.getGpuFilterCapabilityContext(this.tileStore.queuedAxes)
+            ).supported
+        ) {
+            return false;
+        }
+        return true;
     }
 
     public setFilter(filter: DeepgraphFilter | null): void {
@@ -2419,13 +2466,14 @@ export class ViewerLayer implements DeepgraphPlot {
         }
         const effCap = maxCount !== undefined ? maxCount : this.maxSelectedRowIds;
         const f = this.filterResources.currentFilter;
-        if (f && (f.rect || f.lasso) && this.viewState.isSpatialX && this.viewState.isSpatialY) {
+        const drawn = this.getDrawnAxesState();
+        if (f && (f.rect || f.lasso) && drawn.isSpatialX && drawn.isSpatialY) {
             this.enableRowIdIndex = true;
             return this.session.queryLoadedSpatialSelection(
                 {
                     rect: f.rect ?? null,
                     lasso: f.lasso?.points ?? null,
-                    effectiveFlipY: this.viewState.effectiveFlipY,
+                    effectiveFlipY: drawn.effectiveFlipY,
                 },
                 effCap
             );

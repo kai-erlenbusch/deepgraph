@@ -140,6 +140,7 @@ export class RenderLoop {
             this.hasPendingUpdates ||
             session.cacheChanged ||
             store.isTransitioning ||
+            Boolean(store.queuedAxes) ||
             store.isDiscScaleSettled === false ||
             this.edgeOverlay.isPulseAnimated ||
             this.lastViewKey !== this.buildViewKey()
@@ -273,6 +274,7 @@ export class RenderLoop {
                 const sinceLastDrawMs = this.drewLastTick ? t0 - this.lastDrawTime : 0;
                 this.lastDrawTime = t0;
                 this.overlayDirty = false;
+                this.tileStore.advanceTransitions?.(t0);
                 this.rendererWrapper.updateCameraUniforms();
                 this.lastViewKey = this.buildViewKey();
 
@@ -288,7 +290,18 @@ export class RenderLoop {
                         Math.floor(currentZoom) + this.viewState.currentDetailOffset
                     )
                 );
-                const camHash = `${cam.position.x},${cam.position.y},${cam.zoom},${cam.left},${cam.right},${currentZ},${this.viewState.effectiveFlipY},${this.viewState.isSpatialX},${this.viewState.isSpatialY}`;
+                const storeCfg = this.tileStore.queuedAxes ? this.tileStore.currentConfig : null;
+                const drawFlipY =
+                    storeCfg && storeCfg.y.field === 'y_u16'
+                        ? storeCfg.y.range[0] < storeCfg.y.range[1]
+                        : this.viewState.effectiveFlipY;
+                const drawSpatialX = storeCfg
+                    ? storeCfg.x.field === 'x_u16' || storeCfg.x.field === 'y_u16'
+                    : this.viewState.isSpatialX;
+                const drawSpatialY = storeCfg
+                    ? storeCfg.y.field === 'y_u16' || storeCfg.y.field === 'x_u16'
+                    : this.viewState.isSpatialY;
+                const camHash = `${cam.position.x},${cam.position.y},${cam.zoom},${cam.left},${cam.right},${currentZ},${drawFlipY},${drawSpatialX},${drawSpatialY}`;
 
                 if (
                     this.lastCamHash !== camHash ||
@@ -305,9 +318,9 @@ export class RenderLoop {
                     this.activeVisibleTiles = session.getVisibleTiles(
                         frustumBox,
                         currentZ,
-                        this.viewState.effectiveFlipY,
-                        this.viewState.isSpatialX,
-                        this.viewState.isSpatialY
+                        drawFlipY,
+                        drawSpatialX,
+                        drawSpatialY
                     );
 
                     t1 = performance.now();
@@ -322,7 +335,7 @@ export class RenderLoop {
                 const t2 = performance.now();
                 this.tileStore.updateFrameState(
                     cam.zoom,
-                    t2,
+                    t0,
                     this.rendererWrapper.baseZoom
                 );
                 const projContexts = this.getProjectionContexts(session);

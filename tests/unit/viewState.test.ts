@@ -291,4 +291,263 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
         vs.applyEncoding(vs.toEncoding());
         assert.equal(vs.snapshot().maxDiscPixels, null);
     });
+
+    it('reverses or settles mid-flight axis transitions in TileGpuStore without position jumps across 800+ random changes', async () => {
+        const prevUsage = (globalThis as any).GPUBufferUsage;
+        if (!prevUsage) {
+            (globalThis as any).GPUBufferUsage = { STORAGE: 128, COPY_DST: 8, COPY_SRC: 4 };
+        }
+        const realNow = performance.now.bind(performance);
+        let fakeNow = 10_000;
+        (performance as any).now = () => fakeNow;
+        try {
+            const { TileGpuStore } = await import('../../src/core/TileGpuStore.ts');
+            const fakeDevice: any = {
+                createBuffer: ({ size }: { size: number }) => ({ size, destroy() {} }),
+                queue: { writeBuffer() {} },
+            };
+            const store = new TileGpuStore(
+                fakeDevice,
+                { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                8
+            );
+            const session = makeMockSession({
+                rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                dataBounds: undefined,
+            });
+            const vs = new ViewState();
+            vs.initFromSession(session);
+            vs.syncToTileStore(store, session, false);
+
+            let seed = 7;
+            const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+            const rows = Array.from({ length: 40 }, () => ({
+                x_u16: rnd(),
+                y_u16: rnd(),
+                cad_x: -500 + rnd() * 2000,
+                bp_rp: -0.5 + rnd() * 5.0,
+                model: Math.floor(rnd() * 4),
+            }));
+            const views = [
+                { x: null, y: null, flipY: false },
+                {
+                    x: { field: 'cad_x', domain: [-500, 1500] as [number, number] },
+                    y: { field: 'model', domain: [-0.5, 3.5] as [number, number] },
+                    flipY: true,
+                },
+                {
+                    x: { field: 'model', domain: [-0.5, 3.5] as [number, number] },
+                    y: { field: 'bp_rp', domain: [-0.5, 4.5] as [number, number] },
+                    flipY: false,
+                },
+                {
+                    x: null,
+                    y: { field: 'bp_rp', domain: [-0.5, 4.5] as [number, number] },
+                    flipY: false,
+                },
+            ];
+
+            const projectAxis = (a: any, r: Record<string, number>) => {
+                const u =
+                    a.field === 'x_u16' || a.field === 'y_u16'
+                        ? r[a.field]
+                        : (r[a.field] - a.domain[0]) / (a.domain[1] - a.domain[0]);
+                return a.range[0] + u * (a.range[1] - a.range[0]);
+            };
+            const samplePositions = () => {
+                const t = store.isTransitioning ? store.transitionT : 1.0;
+                return rows.map((r) => {
+                    const ax0 = projectAxis(store.previousConfig.x, r);
+                    const ax1 = projectAxis(store.currentConfig.x, r);
+                    const ay0 = projectAxis(store.previousConfig.y, r);
+                    const ay1 = projectAxis(store.currentConfig.y, r);
+                    return [ax0 + (ax1 - ax0) * t, ay0 + (ay1 - ay0) * t] as const;
+                });
+            };
+            const applyView = (enc: any, animate = true) => {
+                vs.applyEncoding(enc, session.summary.stats, session.summary.categories);
+                vs.syncToTileStore(store, session, animate);
+            };
+
+            // 1. Exact instant-continuity check at 25%, 45%, 65% for reversal AND third-view handoff
+            for (const frac of [0.25, 0.45, 0.65]) {
+                for (const targetIdx of [0, 2]) {
+                    applyView(views[0], false);
+                    store.resetTransition();
+                    applyView(views[1], true);
+                    fakeNow += 2000 * frac;
+                    store.updateFrameState(1.0, fakeNow);
+                    const before = samplePositions();
+                    applyView(views[targetIdx], true);
+                    const after = samplePositions();
+                    for (let i = 0; i < before.length; i++) {
+                        assert.ok(
+                            Math.hypot(after[i][0] - before[i][0], after[i][1] - before[i][1]) <
+                                1e-12,
+                            `expected 0 jump at ${frac * 100}% -> view ${targetIdx}`
+                        );
+                    }
+                    // Colour change while third view waits must preserve queuedAxes
+                    if (targetIdx === 2) {
+                        assert.ok(store.queuedAxes !== null);
+                        const activeCols = store.getActiveColumns();
+                        assert.ok(activeCols.includes('bp_rp'), 'waiting view column requested immediately');
+                        applyView({ color: { field: 'bp_rp', scale: 'turbo' } }, true);
+                        assert.ok(store.queuedAxes !== null, 'colour update keeps third view waiting');
+                    }
+                    const tChange = fakeNow;
+                    while ((store.isTransitioning || store.queuedAxes) && fakeNow - tChange < 5000) {
+                        fakeNow += 4;
+                        store.updateFrameState(1.0, fakeNow);
+                    }
+                    assert.ok(fakeNow - tChange <= 2260, `took ${fakeNow - tChange} ms`);
+                    const wantX = views[targetIdx].x?.field ?? 'x_u16';
+                    const wantY = views[targetIdx].y?.field ?? 'y_u16';
+                    assert.equal(store.currentConfig.x.field, wantX);
+                    assert.equal(store.currentConfig.y.field, wantY);
+                }
+            }
+
+            // 2. 200 random multi-click sequences (800+ view switches) stepped in 4 ms increments
+            let jumps = 0;
+            let biggestStep = 0;
+            let wrongFinal = 0;
+            let clicks = 0;
+            let longestMs = 0;
+
+            for (let q = 0; q < 200; q++) {
+                let last = samplePositions();
+                const n = 2 + Math.floor(rnd() * 6);
+                let vIdx = 0;
+                for (let k = 0; k < n; k++) {
+                    vIdx = Math.floor(rnd() * views.length);
+                    applyView(views[vIdx], true);
+                    clicks++;
+                    const immediate = samplePositions();
+                    let stepMax = 0;
+                    for (let r = 0; r < immediate.length; r++) {
+                        stepMax = Math.max(
+                            stepMax,
+                            Math.hypot(immediate[r][0] - last[r][0], immediate[r][1] - last[r][1]) /
+                                2
+                        );
+                    }
+                    last = immediate;
+                    const steps = 5 + Math.floor(rnd() * (k === n - 1 ? 1 : 400));
+                    for (let s = 0; s < steps; s++) {
+                        fakeNow += 4;
+                        store.updateFrameState(1.0, fakeNow);
+                        const cur = samplePositions();
+                        for (let r = 0; r < cur.length; r++) {
+                            stepMax = Math.max(
+                                stepMax,
+                                Math.hypot(cur[r][0] - last[r][0], cur[r][1] - last[r][1]) / 2
+                            );
+                        }
+                        last = cur;
+                    }
+                    if (stepMax > 0.05) jumps++;
+                    biggestStep = Math.max(biggestStep, stepMax);
+                }
+                const t0 = fakeNow;
+                while ((store.isTransitioning || store.queuedAxes) && fakeNow - t0 < 9000) {
+                    fakeNow += 4;
+                    store.updateFrameState(1.0, fakeNow);
+                    const cur = samplePositions();
+                    for (let r = 0; r < cur.length; r++) {
+                        biggestStep = Math.max(
+                            biggestStep,
+                            Math.hypot(cur[r][0] - last[r][0], cur[r][1] - last[r][1]) / 2
+                        );
+                    }
+                    last = cur;
+                }
+                longestMs = Math.max(longestMs, fakeNow - t0);
+                const wantX = views[vIdx].x?.field ?? 'x_u16';
+                const wantY = views[vIdx].y?.field ?? 'y_u16';
+                if (
+                    store.currentConfig.x.field !== wantX ||
+                    store.currentConfig.y.field !== wantY
+                ) {
+                    wrongFinal++;
+                }
+            }
+
+            assert.ok(clicks >= 800);
+            assert.equal(jumps, 0);
+            assert.equal(wrongFinal, 0);
+            assert.ok(biggestStep < 0.05, `expected <5% step, got ${(biggestStep * 100).toFixed(2)}%`);
+            assert.ok(longestMs <= 2260, `expected <=2260 ms to rest, got ${longestMs} ms`);
+
+            // 3. resetTransition() drops any waiting view and running transition cleanly
+            applyView(views[0], false);
+            store.resetTransition();
+            applyView(views[1], true);
+            fakeNow += 600;
+            store.updateFrameState(1.0, fakeNow);
+            applyView(views[2], true);
+            assert.ok(store.queuedAxes !== null);
+            store.resetTransition();
+            assert.equal(store.queuedAxes, null);
+            assert.equal(store.isTransitioning, false);
+            assert.equal(store.transitionT, 1.0);
+
+            // 4. Synchronous back-to-back axis switches in the same tick (`rawMoveProgress === 0`)
+            //    must collapse directly from `previousConfig` without queuing a settle or requesting
+            //    unused intermediate columns (`unix_ts`, `cad_y`), and `!animateAxes` snaps when axes differ.
+            applyView(views[0], false);
+            store.resetTransition();
+            applyView(
+                {
+                    x: { field: 'unix_ts', domain: [1_710_000_000, 1_710_003_600] },
+                    y: { field: 'cad_y', domain: [100, 900] },
+                },
+                true
+            ); // intermediate at fakeNow (progress = 0)
+            applyView(views[3], true); // immediate override `x: null, y: bp_rp` at exact same fakeNow
+            assert.equal(store.queuedAxes, null, '0-progress override must not queue a settle');
+            assert.equal(store.previousConfig.x.field, 'x_u16');
+            assert.equal(store.currentConfig.y.field, 'bp_rp');
+            assert.equal(
+                store.getActiveColumns().includes('unix_ts'),
+                false,
+                'unrendered intermediate column unix_ts must not be requested'
+            );
+            assert.equal(
+                store.getActiveColumns().includes('cad_y'),
+                false,
+                'unrendered intermediate column cad_y must not be requested'
+            );
+
+            // A -> B -> A at progress = 0 returns immediately to rest at A
+            applyView(views[0], false);
+            store.resetTransition();
+            applyView(views[1], true);
+            applyView(views[0], true);
+            assert.equal(store.isTransitioning, false);
+            assert.equal(store.queuedAxes, null);
+            assert.equal(store.transitionT, 1.0);
+
+            // Explicit non-animated update (`animateAxes = false`) to different axes while queuedAxes
+            // is waiting snaps immediately instead of leaving a shortened settle running
+            applyView(views[1], true);
+            fakeNow += 400;
+            store.updateFrameState(1.0, fakeNow);
+            applyView(views[2], true);
+            assert.ok(store.queuedAxes !== null);
+            applyView(views[0], false);
+            assert.equal(store.queuedAxes, null);
+            assert.equal(store.isTransitioning, false);
+            assert.equal(store.transitionT, 1.0);
+
+            store.dispose();
+        } finally {
+            (performance as any).now = realNow;
+            if (prevUsage === undefined) {
+                delete (globalThis as any).GPUBufferUsage;
+            } else {
+                (globalThis as any).GPUBufferUsage = prevUsage;
+            }
+        }
+    });
 });
