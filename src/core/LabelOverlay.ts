@@ -1,10 +1,12 @@
 import type {
+    DeepgraphFilter,
     EdgeSpec,
     LabelSpec,
     LabelStyleOptions,
     PointHitEvent,
 } from '../lib/types.ts';
 import {
+    evaluatePointMatchesFilterCpu,
     parseOptionalRowId64,
     projectDataToWorld64,
     type AxisProjectionContext,
@@ -46,6 +48,13 @@ export interface CulledLabelPill {
     kind: 'cluster' | 'node';
     colorHex: number | null;
     dimmed: boolean;
+}
+
+export interface LabelFilterContext {
+    filter: DeepgraphFilter | null;
+    hasUserRowIdFilter: boolean;
+    userUnselectedOpacity: number;
+    isRowIdAllowed?: (rowId64: bigint | null, spec: LabelSpec) => boolean;
 }
 
 export interface ScreenSpaceLabelCullParams {
@@ -245,6 +254,9 @@ export function cullScreenSpaceLabels(params: ScreenSpaceLabelCullParams): Culle
     const transT = Math.max(0, Math.min(1, params.transitionT ?? 1));
 
     const sorted = [...params.candidates].sort((a, b) => {
+        const da = a.dimmed ? 1 : 0;
+        const db = b.dimmed ? 1 : 0;
+        if (da !== db) return da - db;
         if (b.tier !== a.tier) return b.tier - a.tier;
         const pa = Number.isFinite(a.spec.priority) ? Number(a.spec.priority) : 0;
         const pb = Number.isFinite(b.spec.priority) ? Number(b.spec.priority) : 0;
@@ -450,6 +462,27 @@ export class LabelOverlay {
             this.focusHubSpec !== null ||
             this.focusNeighborSpecs.length > 0
         );
+    }
+
+    public collectProbedRowIds(): bigint[] {
+        const out: bigint[] = [];
+        const seen = new Set<bigint>();
+        const pushSpec = (spec: LabelSpec | null | undefined) => {
+            if (!spec || spec.id === undefined) return;
+            const id64 = parseOptionalRowId64(spec.id);
+            if (id64 !== null && !seen.has(id64)) {
+                seen.add(id64);
+                out.push(id64);
+            }
+        };
+        if (this.focusHubSpec) pushSpec(this.focusHubSpec);
+        for (let i = 0; i < this.focusNeighborSpecs.length; i++) {
+            pushSpec(this.focusNeighborSpecs[i]);
+        }
+        for (let i = 0; i < this.userSpecs.length; i++) {
+            pushSpec(this.userSpecs[i]);
+        }
+        return out;
     }
 
     public setLabels(
@@ -828,7 +861,8 @@ export class LabelOverlay {
         tileStore: TileGpuStore,
         projCtx: AxisProjectionContext,
         prevProjCtx: AxisProjectionContext | null,
-        egoIsolationActive: boolean
+        egoIsolationActive: boolean,
+        filterCtx?: LabelFilterContext
     ): void {
         if (this.disposed) return;
         if (!this.hasAnyLabels) {
@@ -840,6 +874,43 @@ export class LabelOverlay {
         const { width: cssW, height: cssH } = this.rendererWrapper.getContainerSize();
         this.syncViewportGeometry(cssW, cssH);
 
+        const activeFilter = filterCtx?.filter ?? null;
+        const hasUserRowIdFilter = Boolean(filterCtx?.hasUserRowIdFilter);
+        const hasActiveUserFilter = activeFilter !== null || hasUserRowIdFilter;
+        const hideUserRejected =
+            hasActiveUserFilter && (filterCtx?.userUnselectedOpacity ?? 0.0) <= 0.001;
+        const dicts = tileStore.categoricalDictionaries;
+
+        const matchesUserFilter = (spec: LabelSpec, id64: bigint | null): boolean => {
+            if (!hasActiveUserFilter) return true;
+            if (activeFilter !== null) {
+                const dataX = resolveLabelAxisCoord(spec, projCtx.xAxis.field, dicts);
+                const dataY = resolveLabelAxisCoord(spec, projCtx.yAxis.field, dicts);
+                if (dataX === null || dataY === null) return false;
+                if (
+                    !evaluatePointMatchesFilterCpu(
+                        dataX,
+                        dataY,
+                        spec.attributes ?? {},
+                        activeFilter,
+                        dicts,
+                        null,
+                        undefined,
+                        spec.x,
+                        spec.y
+                    )
+                ) {
+                    return false;
+                }
+            }
+            if (hasUserRowIdFilter && filterCtx?.isRowIdAllowed) {
+                if (!filterCtx.isRowIdAllowed(id64, spec)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         const candidates: LabelCandidateInput[] = [];
         const emittedFocusIds = new Set<bigint>();
         let orderIdx = 0;
@@ -847,39 +918,52 @@ export class LabelOverlay {
         if (this.focusHubSpec) {
             const hId = parseOptionalRowId64(this.focusHubSpec.id);
             if (hId !== null) emittedFocusIds.add(hId);
-            const autoHex = resolveAutoPillColorHex(this.focusHubSpec, tileStore);
-            candidates.push({
-                spec:
-                    autoHex !== null && this.focusHubSpec.colorHex === undefined
-                        ? { ...this.focusHubSpec, colorHex: autoHex }
-                        : this.focusHubSpec,
-                tier: 2,
-                orderIndex: orderIdx++,
-            });
+            const userOk = matchesUserFilter(this.focusHubSpec, hId);
+            if (userOk || !hideUserRejected) {
+                const autoHex = resolveAutoPillColorHex(this.focusHubSpec, tileStore);
+                candidates.push({
+                    spec:
+                        autoHex !== null && this.focusHubSpec.colorHex === undefined
+                            ? { ...this.focusHubSpec, colorHex: autoHex }
+                            : this.focusHubSpec,
+                    tier: 2,
+                    orderIndex: orderIdx++,
+                    ...(!userOk ? { dimmed: true } : {}),
+                });
+            }
         }
         for (let i = 0; i < this.focusNeighborSpecs.length; i++) {
             const nb = this.focusNeighborSpecs[i];
             const nId = parseOptionalRowId64(nb.id);
             if (nId !== null) emittedFocusIds.add(nId);
+            const userOk = matchesUserFilter(nb, nId);
+            if (!userOk && hideUserRejected) {
+                continue;
+            }
             const autoHex = resolveAutoPillColorHex(nb, tileStore);
             candidates.push({
                 spec: autoHex !== null && nb.colorHex === undefined ? { ...nb, colorHex: autoHex } : nb,
                 tier: 1,
                 orderIndex: orderIdx++,
+                ...(!userOk ? { dimmed: true } : {}),
             });
         }
 
         for (let i = 0; i < this.userSpecs.length; i++) {
             const rawU = this.userSpecs[i];
+            const uId = parseOptionalRowId64(rawU.id);
+            if (uId !== null && emittedFocusIds.has(uId)) {
+                continue;
+            }
+            const userOk = matchesUserFilter(rawU, uId);
+            if (!userOk && hideUserRejected) {
+                continue;
+            }
             const autoHex = resolveAutoPillColorHex(rawU, tileStore);
             const u =
                 autoHex !== null && rawU.colorHex === undefined
                     ? { ...rawU, colorHex: autoHex }
                     : rawU;
-            const uId = parseOptionalRowId64(u.id);
-            if (uId !== null && emittedFocusIds.has(uId)) {
-                continue;
-            }
             if (egoIsolationActive && this.focusIdSet.size > 0) {
                 if (u.kind === 'node') {
                     if (uId === null || !this.focusIdSet.has(uId)) {
@@ -889,6 +973,7 @@ export class LabelOverlay {
                         spec: u,
                         tier: 1,
                         orderIndex: orderIdx++,
+                        ...(!userOk ? { dimmed: true } : {}),
                     });
                     continue;
                 }
@@ -903,6 +988,7 @@ export class LabelOverlay {
                     spec: u,
                     tier: 0,
                     orderIndex: orderIdx++,
+                    ...(!userOk ? { dimmed: true } : {}),
                 });
             }
         }

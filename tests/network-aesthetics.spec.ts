@@ -13,6 +13,7 @@ import {
     uint64,
     utf8,
 } from '@uwdata/flechette';
+import { zxyToTileId } from 'pmtiles';
 
 const allowDgpu = process.env.DEEPGRAPH_ALLOW_DGPU === '1';
 const expectedPowerPref: 'high-performance' | 'low-power' = allowDgpu
@@ -178,6 +179,161 @@ function buildSingleTileArchiveB64(
     archive.set(metaBytes, metaOffset);
     archive.set(tileBytes, tileOffset);
 
+    return Buffer.from(archive).toString('base64');
+}
+
+function buildMultiTileArchiveB64(
+    tileRows: { z: number; x: number; y: number; rows: SyntheticFixtureRow[] }[],
+    categories: string[],
+    maxZoom = 3,
+    bounds = { min_x: -100, max_x: 100, min_y: -100, max_y: 100 }
+): string {
+    const catType = dictionary(utf8(), int8());
+    const types = {
+        row_id: uint64(),
+        x_u16: uint16(),
+        y_u16: uint16(),
+        group_cat: catType,
+        deg: float32(),
+        epoch_val: float64(),
+        name: utf8(),
+    };
+    const emptyTbl = tableFromArrays(
+        {
+            row_id: new BigUint64Array(0),
+            x_u16: new Uint16Array(0),
+            y_u16: new Uint16Array(0),
+            group_cat: [] as string[],
+            deg: new Float32Array(0),
+            epoch_val: new Float64Array(0),
+            name: [] as string[],
+        },
+        { types }
+    );
+    const schemaBytes: Uint8Array = tableToIPC(emptyTbl, { format: 'stream' })!;
+
+    const spanX = bounds.max_x - bounds.min_x;
+    const spanY = bounds.max_y - bounds.min_y;
+    let totalRows = 0;
+    const entries: { tileId: number; bytes: Uint8Array; offset: number; length: number }[] = [];
+
+    for (const tr of tileRows) {
+        const n = tr.rows.length;
+        totalRows += n;
+        const rowIds = new BigUint64Array(n);
+        const xU16 = new Uint16Array(n);
+        const yU16 = new Uint16Array(n);
+        const degArr = new Float32Array(n);
+        const epochArr = new Float64Array(n);
+        const namesArr: string[] = [];
+        const scale = Math.pow(0.5, tr.z);
+        const tileOffX = tr.x * scale;
+        const tileOffY = tr.y * scale;
+
+        for (let i = 0; i < n; i++) {
+            const r = tr.rows[i];
+            rowIds[i] = r.id;
+            const normX = (r.x - bounds.min_x) / spanX;
+            const normY = (bounds.max_y - r.y) / spanY;
+            const localX = (normX - tileOffX) / scale;
+            const localY = (normY - tileOffY) / scale;
+            xU16[i] = Math.max(0, Math.min(65535, Math.round(localX * 65535)));
+            yU16[i] = Math.max(0, Math.min(65535, Math.round(localY * 65535)));
+            degArr[i] = r.deg;
+            epochArr[i] = r.epochVal;
+            namesArr.push(r.name);
+        }
+
+        const tbl = tableFromArrays(
+            {
+                row_id: rowIds,
+                x_u16: xU16,
+                y_u16: yU16,
+                group_cat: tr.rows.map((r) => categories[r.catIdx]),
+                deg: degArr,
+                epoch_val: epochArr,
+                name: namesArr,
+            },
+            { types }
+        );
+        const bytes: Uint8Array = tableToIPC(tbl, { format: 'stream' })!;
+        entries.push({
+            tileId: zxyToTileId(tr.z, tr.x, tr.y),
+            bytes,
+            offset: 0,
+            length: bytes.byteLength,
+        });
+    }
+
+    entries.sort((a, b) => a.tileId - b.tileId);
+    let curOff = 0;
+    for (const e of entries) {
+        e.offset = curOff;
+        curOff += e.length;
+    }
+
+    const dirArr: number[] = [];
+    writeVarint(dirArr, entries.length);
+    let prevId = 0;
+    for (const e of entries) {
+        writeVarint(dirArr, e.tileId - prevId);
+        prevId = e.tileId;
+    }
+    for (let i = 0; i < entries.length; i++) writeVarint(dirArr, 1);
+    for (const e of entries) writeVarint(dirArr, e.length);
+    for (let i = 0; i < entries.length; i++) {
+        writeVarint(
+            dirArr,
+            i > 0 && entries[i].offset === entries[i - 1].offset + entries[i - 1].length
+                ? 0
+                : entries[i].offset + 1
+        );
+    }
+    const dirBytes = new Uint8Array(dirArr);
+
+    const metaJson = JSON.stringify({
+        format: 'arrowtiles',
+        version: '0.1',
+        tiling: 'quadtree-2d',
+        required_features: [],
+        total_rows: totalRows,
+        bounds,
+        arrow_schema: Buffer.from(schemaBytes).toString('base64'),
+        stats: {
+            group_cat: { type: 'categorical', categories },
+            deg: { type: 'numeric', min: 0, max: 100 },
+            epoch_val: { type: 'numeric', min: 0, max: 100 },
+        },
+    });
+    const metaBytes = Buffer.from(metaJson, 'utf8');
+
+    const headerLen = 127;
+    const dirOffset = headerLen;
+    const metaOffset = dirOffset + dirBytes.byteLength;
+    const tileOffset = metaOffset + metaBytes.byteLength;
+    const archive = new Uint8Array(tileOffset + curOff);
+    archive.set([0x50, 0x4d, 0x54, 0x69, 0x6c, 0x65, 0x73, 3], 0);
+    const dv = new DataView(archive.buffer);
+    dv.setBigUint64(8, BigInt(dirOffset), true);
+    dv.setBigUint64(16, BigInt(dirBytes.byteLength), true);
+    dv.setBigUint64(24, BigInt(metaOffset), true);
+    dv.setBigUint64(32, BigInt(metaBytes.byteLength), true);
+    dv.setBigUint64(56, BigInt(tileOffset), true);
+    dv.setBigUint64(64, BigInt(curOff), true);
+    dv.setBigUint64(72, BigInt(entries.length), true);
+    dv.setBigUint64(80, BigInt(entries.length), true);
+    dv.setBigUint64(88, BigInt(entries.length), true);
+    archive[96] = 1;
+    archive[97] = 1;
+    archive[98] = 1;
+    archive[99] = 0;
+    archive[100] = 0;
+    archive[101] = maxZoom;
+    archive.set(dirBytes, dirOffset);
+    archive.set(metaBytes, metaOffset);
+    for (const e of entries) {
+        archive.set(e.bytes, tileOffset + e.offset);
+    }
     return Buffer.from(archive).toString('base64');
 }
 
@@ -2677,6 +2833,551 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
         }
         expect(result.afterOutsideClickSelectedId).toBeNull();
         expect(result.afterOutsideClickIsolated).toBe(false);
+        expect(result.gpuStats.liveDevices).toBe(0);
+        expect(result.gpuStats.liveBuffers).toBe(0);
+        expect(result.gpuStats.liveBytes).toBe(0);
+        expect(pageErrors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+    });
+
+    test('Commit 6 (M2): LabelOverlay hides non-matching pills under 0% category/row_id filters, dims & deprioritizes under unselectedOpacity > 0, and restores on clear', async ({
+        page,
+    }) => {
+        test.setTimeout(90000);
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+
+        await page.setViewportSize({ width: 960, height: 640 });
+        await page.route('**/__commit6_label_filters.html', (route) =>
+            route.fulfill({
+                status: 200,
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><html><body style="margin:0;background:#121621">
+                    <div id="stage" style="width:960px;height:640px;"></div>
+                </body></html>`,
+            })
+        );
+        await page.goto('/__commit6_label_filters.html');
+
+        const cats = Array.from({ length: 10 }, (_, i) => `g${i}`);
+        const rows: SyntheticFixtureRow[] = [];
+        for (let i = 0; i < 10; i++) {
+            const gx = -72 + (i % 5) * 36;
+            const gy = i < 5 ? 60 : -15;
+            rows.push({
+                id: BigInt(100 + i),
+                x: gx,
+                y: gy,
+                catIdx: i,
+                deg: 40 + i,
+                epochVal: i,
+                name: `Author ${i}`,
+            });
+        }
+        const b64 = buildSingleTileArchiveB64(rows, cats);
+
+        const multiTileDefs: { z: number; x: number; y: number; rows: SyntheticFixtureRow[] }[] = [
+            {
+                z: 0,
+                x: 0,
+                y: 0,
+                rows: [{ id: 9000n, x: 0, y: 0, catIdx: 0, deg: 50, epochVal: 1, name: 'Root0' }],
+            },
+        ];
+        for (const pz of [1, 2]) {
+            const dim = 1 << pz;
+            for (let tx = 0; tx < dim; tx++) {
+                for (let ty = 0; ty < dim; ty++) {
+                    const cx = -100 + ((tx + 0.5) / dim) * 200;
+                    const cy = 100 - ((ty + 0.5) / dim) * 200;
+                    multiTileDefs.push({
+                        z: pz,
+                        x: tx,
+                        y: ty,
+                        rows: [
+                            {
+                                id: BigInt(8000 + pz * 100 + tx * dim + ty),
+                                x: cx,
+                                y: cy,
+                                catIdx: 0,
+                                deg: 50,
+                                epochVal: 1,
+                                name: `Ov_${pz}_${tx}_${ty}`,
+                            },
+                        ],
+                    });
+                }
+            }
+        }
+        for (let tx = 0; tx < 8; tx++) {
+            for (let ty = 0; ty < 8; ty++) {
+                const cx = -100 + ((tx + 0.5) / 8) * 200;
+                const cy = 100 - ((ty + 0.5) / 8) * 200;
+                const is300 = tx === 0 && ty === 0;
+                const is377 = tx === 7 && ty === 7;
+                multiTileDefs.push({
+                    z: 3,
+                    x: tx,
+                    y: ty,
+                    rows: [
+                        {
+                            id: is300 ? 3001n : is377 ? 3077n : BigInt(4000 + tx * 8 + ty),
+                            x: cx,
+                            y: cy,
+                            catIdx: is300 ? 1 : is377 ? 2 : 3,
+                            deg: 55,
+                            epochVal: tx * 8 + ty,
+                            name: is300 ? 'Leaf300' : is377 ? 'Leaf377' : `Fill_${tx}_${ty}`,
+                        },
+                    ],
+                });
+            }
+        }
+        const multiB64 = buildMultiTileArchiveB64(multiTileDefs, ['g0', 'g1', 'g2', 'g3'], 3);
+
+        const result = await page.evaluate(
+            async ({ pref, b64Data, multiB64Data }) => {
+                const { installGpuStatsInstrumentation, getGpuStats } = await import(
+                    '/tests/helpers/gpuStats.ts'
+                );
+                installGpuStatsInstrumentation();
+                const { Deepgraph } = await import('/src/index.ts');
+                const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+
+                const bin = atob(b64Data);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                let tileFetchDelayMs = 0;
+                const source = {
+                    key: 'commit6-label-filters',
+                    async getBytes(offset: number, length: number) {
+                        if (tileFetchDelayMs > 0) {
+                            await new Promise((r) => setTimeout(r, tileFetchDelayMs));
+                        }
+                        const s = Math.max(0, Math.min(bytes.byteLength, offset));
+                        const e = Math.max(s, Math.min(bytes.byteLength, s + length));
+                        return { data: bytes.slice(s, e).buffer };
+                    },
+                };
+
+                const labels = [];
+                for (let i = 0; i < 10; i++) {
+                    const gx = -72 + (i % 5) * 36;
+                    const gy = i < 5 ? 60 : -15;
+                    labels.push({
+                        id: `comm_${i}`,
+                        text: `Group ${i}`,
+                        x: gx,
+                        y: gy,
+                        priority: 1000 - i,
+                        kind: 'cluster' as const,
+                        attributes: { group_cat: `g${i}` },
+                    });
+                    labels.push({
+                        id: 100 + i,
+                        text: `Author ${i}`,
+                        x: gx,
+                        y: gy - 32,
+                        priority: 100 - i,
+                        kind: 'node' as const,
+                        attributes: { group_cat: `g${i}`, deg: 40 + i },
+                    });
+                }
+
+                const stage = document.getElementById('stage')!;
+                const plot = await Deepgraph.create(stage, {
+                    url: source,
+                    powerPreference: pref,
+                    labels,
+                    labelStyle: {
+                        maxVisible: 28,
+                        collisionPaddingPx: 4,
+                    },
+                    encoding: {
+                        color: { field: 'group_cat' },
+                        size: { field: 'deg', domain: [0, 60], range: [6.0, 12.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#121621',
+                    },
+                });
+                const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+
+                const waitFrames = async (count = 1) => {
+                    for (let i = 0; i < count; i++) {
+                        await new Promise((r) =>
+                            requestAnimationFrame(() => requestAnimationFrame(r))
+                        );
+                    }
+                };
+
+                const dl = performance.now() + 5000;
+                while (performance.now() < dl) {
+                    const tm = diag.getTileManager();
+                    const shown = diag.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0
+                    );
+                    if (
+                        shown.length > 0 &&
+                        shown.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+                        tm.loadingTiles.size === 0
+                    ) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitFrames();
+
+                const readVisiblePills = () => {
+                    const nodes = Array.from(
+                        stage.querySelectorAll<HTMLDivElement>('.dg-label-pill')
+                    ).filter((el) => el.style.display !== 'none');
+                    return nodes.map((el) => ({
+                        text: el.textContent?.trim() ?? '',
+                        opacity: el.style.opacity,
+                    }));
+                };
+
+                const baselinePills = readVisiblePills();
+
+                // 1. 0% category filter down to single group `g3`: all 9 other groups & authors hide!
+                plot.setFilter({ categories: { group_cat: ['g3'] } });
+                await waitFrames();
+                const cat0PctPills = readVisiblePills();
+
+                // 2. Dimmed category filter (`unselectedOpacity: 0.12`) with `maxVisible: 2`:
+                //    `Group 3` & `Author 3` (even though `Author 3` has priority 97 < `Group 0`'s 1000!) win the 2 visible slots at opacity 1!
+                plot.setLabelStyle({ maxVisible: 4 });
+                plot.setFilter({
+                    categories: { group_cat: ['g3'] },
+                    unselectedOpacity: 0.12,
+                });
+                await waitFrames();
+                const catDimmedPills = readVisiblePills();
+
+                // Clear category filter & restore maxVisible
+                plot.setLabelStyle({ maxVisible: 28 });
+                plot.setFilter(null);
+                await waitFrames();
+                const afterCatClearPills = readVisiblePills();
+
+                // 3. 0% SQL / `row_id` subset filter (`[102, 107]`) with ALL 20 mixed `cluster` (`comm_*`) + `node` labels active:
+                //    both non-matching node pills AND empty-group `comm_*` cluster pills hide!
+                await plot.setFilteredRowIds([102, 107]);
+                await waitFrames();
+                const sql0PctMixedPills = readVisiblePills();
+
+                // 4. `marimo_research_network.py` SQL search setup (`setFilter({ unselectedOpacity: 0.10 })` + `setFilteredRowIds([102, 107])` with no `categories` clause):
+                //    active cluster & node matches (`Group 2`, `Group 7`, `Author 2`, `Author 7`) stay at opacity `1` and outrank higher-priority dimmed clusters (`Group 0`, `Group 1`)!
+                plot.setLabelStyle({ maxVisible: 6 });
+                plot.setFilter({ unselectedOpacity: 0.10 });
+                await waitFrames();
+                const sqlDimmedMixedPills = readVisiblePills();
+
+                // Restore 0% baseline & maxVisible, then verify empty SQL subset `[]` hides all pills!
+                plot.setFilter(null);
+                plot.setLabelStyle({ maxVisible: 28 });
+                await plot.setFilteredRowIds([]);
+                await waitFrames();
+                const sqlEmptyPills = readVisiblePills();
+
+                // Clearing `setFilteredRowIds(null)` restores full overview!
+                await plot.setFilteredRowIds(null);
+                await waitFrames();
+                const afterSqlClearPills = readVisiblePills();
+
+                plot.destroy();
+
+                // 5. Numeric `color.field` (`color: { field: 'deg' }`, so `'group_cat'` is NEVER an active GPU column buffer):
+                //    `kind: 'cluster'` pills (`attributes: { group_cat: 'g*' }`) MUST still filter accurately under `setFilteredRowIds`
+                //    via worker-compiled 512-bit category bitsets (`0` main-thread per-row loops)!
+                const numPlot = await Deepgraph.create(stage, {
+                    url: source,
+                    powerPreference: pref,
+                    labels,
+                    labelStyle: {
+                        maxVisible: 28,
+                        collisionPaddingPx: 4,
+                    },
+                    encoding: {
+                        color: { field: 'deg', scale: 'viridis' },
+                        size: { field: 'deg', domain: [0, 60], range: [6.0, 12.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#121621',
+                    },
+                });
+                await waitFrames(8);
+                const numDiag = (numPlot as any)[INTERNAL_DIAGNOSTICS]();
+                const hasGroupCatGpuBuf = numDiag.tileStore.slots.some(
+                    (s: any) => s && s.buffers.has('group_cat')
+                );
+
+                await numPlot.setFilteredRowIds([104, 108]);
+                await waitFrames();
+                const numColorSql0PctTexts = readVisiblePills()
+                    .map((p) => p.text)
+                    .sort();
+
+                // 5b. Column-reload zero-flash gate + diagnostics CPU byte accounting:
+                //     Switch `color.field` to `'epoch_val'` (never previously requested) while delaying tile Range fetch by 90 ms
+                //     so all GPU slots unload (`0` uploaded slots during reload). Hidden cluster pills (`Group 0..3, 5..7, 9`) MUST NOT flash!
+                const numCpuStats = numDiag.getCpuMemoryStats();
+                tileFetchDelayMs = 90;
+                numPlot.setEncoding({
+                    color: { field: 'epoch_val', scale: 'magma' },
+                    size: { field: 'deg', domain: [0, 60], range: [6.0, 12.0] },
+                    aggregation: 'points',
+                    pointShape: 'disc',
+                    backgroundColor: '#121621',
+                });
+                await waitFrames(1);
+                const midReloadActivePoints = numDiag.tileStore.getActivePointsCount();
+                const midReloadPillTexts = readVisiblePills()
+                    .map((p) => p.text)
+                    .sort();
+                tileFetchDelayMs = 0;
+                const reloadDl = performance.now() + 4000;
+                while (
+                    performance.now() < reloadDl &&
+                    numDiag.tileStore.getActivePointsCount() === 0
+                ) {
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitFrames();
+                const postReloadPillTexts = readVisiblePills()
+                    .map((p) => p.text)
+                    .sort();
+
+                numPlot.setLabelStyle({ maxVisible: 6 });
+                numPlot.setFilter({ unselectedOpacity: 0.10 });
+                await waitFrames();
+                const numColorSqlDimmedPills = readVisiblePills();
+
+                numPlot.destroy();
+
+                // 6. Multi-tile (`Z=0` + `64` `Z=3` leaf tiles, `maxTileCache: 32`, `egoFocusMode: 'arcs'` so `retainRowIds === false` initially)
+                //    under numeric `color: { field: 'deg' }`:
+                //    (a) In-flight worker `'decode'` race when `setFilteredRowIds([3001, 3077])` fires right as `3/0/0` is decoding, and
+                //    (b) Deep-zoom panning across > 35 `Z=3` tiles past `maxTileCache: 32`, verifying LRU eviction of `3/0/0` hides `Group 1`
+                //        while newly streamed `3/7/7` reveals `Group 2`!
+                const mBin = atob(multiB64Data);
+                const mBytes = new Uint8Array(mBin.length);
+                for (let i = 0; i < mBin.length; i++) mBytes[i] = mBin.charCodeAt(i);
+                let notifyLeafFetchStarted: (() => void) | null = null;
+                let delayNextLeafMs = 0;
+                const multiSource = {
+                    key: 'commit6-multitile-eviction',
+                    async getBytes(offset: number, length: number) {
+                        if (delayNextLeafMs > 0 && offset > 200) {
+                            const d = delayNextLeafMs;
+                            delayNextLeafMs = 0;
+                            notifyLeafFetchStarted?.();
+                            await new Promise((r) => setTimeout(r, d));
+                        }
+                        const s = Math.max(0, Math.min(mBytes.byteLength, offset));
+                        const e = Math.max(s, Math.min(mBytes.byteLength, s + length));
+                        return { data: mBytes.slice(s, e).buffer };
+                    },
+                };
+
+                const multiPlot = await Deepgraph.create(stage, {
+                    url: multiSource,
+                    powerPreference: pref,
+                    maxTileCache: 32,
+                    detailOffset: 0,
+                    egoFocusMode: 'arcs',
+                    encoding: {
+                        color: { field: 'deg', scale: 'viridis' },
+                        size: { field: 'deg', domain: [0, 100], range: [6.0, 10.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#121621',
+                    },
+                });
+                const mDiag = (multiPlot as any)[INTERNAL_DIAGNOSTICS]();
+                const rootDl = performance.now() + 4000;
+                while (
+                    performance.now() < rootDl &&
+                    !mDiag.tileStore.tileKeyToSlot.has('0/0/0')
+                ) {
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitFrames();
+
+                // Zoom into top-left `3/0/0` (`x=-87.5, y=87.5`) while `retainRowIds === false`, and trigger `setFilteredRowIds([3001, 3077])`
+                // concurrently while `3/0/0` is mid-flight!
+                delayNextLeafMs = 45;
+                const leafStarted = new Promise<void>((resolve) => {
+                    notifyLeafFetchStarted = resolve;
+                });
+                multiPlot.setViewport({ x: -87.5, y: 87.5, zoom: 18 });
+                await leafStarted;
+                const filterPromise = multiPlot.setFilteredRowIds([3001, 3077]);
+                await filterPromise;
+
+                const z300Dl = performance.now() + 4000;
+                while (
+                    performance.now() < z300Dl &&
+                    !mDiag.tileStore.tileKeyToSlot.has('3/0/0')
+                ) {
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitFrames();
+
+                const slot300 = mDiag.tileStore.tileKeyToSlot.get('3/0/0')!;
+                const mDicts = mDiag.tileStore.categoricalDictionaries;
+                const after300Stream = {
+                    hasGroupCatBuf: mDiag.tileStore.slots.some(
+                        (s: any) => s && s.buffers.has('group_cat')
+                    ),
+                    row3001Selected: mDiag.filterResources.isUserSlotRowSelected(slot300, 0),
+                    g0Present: mDiag.filterResources.isUserMaskCategoryPresent('group_cat', 'g0', mDicts),
+                    g1Present: mDiag.filterResources.isUserMaskCategoryPresent('group_cat', 'g1', mDicts),
+                    g2Present: mDiag.filterResources.isUserMaskCategoryPresent('group_cat', 'g2', mDicts),
+                    g3Present: mDiag.filterResources.isUserMaskCategoryPresent('group_cat', 'g3', mDicts),
+                };
+
+                // Sweep across `Z=3` tiles away from `(0,0)` to `(7,7)` so `3/0/0` is LRU-evicted (> 32 tiles incl. Z=0..2) and `3/7/7` streams in!
+                for (let tx = 2; tx < 8; tx++) {
+                    for (let ty = 2; ty < 8; ty++) {
+                        const cx = -100 + ((tx + 0.5) / 8) * 200;
+                        const cy = 100 - ((ty + 0.5) / 8) * 200;
+                        multiPlot.setViewport({ x: cx, y: cy, zoom: 18 });
+                        const tKey = `3/${tx}/${ty}`;
+                        const stepDl = performance.now() + 2000;
+                        while (
+                            performance.now() < stepDl &&
+                            !mDiag.tileStore.tileKeyToSlot.has(tKey)
+                        ) {
+                            await new Promise((r) => setTimeout(r, 10));
+                        }
+                        if (
+                            !mDiag.tileStore.tileKeyToSlot.has('3/0/0') &&
+                            tx === 7 &&
+                            ty === 7
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                await waitFrames();
+
+                const after377Sweep = {
+                    has300: mDiag.tileStore.tileKeyToSlot.has('3/0/0'),
+                    has377: mDiag.tileStore.tileKeyToSlot.has('3/7/7'),
+                    g0Present: mDiag.filterResources.isUserMaskCategoryPresent('group_cat', 'g0', mDicts),
+                    g1Present: mDiag.filterResources.isUserMaskCategoryPresent('group_cat', 'g1', mDicts),
+                    g2Present: mDiag.filterResources.isUserMaskCategoryPresent('group_cat', 'g2', mDicts),
+                    g3Present: mDiag.filterResources.isUserMaskCategoryPresent('group_cat', 'g3', mDicts),
+                };
+
+                multiPlot.destroy();
+
+                return {
+                    baselineCount: baselinePills.length,
+                    cat0PctTexts: cat0PctPills.map((p) => p.text).sort(),
+                    catDimmedPills,
+                    afterCatClearCount: afterCatClearPills.length,
+                    sql0PctMixedTexts: sql0PctMixedPills.map((p) => p.text).sort(),
+                    sqlDimmedMixedPills,
+                    sqlEmptyCount: sqlEmptyPills.length,
+                    afterSqlClearCount: afterSqlClearPills.length,
+                    hasGroupCatGpuBuf,
+                    numColorSql0PctTexts,
+                    numCpuStats: {
+                        tileStoreCpuBytes: numCpuStats.tileStoreCpuBytes,
+                        filterCpuBytes: numCpuStats.filterCpuBytes,
+                        totalRetainedCpuBytes: numCpuStats.totalRetainedCpuBytes,
+                    },
+                    midReloadActivePoints,
+                    midReloadPillTexts,
+                    postReloadPillTexts,
+                    numColorSqlDimmedPills,
+                    after300Stream,
+                    after377Sweep,
+                    gpuStats: getGpuStats(),
+                };
+            },
+            { pref: expectedPowerPref, b64Data: b64, multiB64Data: multiB64 }
+        );
+
+        expect(result.baselineCount).toBe(20);
+        expect(result.cat0PctTexts).toEqual(['Author 3', 'Group 3']);
+        expect(result.catDimmedPills.slice(0, 2)).toEqual([
+            { text: 'Group 3', opacity: '1' },
+            { text: 'Author 3', opacity: '1' },
+        ]);
+        for (const p of result.catDimmedPills.slice(2)) {
+            expect(p.opacity).toBe('0.32');
+        }
+        expect(result.afterCatClearCount).toBe(20);
+        expect(result.sql0PctMixedTexts).toEqual(['Author 2', 'Author 7', 'Group 2', 'Group 7']);
+        expect(result.sqlDimmedMixedPills.slice(0, 4)).toEqual([
+            { text: 'Group 2', opacity: '1' },
+            { text: 'Group 7', opacity: '1' },
+            { text: 'Author 2', opacity: '1' },
+            { text: 'Author 7', opacity: '1' },
+        ]);
+        for (const p of result.sqlDimmedMixedPills.slice(4)) {
+            expect(p.opacity).toBe('0.32');
+        }
+        expect(result.sqlEmptyCount).toBe(0);
+        expect(result.afterSqlClearCount).toBe(20);
+        expect(result.hasGroupCatGpuBuf).toBe(false);
+        expect(result.numColorSql0PctTexts).toEqual([
+            'Author 4',
+            'Author 8',
+            'Group 4',
+            'Group 8',
+        ]);
+        expect(result.numCpuStats.tileStoreCpuBytes).toBeGreaterThan(0);
+        expect(result.numCpuStats.filterCpuBytes).toBeGreaterThan(32768);
+        expect(result.numCpuStats.totalRetainedCpuBytes).toBeGreaterThanOrEqual(
+            result.numCpuStats.tileStoreCpuBytes + result.numCpuStats.filterCpuBytes
+        );
+        expect(result.midReloadActivePoints).toBe(0);
+        expect(result.midReloadPillTexts).toEqual([
+            'Author 4',
+            'Author 8',
+            'Group 4',
+            'Group 8',
+        ]);
+        expect(result.postReloadPillTexts).toEqual([
+            'Author 4',
+            'Author 8',
+            'Group 4',
+            'Group 8',
+        ]);
+        expect(result.numColorSqlDimmedPills.slice(0, 4)).toEqual([
+            { text: 'Group 4', opacity: '1' },
+            { text: 'Group 8', opacity: '1' },
+            { text: 'Author 4', opacity: '1' },
+            { text: 'Author 8', opacity: '1' },
+        ]);
+        for (const p of result.numColorSqlDimmedPills.slice(4)) {
+            expect(p.opacity).toBe('0.32');
+        }
+        expect(result.after300Stream).toEqual({
+            hasGroupCatBuf: false,
+            row3001Selected: true,
+            g0Present: false,
+            g1Present: true,
+            g2Present: false,
+            g3Present: false,
+        });
+        expect(result.after377Sweep).toEqual({
+            has300: false,
+            has377: true,
+            g0Present: false,
+            g1Present: false,
+            g2Present: true,
+            g3Present: false,
+        });
         expect(result.gpuStats.liveDevices).toBe(0);
         expect(result.gpuStats.liveBuffers).toBe(0);
         expect(result.gpuStats.liveBytes).toBe(0);

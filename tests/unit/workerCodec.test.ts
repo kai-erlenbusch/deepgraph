@@ -16,8 +16,11 @@ import {
     utf8,
 } from '@uwdata/flechette';
 import {
+    compileSlotBitmaskSlices,
+    compileTileCategoryBitsets,
     decodeRowFromTables,
     extractTileColumnsFromTables,
+    extractTileRowIndexFromTables,
     MAX_ZSTD_UNCOMPRESSED_BYTES,
     parseArrowSchemaFields,
     parseTileTablesFromPayloads,
@@ -261,5 +264,72 @@ describe('workerCodec — Flechette IPC, 1D RTO & Zstd Bomb Guard', () => {
     it('imports pmtiles.worker.ts cleanly in Node v24 without ReferenceError on self or eager WASM fetch', async () => {
         const mod = await import('../../src/pmtiles.worker.ts');
         assert.ok(mod !== null && typeof mod === 'object');
+    });
+
+    it('compiles worker 512-bit category bitsets off-main-thread even when only numeric GPU columns are requested', () => {
+        const table = tableFromColumns({
+            row_id: columnFromArray([10n, 20n, 30n, 40n]),
+            x_u16: columnFromArray(new Uint16Array([100, 200, 300, 400])),
+            y_u16: columnFromArray(new Uint16Array([500, 600, 700, 800])),
+            z: columnFromArray(new Uint8Array([0, 0, 0, 0])),
+            deg: columnFromArray(new Float32Array([4.0, 12.0, 8.0, 31.0])),
+            clusters_28: columnFromArray(new Int32Array([3, 19, 3, 27])),
+            community: columnFromArray(['hep-th', null, 'cond-mat', 'q-bio'], dictionary(utf8(), int8())),
+        });
+        const ipc = tableToIPC(table, { format: 'stream' })!;
+        const parsed = parseTileTablesFromPayloads([ipc], null, (b) => b);
+
+        // Request ONLY numeric GPU columns (`xy_u16`, `deg`) — categorical columns are NOT extracted as GPU Float32 buffers
+        const extracted = extractTileColumnsFromTables(parsed, ['xy_u16', 'deg']);
+        assert.deepEqual(Object.keys(extracted.columns).sort(), ['deg', 'xy_u16']);
+        assert.deepEqual(extracted.dictionaries?.community, ['hep-th', 'cond-mat', 'q-bio']);
+
+        // Worker row index indexes both `clusters_28` (via `categoryMaxCodes`) and `community` (`Type.Dictionary` auto-fallback)
+        // and accounts every byte in `idx.byteLength` (`4*4` rowIds + `4*2` xU16 + `4*2` yU16 + `4` clusters_28 + `4` community = 40 B)
+        const idx = extractTileRowIndexFromTables(parsed, { clusters_28: 28 })!;
+        assert.ok(idx !== null);
+        assert.equal(idx.byteLength, 16 + 8 + 8 + 4 + 4);
+
+        const slices = compileSlotBitmaskSlices(idx, new Uint32Array([20, 40]), null);
+        const bitsets = compileTileCategoryBitsets(idx, slices)!;
+        assert.ok(bitsets !== undefined);
+
+        // Row 1 (`row_id=20`) has `clusters_28=19, community=null`; Row 3 (`row_id=40`) has `clusters_28=27, community='q-bio' (code 2)`
+        const hasBit = (words: Uint32Array, code: number) =>
+            ((words[code >>> 5] >>> (code & 31)) & 1) !== 0;
+        assert.equal(hasBit(bitsets.clusters_28, 19), true);
+        assert.equal(hasBit(bitsets.clusters_28, 27), true);
+        assert.equal(hasBit(bitsets.clusters_28, 3), false);
+        assert.equal(hasBit(bitsets.community, 2), true);
+        assert.equal(hasBit(bitsets.community, 0), false);
+        assert.equal(hasBit(bitsets.community, 1), false);
+
+        // Multi-tile subset Type.Dictionary remapping: leaf tile batch only contains `['q-bio']` (local code 0),
+        // which MUST remap to global index `2` (`['hep-th', 'cond-mat', 'q-bio']`) in both GPU Float32 & 512-bit bitsets!
+        const leafTbl = tableFromColumns({
+            row_id: columnFromArray([99n]),
+            x_u16: columnFromArray(new Uint16Array([512])),
+            y_u16: columnFromArray(new Uint16Array([512])),
+            community: columnFromArray(['q-bio'], dictionary(utf8(), int8())),
+        });
+        const leafParsed = parseTileTablesFromPayloads(
+            [tableToIPC(leafTbl, { format: 'stream' })!],
+            null,
+            (b) => b
+        );
+        const globalCats = { community: ['hep-th', 'cond-mat', 'q-bio'] };
+        const leafExtracted = extractTileColumnsFromTables(
+            leafParsed,
+            ['xy_u16', 'community'],
+            undefined,
+            undefined,
+            globalCats
+        );
+        assert.equal(new Float32Array(leafExtracted.columns.community)[0], 2.0);
+        const leafIdx = extractTileRowIndexFromTables(leafParsed, globalCats)!;
+        const leafSlices = compileSlotBitmaskSlices(leafIdx, new Uint32Array([99]), null);
+        const leafBitsets = compileTileCategoryBitsets(leafIdx, leafSlices)!;
+        assert.equal(hasBit(leafBitsets.community, 2), true);
+        assert.equal(hasBit(leafBitsets.community, 0), false);
     });
 });

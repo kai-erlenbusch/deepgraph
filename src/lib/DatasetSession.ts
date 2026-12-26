@@ -310,8 +310,25 @@ export class DatasetSession {
 
             if (onDictionariesLoaded) {
                 tileClient.onDictionariesLoaded = (dicts) => {
-                    Object.assign(categories, dicts);
-                    onDictionariesLoaded(dicts);
+                    let changed = false;
+                    for (const [col, list] of Object.entries(dicts)) {
+                        const cur = categories[col];
+                        if (!cur) {
+                            categories[col] = [...list];
+                            changed = true;
+                        } else {
+                            for (const v of list) {
+                                if (cur.length < 512 && !cur.includes(v)) {
+                                    cur.push(v);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if (changed) {
+                        tileClient.setCategoryColumns(categories);
+                        onDictionariesLoaded(categories);
+                    }
                 };
             }
             if (onTileUnloaded) {
@@ -374,6 +391,7 @@ export class DatasetSession {
                     categories[colName] = labels;
                 }
             }
+            tileClient.setCategoryColumns(categories);
 
             // Compute internal 1D Relative-to-Origin (`RTO`) offsets for temporal columns and
             // narrow-span high-offset numeric columns BEFORE any tile worker decodes payloads!
@@ -476,8 +494,10 @@ export class DatasetSession {
         probeRowIds?: BigUint64Array | null
     ): Promise<{
         masks: Map<string, ArrayBuffer[]>;
+        catBitsets: Map<string, Record<string, Uint32Array>>;
         probeMatches: Uint8Array | null;
         hasEffectiveMask: boolean;
+        inputRowCount: number;
     }> {
         return this.tileClient.setRowIdFilter(ids, probeRowIds);
     }

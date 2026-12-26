@@ -509,7 +509,8 @@ export class TileGpuStore {
     public onSlotMaskUploaded?: (
         slot: number,
         userMaskSlices: ReadonlyArray<ArrayBuffer> | undefined,
-        egoMaskSlices: ReadonlyArray<ArrayBuffer> | undefined
+        egoMaskSlices: ReadonlyArray<ArrayBuffer> | undefined,
+        userCatBitsets?: Record<string, Uint32Array>
     ) => void;
 
     /** @internal Diagnostic flag used strictly by the Phase 6 negative-control VRAM leak test. */
@@ -992,10 +993,16 @@ export class TileGpuStore {
                         this.onSlotMaskUploaded(
                             slotIdx,
                             tile.rowMaskSlices ?? [],
-                            tile.egoRowMaskSlices ?? []
+                            tile.egoRowMaskSlices ?? [],
+                            tile.rowMaskCatBitsets
                         );
                     } else if (tile.rowMaskSlices || tile.egoRowMaskSlices) {
-                        this.onSlotMaskUploaded(slotIdx, tile.rowMaskSlices, tile.egoRowMaskSlices);
+                        this.onSlotMaskUploaded(
+                            slotIdx,
+                            tile.rowMaskSlices,
+                            tile.egoRowMaskSlices,
+                            tile.rowMaskCatBitsets
+                        );
                     }
                 }
 

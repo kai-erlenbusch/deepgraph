@@ -371,11 +371,42 @@ export function decodeRowFromTables(
     };
 }
 
+function buildChunkDictRemap(
+    chunkDict: any,
+    globalLabels: ReadonlyArray<string> | undefined
+): Int16Array | null {
+    if (!chunkDict || !globalLabels || globalLabels.length === 0) return null;
+    const localArr: any[] = chunkDict.toArray();
+    const n = localArr.length;
+    if (n === 0) return null;
+    if (n <= globalLabels.length) {
+        let isIdentity = true;
+        for (let d = 0; d < n; d++) {
+            if (String(localArr[d]) !== globalLabels[d]) {
+                isIdentity = false;
+                break;
+            }
+        }
+        if (isIdentity) return null;
+    }
+    const indexByLabel = new Map<string, number>();
+    for (let g = 0; g < globalLabels.length; g++) {
+        indexByLabel.set(globalLabels[g], g);
+    }
+    const remap = new Int16Array(n);
+    for (let d = 0; d < n; d++) {
+        const hit = indexByLabel.get(String(localArr[d]));
+        remap[d] = hit !== undefined ? hit : -1;
+    }
+    return remap;
+}
+
 export function extractTileColumnsFromTables(
     tables: any[],
     requestedColumns: string[] | undefined,
     pooledColumns?: Record<string, ArrayBuffer>,
-    colOrigins?: Record<string, number>
+    colOrigins?: Record<string, number>,
+    globalCategories?: Record<string, string[]>
 ): {
     columns: Record<string, ArrayBuffer>;
     transferables: ArrayBuffer[];
@@ -429,6 +460,29 @@ export function extractTileColumnsFromTables(
     }
 
     const dictionaries: Record<string, string[]> = {};
+    for (const table of tables) {
+        for (const field of table.schema.fields) {
+            const fname: string = field.name;
+            if (field.type?.typeId === Type.Dictionary) {
+                const child = table.getChild(fname);
+                if (!child?.data) continue;
+                let acc = dictionaries[fname];
+                for (const ch of child.data) {
+                    if (!ch?.dictionary) continue;
+                    const arr = ch.dictionary.toArray();
+                    if (!acc) {
+                        acc = arr.map((v: any) => String(v));
+                        dictionaries[fname] = acc;
+                    } else {
+                        for (let d = 0; d < arr.length; d++) {
+                            const s = String(arr[d]);
+                            if (!acc.includes(s)) acc.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
     const columns: Record<string, ArrayBuffer> = {};
     const transferables: ArrayBuffer[] = [];
 
@@ -497,6 +551,10 @@ export function extractTileColumnsFromTables(
             (typeId === Type.Float && (type?.precision ?? 1) > 0) ||
             typeId === Type.Int ||
             typeId === Type.Dictionary;
+        const effectiveCatDict =
+            typeId === Type.Dictionary
+                ? (globalCategories?.[name] ?? dictionaries[name])
+                : undefined;
 
         let dstOffset = 0;
         for (const chunk of child.data) {
@@ -505,13 +563,35 @@ export function extractTileColumnsFromTables(
 
             const hasNulls = chunk.nullCount > 0 && chunk.validity != null;
             const validity: Uint8Array | null = hasNulls ? chunk.validity : null;
+            const dictRemap =
+                typeId === Type.Dictionary
+                    ? buildChunkDictRemap(chunk.dictionary, effectiveCatDict)
+                    : null;
 
             if (canUseValuesArray && chunk.values) {
                 const vals = chunk.values;
                 const isBigInt =
                     vals instanceof BigInt64Array || vals instanceof BigUint64Array;
 
-                if (!hasNulls && !isBigInt && colOrigin === 0 && vals instanceof Float32Array) {
+                if (dictRemap) {
+                    for (let i = 0; i < chunkLen; i++) {
+                        if (hasNulls && (validity![i >> 3] & (1 << (i & 7))) === 0) {
+                            buf[dstOffset + i] = NaN;
+                            continue;
+                        }
+                        const li = Number(vals[i]);
+                        const mapped =
+                            Number.isInteger(li) && li >= 0 && li < dictRemap.length
+                                ? dictRemap[li]
+                                : -1;
+                        buf[dstOffset + i] = mapped >= 0 ? mapped - colOrigin : NaN;
+                    }
+                } else if (
+                    !hasNulls &&
+                    !isBigInt &&
+                    colOrigin === 0 &&
+                    vals instanceof Float32Array
+                ) {
                     buf.set(vals.subarray(0, chunkLen), dstOffset);
                 } else if (!hasNulls && !isBigInt) {
                     for (let i = 0; i < chunkLen; i++) {
@@ -597,12 +677,15 @@ export function extractTileColumnsFromTables(
 
 const WORKER_MASK_ROWS_PER_SLICE = 262144;
 const WORKER_MASK_WORDS_PER_SLICE = 8192; // 32,768 bytes (2,048 x vec4<u32>)
+const WORKER_MAX_CATEGORY_CODES = 512;
+const WORKER_CAT_BITSET_WORDS = WORKER_MAX_CATEGORY_CODES >>> 5; // 16 u32 words (64 bytes)
 
 export interface WorkerTileRowIndex {
     rowIds: Uint32Array | BigUint64Array;
     isBigInt64: boolean;
     xU16: Uint16Array;
     yU16: Uint16Array;
+    catCodes?: Record<string, Uint8Array | Uint16Array>;
     byteLength: number;
 }
 
@@ -615,10 +698,15 @@ export interface WorkerSpatialQuerySpec {
 }
 
 /**
- * Extracts a compact per-tile `(row_id, x_u16, y_u16)` index (`Uint32Array` when all IDs fit in
- * `0 .. 2^32 - 1`, `BigUint64Array` when any ID exceeds `2^32 - 1` on 64-bit integer ID columns).
+ * Extracts a compact per-tile `(row_id, x_u16, y_u16, catCodes)` index (`Uint32Array` when all IDs
+ * fit in `0 .. 2^32 - 1`, `BigUint64Array` when any ID exceeds `2^32 - 1` on 64-bit integer ID
+ * columns, plus `1–2 B`/row category code vectors for all categorical columns regardless of active
+ * GPU `color.field`, fully accounted in `byteLength` -> `cpuPoolMB`).
  */
-export function extractTileRowIndexFromTables(tables: any[]): WorkerTileRowIndex | null {
+export function extractTileRowIndexFromTables(
+    tables: any[],
+    categoryConfig?: Record<string, number | ReadonlyArray<string>>
+): WorkerTileRowIndex | null {
     if (!tables || tables.length === 0) return null;
     const numRows: number = tables[0].numRows;
     if (numRows <= 0) return null;
@@ -654,6 +742,131 @@ export function extractTileRowIndexFromTables(tables: any[]): WorkerTileRowIndex
     const xU16 = copyU16('x_u16');
     const yU16 = copyU16('y_u16');
 
+    const catCodes: Record<string, Uint8Array | Uint16Array> = {};
+    let catBytes = 0;
+    for (const t of tables) {
+        for (const field of t.schema.fields) {
+            const fname: string = field.name;
+            if (
+                fname === 'row_id' ||
+                fname === 'x_u16' ||
+                fname === 'y_u16' ||
+                fname === 'z' ||
+                catCodes[fname]
+            ) {
+                continue;
+            }
+            const child = t.getChild(fname);
+            if (!child || !child.data || child.data.length === 0) continue;
+            const cfgEntry = categoryConfig?.[fname];
+            let effectiveLabels: ReadonlyArray<string> | undefined = Array.isArray(cfgEntry)
+                ? cfgEntry
+                : undefined;
+            if (!effectiveLabels && field.type?.typeId === Type.Dictionary) {
+                const acc: string[] = [];
+                for (const ch of child.data) {
+                    if (!ch?.dictionary) continue;
+                    for (const v of ch.dictionary.toArray()) {
+                        const s = String(v);
+                        if (!acc.includes(s)) acc.push(s);
+                    }
+                }
+                if (acc.length > 0) effectiveLabels = acc;
+            }
+            const maxCodes =
+                typeof cfgEntry === 'number'
+                    ? Math.trunc(cfgEntry)
+                    : effectiveLabels
+                      ? effectiveLabels.length
+                      : 0;
+            if (maxCodes <= 0 || maxCodes > WORKER_MAX_CATEGORY_CODES) continue;
+
+            const useU8 = maxCodes <= 254;
+            const invalid = useU8 ? 0xff : 0xffff;
+            const outCodes = useU8 ? new Uint8Array(numRows) : new Uint16Array(numRows);
+            outCodes.fill(invalid);
+
+            const typeId: number = child.type?.typeId;
+            const canUseValues =
+                (typeId === Type.Float && (child.type?.precision ?? 1) > 0) ||
+                typeId === Type.Int ||
+                typeId === Type.Dictionary;
+
+            let dst = 0;
+            for (const chunk of child.data) {
+                const len = Math.min(chunk.length, numRows - dst);
+                if (len <= 0) break;
+                const hasNulls = chunk.nullCount > 0 && chunk.validity != null;
+                const validity: Uint8Array | null = hasNulls ? chunk.validity : null;
+                const vals = canUseValues ? chunk.values : null;
+                const dictRemap =
+                    typeId === Type.Dictionary
+                        ? buildChunkDictRemap(chunk.dictionary, effectiveLabels)
+                        : null;
+
+                if (vals) {
+                    const isBig =
+                        vals instanceof BigInt64Array || vals instanceof BigUint64Array;
+                    if (dictRemap) {
+                        for (let i = 0; i < len; i++) {
+                            if (hasNulls && (validity![i >> 3] & (1 << (i & 7))) === 0) {
+                                continue;
+                            }
+                            const li = Number(vals[i]);
+                            if (Number.isInteger(li) && li >= 0 && li < dictRemap.length) {
+                                const mapped = dictRemap[li];
+                                if (mapped >= 0 && mapped < maxCodes) {
+                                    outCodes[dst + i] = mapped;
+                                }
+                            }
+                        }
+                    } else {
+                        for (let i = 0; i < len; i++) {
+                            if (hasNulls && (validity![i >> 3] & (1 << (i & 7))) === 0) {
+                                continue;
+                            }
+                            if (isBig) {
+                                const bv = vals[i] as bigint;
+                                if (bv >= 0n && bv < BigInt(maxCodes)) {
+                                    outCodes[dst + i] = Number(bv);
+                                }
+                            } else {
+                                const nv = Number(vals[i]);
+                                if (nv >= -0.25 && nv < maxCodes - 0.5) {
+                                    const code = Math.trunc(nv + 0.5);
+                                    if (Math.abs(nv - code) <= 0.05) {
+                                        outCodes[dst + i] = code;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (let i = 0; i < len; i++) {
+                        const raw = chunk.at(i);
+                        if (raw === null || raw === undefined) continue;
+                        if (typeof raw === 'bigint') {
+                            if (raw >= 0n && raw < BigInt(maxCodes)) {
+                                outCodes[dst + i] = Number(raw);
+                            }
+                        } else if (typeof raw === 'number') {
+                            if (raw >= -0.25 && raw < maxCodes - 0.5) {
+                                const code = Math.trunc(raw + 0.5);
+                                if (Math.abs(raw - code) <= 0.05) {
+                                    outCodes[dst + i] = code;
+                                }
+                            }
+                        }
+                    }
+                }
+                dst += len;
+            }
+            catCodes[fname] = outCodes;
+            catBytes += outCodes.byteLength;
+        }
+    }
+    const hasCats = catBytes > 0;
+
     const rowIdCol = getCol('row_id');
     if (!rowIdCol || !rowIdCol.data || rowIdCol.data.length === 0) {
         const seq = new Uint32Array(numRows);
@@ -663,7 +876,8 @@ export function extractTileRowIndexFromTables(tables: any[]): WorkerTileRowIndex
             isBigInt64: false,
             xU16,
             yU16,
-            byteLength: seq.byteLength + xU16.byteLength + yU16.byteLength,
+            ...(hasCats ? { catCodes } : {}),
+            byteLength: seq.byteLength + xU16.byteLength + yU16.byteLength + catBytes,
         };
     }
 
@@ -726,7 +940,8 @@ export function extractTileRowIndexFromTables(tables: any[]): WorkerTileRowIndex
             isBigInt64: false,
             xU16,
             yU16,
-            byteLength: u32.byteLength + xU16.byteLength + yU16.byteLength,
+            ...(hasCats ? { catCodes } : {}),
+            byteLength: u32.byteLength + xU16.byteLength + yU16.byteLength + catBytes,
         };
     }
 
@@ -757,7 +972,8 @@ export function extractTileRowIndexFromTables(tables: any[]): WorkerTileRowIndex
         isBigInt64: true,
         xU16,
         yU16,
-        byteLength: u64.byteLength + xU16.byteLength + yU16.byteLength,
+        ...(hasCats ? { catCodes } : {}),
+        byteLength: u64.byteLength + xU16.byteLength + yU16.byteLength + catBytes,
     };
 }
 
@@ -848,6 +1064,54 @@ export function compileSlotBitmaskSlices(
         slices.push(buf);
     }
     return slices;
+}
+
+/**
+ * Compiles compact `64-byte` (`512-bit`, `16 × u32`) active-category presence bitsets per
+ * categorical column off the main thread in $O(\text{popcount})$ over matched `slices` bits.
+ */
+export function compileTileCategoryBitsets(
+    index: WorkerTileRowIndex,
+    slices: ReadonlyArray<ArrayBuffer>
+): Record<string, Uint32Array> | undefined {
+    const catEntries = index.catCodes ? Object.entries(index.catCodes) : [];
+    if (catEntries.length === 0) return undefined;
+
+    const out: Record<string, Uint32Array> = {};
+    for (let cIdx = 0; cIdx < catEntries.length; cIdx++) {
+        out[catEntries[cIdx][0]] = new Uint32Array(WORKER_CAT_BITSET_WORDS);
+    }
+    if (slices.length === 0) return out;
+
+    const nRows = index.rowIds.length;
+    for (let sIdx = 0; sIdx < slices.length; sIdx++) {
+        const words = new Uint32Array(slices[sIdx]);
+        const sliceRowBase = sIdx * WORKER_MASK_ROWS_PER_SLICE;
+        if (sliceRowBase >= nRows) break;
+        const maxWords = Math.min(words.length, Math.ceil((nRows - sliceRowBase) / 32));
+        for (let wIdx = 0; wIdx < maxWords; wIdx++) {
+            let w = words[wIdx];
+            if (w === 0) continue;
+            const wordRowBase = sliceRowBase + (wIdx << 5);
+            while (w !== 0) {
+                const lsb = w & -w;
+                const bit = 31 - Math.clz32(lsb);
+                const rIdx = wordRowBase + bit;
+                if (rIdx < nRows) {
+                    for (let cIdx = 0; cIdx < catEntries.length; cIdx++) {
+                        const [colName, codes] = catEntries[cIdx];
+                        const invalid = codes instanceof Uint8Array ? 0xff : 0xffff;
+                        const c = codes[rIdx];
+                        if (c !== invalid && c < WORKER_MAX_CATEGORY_CODES) {
+                            out[colName][c >>> 5] |= (1 << (c & 31)) >>> 0;
+                        }
+                    }
+                }
+                w ^= lsb;
+            }
+        }
+    }
+    return out;
 }
 
 function pointInPolyWorker(

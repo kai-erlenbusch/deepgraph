@@ -1,6 +1,7 @@
 import { init as initZstd, decompress as zstdDecompress } from '@bokuweb/zstd-wasm';
 import {
     compileSlotBitmaskSlices,
+    compileTileCategoryBitsets,
     decodeRowFromTables,
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
@@ -30,6 +31,7 @@ let globalSchemaBuffer: Uint8Array | null = null;
 let cachedDecodeRow: { key: string; tables: any[] } | null = null;
 
 let retainRowIdsEnabled = false;
+let workerCategoryDicts: Record<string, string[]> = {};
 const cachedTileRowIndex = new Map<string, WorkerTileRowIndex>();
 let hasActiveRowIdFilter = false;
 let activeFilterU32: Uint32Array | null = null;
@@ -74,8 +76,17 @@ if (isWorkerScope) {
         // Schema & cache messages never need Zstd WASM — handle immediately!
         if (data.action === 'init_schema') {
             globalSchemaBuffer = new Uint8Array(data.schemaBuffer);
+            workerCategoryDicts = {};
             cachedDecodeRow = null;
             cachedTileRowIndex.clear();
+            return;
+        }
+
+        if (data.action === 'set_category_columns') {
+            workerCategoryDicts =
+                data.categoryDicts && typeof data.categoryDicts === 'object'
+                    ? { ...data.categoryDicts }
+                    : {};
             return;
         }
 
@@ -125,7 +136,11 @@ if (isWorkerScope) {
                     activeFilterU64 = null;
                 }
 
-                const masks: { key: string; slices: ArrayBuffer[] }[] = [];
+                const masks: {
+                    key: string;
+                    slices: ArrayBuffer[];
+                    catBitsets?: Record<string, Uint32Array>;
+                }[] = [];
                 const transfers: ArrayBuffer[] = [];
                 let probeMaskBuffer: ArrayBuffer | null = null;
 
@@ -147,7 +162,12 @@ if (isWorkerScope) {
                             activeFilterU32,
                             activeFilterU64
                         );
-                        masks.push({ key: tileKey, slices });
+                        const catBitsets = compileTileCategoryBitsets(idxEntry, slices);
+                        masks.push({
+                            key: tileKey,
+                            slices,
+                            ...(catBitsets ? { catBitsets } : {}),
+                        });
                         for (const s of slices) transfers.push(s);
                     }
                 } else if (!hasActiveEgoFilter && !retainRowIdsEnabled) {
@@ -353,7 +373,7 @@ if (isWorkerScope) {
                         globalSchemaBuffer,
                         decompressWithZstd
                     );
-                    idxEntry = extractTileRowIndexFromTables(tables);
+                    idxEntry = extractTileRowIndexFromTables(tables, workerCategoryDicts);
                     if (idxEntry && (retainRowIdsEnabled || hasActiveRowIdFilter || hasActiveEgoFilter)) {
                         cachedTileRowIndex.set(key, idxEntry);
                     }
@@ -362,6 +382,10 @@ if (isWorkerScope) {
                     idxEntry && hasActiveRowIdFilter
                         ? compileSlotBitmaskSlices(idxEntry, activeFilterU32, activeFilterU64)
                         : [];
+                const catBitsets =
+                    idxEntry && hasActiveRowIdFilter
+                        ? compileTileCategoryBitsets(idxEntry, slices)
+                        : undefined;
                 const egoSlices =
                     idxEntry && hasActiveEgoFilter
                         ? compileSlotBitmaskSlices(
@@ -376,6 +400,7 @@ if (isWorkerScope) {
                         action: 'index_tile_rowids',
                         key,
                         slices,
+                        catBitsets,
                         egoSlices,
                         rowIndexBytes: idxEntry?.byteLength ?? 0,
                     },
@@ -499,10 +524,12 @@ if (isWorkerScope) {
                 tables,
                 requestedColumns,
                 pooledColumns,
-                colOrigins
+                colOrigins,
+                workerCategoryDicts
             );
 
             let rowMaskSlices: ArrayBuffer[] | undefined;
+            let rowMaskCatBitsets: Record<string, Uint32Array> | undefined;
             let egoRowMaskSlices: ArrayBuffer[] | undefined;
             let rowIndexBytes = 0;
             if (
@@ -511,7 +538,7 @@ if (isWorkerScope) {
                 hasActiveEgoFilter ||
                 data.retainRowIds
             ) {
-                const idxEntry = extractTileRowIndexFromTables(tables);
+                const idxEntry = extractTileRowIndexFromTables(tables, workerCategoryDicts);
                 if (idxEntry) {
                     cachedTileRowIndex.set(key, idxEntry);
                     rowIndexBytes = idxEntry.byteLength;
@@ -521,6 +548,7 @@ if (isWorkerScope) {
                             activeFilterU32,
                             activeFilterU64
                         );
+                        rowMaskCatBitsets = compileTileCategoryBitsets(idxEntry, rowMaskSlices);
                         for (const s of rowMaskSlices) {
                             extracted.transferables.push(s);
                         }
@@ -549,6 +577,7 @@ if (isWorkerScope) {
                     wasWarm,
                     dictionaries: extracted.dictionaries,
                     rowMaskSlices,
+                    rowMaskCatBitsets,
                     egoRowMaskSlices,
                     rowIndexBytes,
                 },

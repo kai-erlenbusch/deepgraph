@@ -2,7 +2,7 @@ import type { ComputeRasterizer } from '../core/ComputeRasterizer.ts';
 import type { EdgeOverlay } from '../core/EdgeOverlay.ts';
 import type { AxisProjectionContext } from '../core/FilterGpuResources.ts';
 import type { HighlightMarkerSpec, HighlightOverlay } from '../core/HighlightOverlay.ts';
-import type { LabelOverlay } from '../core/LabelOverlay.ts';
+import type { LabelFilterContext, LabelOverlay } from '../core/LabelOverlay.ts';
 import type { Renderer } from '../core/Renderer.ts';
 import type { SelectionOverlay } from '../core/SelectionOverlay.ts';
 import type { TileGpuStore } from '../core/TileGpuStore.ts';
@@ -32,6 +32,7 @@ export class RenderLoop {
     private highlightOverlay: HighlightOverlay;
     private labelOverlay?: LabelOverlay;
     private getHasActiveEgoIsolation?: () => boolean;
+    private getLabelFilterContext?: () => LabelFilterContext;
     private getActiveFilter: () => DeepgraphFilter | null;
     private isMarkerVisible: (marker: HighlightMarkerSpec) => boolean;
     private getProjectionContexts: (session: DatasetSession) => {
@@ -39,6 +40,7 @@ export class RenderLoop {
         previous: AxisProjectionContext | null;
     };
     private getExtraGpuBytes: () => number;
+    private getExtraCpuBytes?: () => number;
     private viewState: ViewState;
     private getSession: () => DatasetSession | null;
     private onTelemetry: (snapshot: TelemetrySnapshot) => void;
@@ -77,6 +79,7 @@ export class RenderLoop {
         highlightOverlay: HighlightOverlay;
         labelOverlay?: LabelOverlay;
         getHasActiveEgoIsolation?: () => boolean;
+        getLabelFilterContext?: () => LabelFilterContext;
         getActiveFilter: () => DeepgraphFilter | null;
         isMarkerVisible: (marker: HighlightMarkerSpec) => boolean;
         getProjectionContexts: (session: DatasetSession) => {
@@ -84,6 +87,7 @@ export class RenderLoop {
             previous: AxisProjectionContext | null;
         };
         getExtraGpuBytes: () => number;
+        getExtraCpuBytes?: () => number;
         viewState: ViewState;
         getSession: () => DatasetSession | null;
         onTelemetry: (snapshot: TelemetrySnapshot) => void;
@@ -97,10 +101,12 @@ export class RenderLoop {
         this.highlightOverlay = params.highlightOverlay;
         this.labelOverlay = params.labelOverlay;
         this.getHasActiveEgoIsolation = params.getHasActiveEgoIsolation;
+        this.getLabelFilterContext = params.getLabelFilterContext;
         this.getActiveFilter = params.getActiveFilter;
         this.isMarkerVisible = params.isMarkerVisible;
         this.getProjectionContexts = params.getProjectionContexts;
         this.getExtraGpuBytes = params.getExtraGpuBytes;
+        this.getExtraCpuBytes = params.getExtraCpuBytes;
         this.viewState = params.viewState;
         this.getSession = params.getSession;
         this.onTelemetry = params.onTelemetry;
@@ -196,8 +202,11 @@ export class RenderLoop {
         const estimatedVramMB = tileBytes / (1024 * 1024);
         const totalGpuMB = ownTotalBytes / (1024 * 1024);
         const edgeGpuMB = edgeGpuBytes / (1024 * 1024);
+        const tileSampleCpuBytes = this.tileStore.getRetainedCpuBytes?.() ?? 0;
+        const extraCpuBytes = this.getExtraCpuBytes?.() ?? 0;
         const cpuPoolMB =
-            (cpuStats.totalRetainedCpuBytes + edgeCpuBytes) / (1024 * 1024);
+            (cpuStats.totalRetainedCpuBytes + edgeCpuBytes + tileSampleCpuBytes + extraCpuBytes) /
+            (1024 * 1024);
 
         let netLatencyMs = 0;
         let workerLatencyMs = 0;
@@ -379,7 +388,8 @@ export class RenderLoop {
                         this.tileStore,
                         projContexts.current,
                         projContexts.previous,
-                        this.getHasActiveEgoIsolation?.() ?? false
+                        this.getHasActiveEgoIsolation?.() ?? false,
+                        this.getLabelFilterContext?.()
                     );
                 } else {
                     this.overlayDirty = true;

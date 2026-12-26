@@ -132,6 +132,8 @@ export class ViewerLayer implements DeepgraphPlot {
     private enableRowIdIndex: boolean;
     private maxSelectedRowIds?: number;
     private probedMarkerRowIdAllowed = new Map<bigint, boolean>();
+    private probedLabelRowIdAllowed = new Map<bigint, boolean>();
+    private userRowIdFilterHasAnyIds = false;
     private rowIdFilterSeq = 0;
     private activeRowIdFilterSeq = 0;
     private isRowIdFilterInFlight = false;
@@ -259,9 +261,9 @@ export class ViewerLayer implements DeepgraphPlot {
             this.filterResources.clearSingleSlotMask(slot);
         };
 
-        this.tileStore.onSlotMaskUploaded = (slot, userSlices, egoSlices) => {
+        this.tileStore.onSlotMaskUploaded = (slot, userSlices, egoSlices, userCatBitsets) => {
             if (userSlices !== undefined) {
-                this.filterResources.writeUserSlotMaskSlices(slot, userSlices);
+                this.filterResources.writeUserSlotMaskSlices(slot, userSlices, userCatBitsets);
             }
             if (egoSlices !== undefined) {
                 this.filterResources.writeEgoSlotMaskSlices(slot, egoSlices);
@@ -305,6 +307,41 @@ export class ViewerLayer implements DeepgraphPlot {
             highlightOverlay: this.highlightOverlay,
             labelOverlay: this.labelOverlay,
             getHasActiveEgoIsolation: () => this.hasActiveEgoIsolation,
+            getLabelFilterContext: () => ({
+                filter: this.filterResources.currentFilter,
+                hasUserRowIdFilter: this.filterResources.hasUserSlotBitmask,
+                userUnselectedOpacity: this.filterResources.getEffectiveUserUnselectedOpacity(),
+                isRowIdAllowed: (rowId64, spec) => {
+                    if (!this.filterResources.hasUserSlotBitmask) return true;
+                    if (rowId64 !== null) {
+                        if (this.isRowIdFilterInFlight) {
+                            return this.probedLabelRowIdAllowed.get(rowId64) === true;
+                        }
+                        if (!this.userRowIdFilterHasAnyIds) return false;
+                        return this.probedLabelRowIdAllowed.get(rowId64) === true;
+                    }
+                    if (!this.userRowIdFilterHasAnyIds) return false;
+                    const attrs = spec.attributes;
+                    if (attrs) {
+                        const dicts = this.tileStore.categoricalDictionaries;
+                        for (const colName of Object.keys(dicts)) {
+                            if (
+                                Object.prototype.hasOwnProperty.call(attrs, colName) &&
+                                attrs[colName] !== undefined &&
+                                attrs[colName] !== null
+                            ) {
+                                const present = this.filterResources.isUserMaskCategoryPresent(
+                                    colName,
+                                    attrs[colName],
+                                    dicts
+                                );
+                                if (present === false) return false;
+                            }
+                        }
+                    }
+                    return true;
+                },
+            }),
             getActiveFilter: () => this.filterResources.currentFilter,
             isMarkerVisible: (marker) => this.isHighlightMarkerVisible(marker),
             getProjectionContexts: (sess) => this.buildProjectionContexts(sess),
@@ -314,6 +351,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 this.edgeOverlay.getLiveGpuBytes() +
                 this.selectionOverlay.getLiveGpuBytes() +
                 this.highlightOverlay.getLiveGpuBytes(),
+            getExtraCpuBytes: () => this.filterResources.getRetainedCpuBytes(),
             viewState: this.viewState,
             getSession: () => this.session,
             onTelemetry: (snap) => this.emit('telemetry', snap),
@@ -1003,6 +1041,7 @@ export class ViewerLayer implements DeepgraphPlot {
         includeMarkers: boolean
     ): {
         markerIds: bigint[];
+        labelIds: bigint[];
         slotPlans: {
             slot: EdgeLayerSlotName;
             dataGen: number;
@@ -1012,6 +1051,7 @@ export class ViewerLayer implements DeepgraphPlot {
         combinedIds: BigUint64Array;
     } {
         const markerIds: bigint[] = [];
+        const labelIds: bigint[] = [];
         if (includeMarkers) {
             const seen = new Set<bigint>();
             const pushMarker = (m: HighlightMarkerSpec | null) => {
@@ -1025,6 +1065,10 @@ export class ViewerLayer implements DeepgraphPlot {
             for (const m of this.highlightOverlay.selectedMarkers) pushMarker(m);
             pushMarker(this.highlightOverlay.hoverMarker);
             for (const m of this.highlightOverlay.neighborMarkers) pushMarker(m);
+
+            for (const lid of this.labelOverlay.collectProbedRowIds()) {
+                labelIds.push(lid);
+            }
         }
 
         const slotPlans: {
@@ -1035,7 +1079,7 @@ export class ViewerLayer implements DeepgraphPlot {
             count: number;
         }[] = [];
 
-        let totalIds = markerIds.length;
+        let totalIds = markerIds.length + labelIds.length;
         for (const slot of slots) {
             const plan = this.edgeOverlay.collectLayerProbeRowIds(slot);
             if (plan) {
@@ -1055,6 +1099,9 @@ export class ViewerLayer implements DeepgraphPlot {
             combinedIds[i] = markerIds[i];
         }
         let offset = markerIds.length;
+        for (let i = 0; i < labelIds.length; i++) {
+            combinedIds[offset++] = labelIds[i];
+        }
         for (const sp of slotPlans) {
             combinedIds.set(sp.probeIds, offset);
             offset += sp.count;
@@ -1062,6 +1109,7 @@ export class ViewerLayer implements DeepgraphPlot {
 
         return {
             markerIds,
+            labelIds,
             slotPlans: slotPlans.map(({ slot, dataGen, epPresence, count }) => ({
                 slot,
                 dataGen,
@@ -1076,6 +1124,7 @@ export class ViewerLayer implements DeepgraphPlot {
         filterSeq: number,
         req: {
             markerIds: bigint[];
+            labelIds: bigint[];
             slotPlans: {
                 slot: EdgeLayerSlotName;
                 dataGen: number;
@@ -1088,12 +1137,16 @@ export class ViewerLayer implements DeepgraphPlot {
     ): void {
         if (replaceMarkerMap) {
             this.probedMarkerRowIdAllowed.clear();
+            this.probedLabelRowIdAllowed.clear();
         }
         if (!probeMatches) return;
 
         let cursor = 0;
         for (let i = 0; i < req.markerIds.length; i++) {
             this.probedMarkerRowIdAllowed.set(req.markerIds[i], probeMatches[cursor++] !== 0);
+        }
+        for (let i = 0; i < req.labelIds.length; i++) {
+            this.probedLabelRowIdAllowed.set(req.labelIds[i], probeMatches[cursor++] !== 0);
         }
         for (const sp of req.slotPlans) {
             cursor = this.edgeOverlay.applyLayerProbedMask(
@@ -1106,6 +1159,24 @@ export class ViewerLayer implements DeepgraphPlot {
             );
         }
         this.filterResources.bumpNonGeoFilterRevision();
+    }
+
+    private ensureUnprobedLabelsScheduled(): void {
+        if (
+            this.destroyed ||
+            !this.session ||
+            !this.filterResources.hasUserSlotBitmask ||
+            this.isRowIdFilterInFlight ||
+            !this.userRowIdFilterHasAnyIds
+        ) {
+            return;
+        }
+        for (const lid of this.labelOverlay.collectProbedRowIds()) {
+            if (!this.probedLabelRowIdAllowed.has(lid)) {
+                this.scheduleActiveRowIdProbe([], true);
+                return;
+            }
+        }
     }
 
     private scheduleActiveRowIdProbe(
@@ -1262,6 +1333,8 @@ export class ViewerLayer implements DeepgraphPlot {
                     }
                     const egoIds = this.collectEgoFocusRowIds(hit, staticIncident);
                     void this.applyEgoFocusIsolation(egoIds);
+                } else {
+                    this.ensureUnprobedLabelsScheduled();
                 }
                 this.renderLoop.markDirty();
             }
@@ -1389,6 +1462,8 @@ export class ViewerLayer implements DeepgraphPlot {
         }
         this.filterResources.clearSlotBitmasks();
         this.probedMarkerRowIdAllowed.clear();
+        this.probedLabelRowIdAllowed.clear();
+        this.userRowIdFilterHasAnyIds = false;
 
         if (this.session) {
             this.session.destroy();
@@ -1920,6 +1995,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 );
                 if (clickedId64 !== null) {
                     this.probedMarkerRowIdAllowed.set(clickedId64, true);
+                    this.probedLabelRowIdAllowed.set(clickedId64, true);
                 }
             }
             this.renderLoop.markDirty();
@@ -2160,8 +2236,10 @@ export class ViewerLayer implements DeepgraphPlot {
         if (ids === null) {
             this.isRowIdFilterInFlight = false;
             this.activeRowIdFilterSeq = seq;
+            this.userRowIdFilterHasAnyIds = false;
             this.filterResources.clearUserSlotBitmasks();
             this.probedMarkerRowIdAllowed.clear();
+            this.probedLabelRowIdAllowed.clear();
             this.edgeOverlay.clearRowIdMasks(seq);
             if (this.session) {
                 await this.session.setRowIdFilter(null);
@@ -2175,7 +2253,9 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!this.session) {
             this.isRowIdFilterInFlight = false;
             this.activeRowIdFilterSeq = seq;
+            this.userRowIdFilterHasAnyIds = false;
             this.probedMarkerRowIdAllowed.clear();
+            this.probedLabelRowIdAllowed.clear();
             this.edgeOverlay.setActiveRowIdFilterSeq(seq);
             this.filterResources.enableUserSlotBitmasks();
             this.renderLoop.markDirty();
@@ -2191,14 +2271,17 @@ export class ViewerLayer implements DeepgraphPlot {
         const probeArg = probeReq.combinedIds.length > 0 ? probeReq.combinedIds : null;
 
         try {
-            const { masks: maskMap, probeMatches } = await this.session.setRowIdFilter(
-                ids,
-                probeArg
-            );
+            const {
+                masks: maskMap,
+                catBitsets: catBitsetMap,
+                probeMatches,
+                inputRowCount,
+            } = await this.session.setRowIdFilter(ids, probeArg);
             if (this.destroyed || seq !== this.rowIdFilterSeq) return;
 
             this.isRowIdFilterInFlight = false;
             this.activeRowIdFilterSeq = seq;
+            this.userRowIdFilterHasAnyIds = inputRowCount > 0;
             this.edgeOverlay.setActiveRowIdFilterSeq(seq);
             this.applyCombinedProbeResponse(seq, probeReq, probeMatches, true);
 
@@ -2208,7 +2291,11 @@ export class ViewerLayer implements DeepgraphPlot {
                 if (!slotObj) continue;
                 const slices = maskMap.get(slotObj.key);
                 if (slices) {
-                    this.filterResources.writeUserSlotMaskSlices(slotIdx, slices);
+                    this.filterResources.writeUserSlotMaskSlices(
+                        slotIdx,
+                        slices,
+                        catBitsetMap.get(slotObj.key)
+                    );
                 } else {
                     this.filterResources.clearSingleUserSlotMask(slotIdx);
                 }
@@ -2239,8 +2326,21 @@ export class ViewerLayer implements DeepgraphPlot {
             checkMarker(this.highlightOverlay.hoverMarker);
             for (const m of this.highlightOverlay.neighborMarkers) checkMarker(m);
 
-            if (staleSlots.length > 0 || hasUnprobedMarkers) {
-                this.scheduleActiveRowIdProbe(staleSlots, hasUnprobedMarkers || staleSlots.length > 0);
+            let hasUnprobedLabels = false;
+            if (inputRowCount > 0) {
+                for (const lid of this.labelOverlay.collectProbedRowIds()) {
+                    if (!this.probedLabelRowIdAllowed.has(lid)) {
+                        hasUnprobedLabels = true;
+                        break;
+                    }
+                }
+            }
+
+            if (staleSlots.length > 0 || hasUnprobedMarkers || hasUnprobedLabels) {
+                this.scheduleActiveRowIdProbe(
+                    staleSlots,
+                    hasUnprobedMarkers || hasUnprobedLabels || staleSlots.length > 0
+                );
             }
 
             this.renderLoop.markDirty();
@@ -2365,12 +2465,14 @@ export class ViewerLayer implements DeepgraphPlot {
     ): void {
         if (this.destroyed) return;
         this.labelOverlay.setLabels(labels, style);
+        this.ensureUnprobedLabelsScheduled();
         this.renderLoop.markDirty();
     }
 
     public setLabelStyle(style: LabelStyleOptions): void {
         if (this.destroyed) return;
         this.labelOverlay.setStyle(style);
+        this.ensureUnprobedLabelsScheduled();
         this.renderLoop.markDirty();
     }
 
@@ -2647,10 +2749,18 @@ export class ViewerLayer implements DeepgraphPlot {
                 const base = this.session?.getCpuMemoryStats();
                 if (!base) return null;
                 const edgeOverlayCpuBytes = this.edgeOverlay.getRetainedCpuBytes();
+                const tileStoreCpuBytes = this.tileStore.getRetainedCpuBytes();
+                const filterCpuBytes = this.filterResources.getRetainedCpuBytes();
                 return {
                     ...base,
                     edgeOverlayCpuBytes,
-                    totalRetainedCpuBytes: base.totalRetainedCpuBytes + edgeOverlayCpuBytes,
+                    tileStoreCpuBytes,
+                    filterCpuBytes,
+                    totalRetainedCpuBytes:
+                        base.totalRetainedCpuBytes +
+                        edgeOverlayCpuBytes +
+                        tileStoreCpuBytes +
+                        filterCpuBytes,
                 };
             },
         };
@@ -2694,6 +2804,8 @@ export class ViewerLayer implements DeepgraphPlot {
         this.highlightOverlay.dispose();
         this.labelOverlay.dispose();
         this.probedMarkerRowIdAllowed.clear();
+        this.probedLabelRowIdAllowed.clear();
+        this.userRowIdFilterHasAnyIds = false;
         for (const set of Object.values(this.listeners)) {
             set.clear();
         }

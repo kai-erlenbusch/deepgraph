@@ -123,6 +123,7 @@ export interface TileData {
     needsUpdate?: boolean;
     uploadedToGpu?: boolean;
     rowMaskSlices?: ArrayBuffer[];
+    rowMaskCatBitsets?: Record<string, Uint32Array>;
     egoRowMaskSlices?: ArrayBuffer[];
 }
 
@@ -480,6 +481,26 @@ export class PMTilesClient {
         }
     }
 
+    public setCategoryColumns(categories: Record<string, string[]>): void {
+        if (this.destroyed) return;
+        const categoryDicts: Record<string, string[]> = {};
+        for (const [colName, dict] of Object.entries(categories)) {
+            if (Array.isArray(dict) && dict.length > 0 && dict.length <= 512) {
+                categoryDicts[colName] = dict;
+            }
+        }
+        for (const worker of this.allWorkers) {
+            worker.postMessage({ action: 'set_category_columns', categoryDicts });
+        }
+    }
+
+    private hasUnindexedActiveTiles(): boolean {
+        for (const k of this.activeTiles.keys()) {
+            if (!this.indexedTileKeys.has(k)) return true;
+        }
+        return false;
+    }
+
     private async ensureResidentTilesIndexed(): Promise<void> {
         if (this.destroyed) return;
         const missingKeys: string[] = [];
@@ -534,7 +555,12 @@ export class PMTilesClient {
                                         res.slices.length > 0
                                     ) {
                                         const t = this.activeTiles.get(key);
-                                        if (t) t.rowMaskSlices = res.slices;
+                                        if (t) {
+                                            t.rowMaskSlices = res.slices;
+                                            if (res.catBitsets) {
+                                                t.rowMaskCatBitsets = res.catBitsets;
+                                            }
+                                        }
                                     }
                                     if (
                                         this.hasActiveEgoRowIdFilter &&
@@ -570,31 +596,42 @@ export class PMTilesClient {
         return run;
     }
 
-    /**
-     * Compiles `32 KiB` (`262,144`-bit) per-slot user visibility masks across all workers off the main thread.
-     * Serialized with `setEgoRowIdFilter` through a single coalescing queue so concurrent calls never lose filters.
-     */
+    private clearTileUserMasks(): void {
+        for (const tile of this.activeTiles.values()) {
+            delete tile.rowMaskSlices;
+            delete tile.rowMaskCatBitsets;
+        }
+    }
+
+    private clearTileEgoMasks(): void {
+        for (const tile of this.activeTiles.values()) {
+            delete tile.egoRowMaskSlices;
+        }
+    }
+
     public setRowIdFilter(
         ids: Iterable<number | bigint | string> | Uint32Array | BigUint64Array | null,
         probeRowIds?: BigUint64Array | null
     ): Promise<{
         masks: Map<string, ArrayBuffer[]>;
+        catBitsets: Map<string, Record<string, Uint32Array>>;
         probeMatches: Uint8Array | null;
         hasEffectiveMask: boolean;
+        inputRowCount: number;
     }> {
         if (this.destroyed) {
             return Promise.resolve({
                 masks: new Map(),
+                catBitsets: new Map(),
                 probeMatches: null,
                 hasEffectiveMask: false,
+                inputRowCount: 0,
             });
         }
         const myGen = ++this.userRowIdFilterGen;
         if (ids === null) {
             this.hasActiveRowIdFilter = false;
-            for (const tile of this.activeTiles.values()) {
-                delete tile.rowMaskSlices;
-            }
+            this.clearTileUserMasks();
         }
         return this.enqueueRowIdFilterOp(() =>
             this.executeSetRowIdFilter(ids, probeRowIds, myGen)
@@ -630,37 +667,37 @@ export class PMTilesClient {
         myGen: number
     ): Promise<{
         masks: Map<string, ArrayBuffer[]>;
+        catBitsets: Map<string, Record<string, Uint32Array>>;
         probeMatches: Uint8Array | null;
         hasEffectiveMask: boolean;
+        inputRowCount: number;
     }> {
         const result = new Map<string, ArrayBuffer[]>();
-        if (this.destroyed || myGen !== this.userRowIdFilterGen) {
-            return { masks: result, probeMatches: null, hasEffectiveMask: false };
-        }
+        const catBitsets = new Map<string, Record<string, Uint32Array>>();
+        const emptyRes = () => ({
+            masks: result,
+            catBitsets,
+            probeMatches: null,
+            hasEffectiveMask: false,
+            inputRowCount: 0,
+        });
+        if (this.destroyed || myGen !== this.userRowIdFilterGen) return emptyRes();
 
         if (ids === null) {
             this.hasActiveRowIdFilter = false;
             this.retainedFilterBufferBytes = 0;
-            for (const tile of this.activeTiles.values()) {
-                delete tile.rowMaskSlices;
-            }
+            this.clearTileUserMasks();
             const hasAnyActiveFilter = await this.broadcastWorkerFilterClear('set_rowid_filter');
-            if (this.destroyed || myGen !== this.userRowIdFilterGen) {
-                return { masks: result, probeMatches: null, hasEffectiveMask: false };
-            }
-            for (const tile of this.activeTiles.values()) {
-                delete tile.rowMaskSlices;
-            }
+            if (this.destroyed || myGen !== this.userRowIdFilterGen) return emptyRes();
+            this.clearTileUserMasks();
             if (!hasAnyActiveFilter && !this.retainRowIds && !this.hasActiveEgoRowIdFilter) {
                 this.indexedTileKeys.clear();
                 this.tileRowIndexBytes.clear();
             }
-            return { masks: result, probeMatches: null, hasEffectiveMask: false };
+            return emptyRes();
         }
 
-        // Pack into raw Uint32Array or BigUint64Array WITHOUT main-thread .sort() —
-        // when callers pass Uint32Array / BigUint64Array (Mosaic Arrow IPC / pydeepgraph),
-        // zero main-thread O(N) element loops or sorts occur (`AGENTS.md` §3.3)!
+        // Fast-path typed arrays without main-thread O(N) loops or sorts (`AGENTS.md` §3.3)
         let rawU32: Uint32Array | null = null;
         let rawU64: BigUint64Array | null = null;
 
@@ -709,11 +746,10 @@ export class PMTilesClient {
             }
         }
 
+        const inputRowCount = rawU32?.length ?? rawU64?.length ?? 0;
         this.setRetainRowIds(true);
         await this.ensureResidentTilesIndexed();
-        if (this.destroyed || myGen !== this.userRowIdFilterGen) {
-            return { masks: result, probeMatches: null, hasEffectiveMask: false };
-        }
+        if (this.destroyed || myGen !== this.userRowIdFilterGen) return emptyRes();
         this.hasActiveRowIdFilter = true;
         const singleFilterBytes = rawU32?.byteLength ?? rawU64?.byteLength ?? 0;
         this.retainedFilterBufferBytes = singleFilterBytes * this.allWorkers.length;
@@ -722,7 +758,13 @@ export class PMTilesClient {
         const workerResponses = await Promise.all(
             this.allWorkers.map(
                 (worker, workerIdx) =>
-                    new Promise<{ key: string; slices: ArrayBuffer[] }[]>((resolve, reject) => {
+                    new Promise<
+                        {
+                            key: string;
+                            slices: ArrayBuffer[];
+                            catBitsets?: Record<string, Uint32Array>;
+                        }[]
+                    >((resolve, reject) => {
                         const id = `rowfilt_${++this.nextReqId}`;
                         const u32Copy = rawU32 ? (rawU32.slice().buffer as ArrayBuffer) : null;
                         const u64Copy = rawU64 ? (rawU64.slice().buffer as ArrayBuffer) : null;
@@ -759,26 +801,37 @@ export class PMTilesClient {
                     })
             )
         );
-        if (this.destroyed || myGen !== this.userRowIdFilterGen) {
-            return { masks: result, probeMatches: null, hasEffectiveMask: false };
-        }
+        if (this.destroyed || myGen !== this.userRowIdFilterGen) return emptyRes();
 
         for (const masks of workerResponses) {
             for (const m of masks) {
                 result.set(m.key, m.slices);
+                if (m.catBitsets) catBitsets.set(m.key, m.catBitsets);
                 const tile = this.activeTiles.get(m.key);
                 if (tile && !tile.uploadedToGpu) {
                     tile.rowMaskSlices = m.slices;
+                    if (m.catBitsets) tile.rowMaskCatBitsets = m.catBitsets;
+                    else delete tile.rowMaskCatBitsets;
                 }
             }
         }
-        return { masks: result, probeMatches, hasEffectiveMask: true };
+        if (this.hasUnindexedActiveTiles()) {
+            await this.ensureResidentTilesIndexed();
+            if (this.destroyed || myGen !== this.userRowIdFilterGen) return emptyRes();
+            for (const [k, tile] of this.activeTiles.entries()) {
+                if (!result.has(k) && tile.rowMaskSlices) {
+                    result.set(k, tile.rowMaskSlices);
+                    if (tile.rowMaskCatBitsets) catBitsets.set(k, tile.rowMaskCatBitsets);
+                    if (tile.uploadedToGpu) {
+                        delete tile.rowMaskSlices;
+                        delete tile.rowMaskCatBitsets;
+                    }
+                }
+            }
+        }
+        return { masks: result, catBitsets, probeMatches, hasEffectiveMask: true, inputRowCount };
     }
 
-    /**
-     * Updates or clears the lightweight 1-hop ego-focus `row_id` slot inside all workers
-     * (`0 B` main-thread retention of `userFilter`, serialized with `setRowIdFilter`).
-     */
     public setEgoRowIdFilter(
         egoIds: BigUint64Array | null
     ): Promise<{ masks: Map<string, ArrayBuffer[]>; hasEffectiveMask: boolean }> {
@@ -788,9 +841,7 @@ export class PMTilesClient {
         const myGen = ++this.egoRowIdFilterGen;
         if (egoIds === null) {
             this.hasActiveEgoRowIdFilter = false;
-            for (const tile of this.activeTiles.values()) {
-                delete tile.egoRowMaskSlices;
-            }
+            this.clearTileEgoMasks();
         }
         return this.enqueueRowIdFilterOp(() => this.executeSetEgoRowIdFilter(egoIds, myGen));
     }
@@ -800,35 +851,26 @@ export class PMTilesClient {
         myGen: number
     ): Promise<{ masks: Map<string, ArrayBuffer[]>; hasEffectiveMask: boolean }> {
         const result = new Map<string, ArrayBuffer[]>();
-        if (this.destroyed || myGen !== this.egoRowIdFilterGen) {
-            return { masks: result, hasEffectiveMask: false };
-        }
+        const emptyEgo = () => ({ masks: result, hasEffectiveMask: false });
+        if (this.destroyed || myGen !== this.egoRowIdFilterGen) return emptyEgo();
 
         if (egoIds === null) {
             this.hasActiveEgoRowIdFilter = false;
-            for (const tile of this.activeTiles.values()) {
-                delete tile.egoRowMaskSlices;
-            }
+            this.clearTileEgoMasks();
             const hasAnyActiveFilter =
                 await this.broadcastWorkerFilterClear('set_ego_rowid_filter');
-            if (this.destroyed || myGen !== this.egoRowIdFilterGen) {
-                return { masks: result, hasEffectiveMask: false };
-            }
-            for (const tile of this.activeTiles.values()) {
-                delete tile.egoRowMaskSlices;
-            }
+            if (this.destroyed || myGen !== this.egoRowIdFilterGen) return emptyEgo();
+            this.clearTileEgoMasks();
             if (!hasAnyActiveFilter && !this.retainRowIds && !this.hasActiveRowIdFilter) {
                 this.indexedTileKeys.clear();
                 this.tileRowIndexBytes.clear();
             }
-            return { masks: result, hasEffectiveMask: false };
+            return emptyEgo();
         }
 
         this.setRetainRowIds(true);
         await this.ensureResidentTilesIndexed();
-        if (this.destroyed || myGen !== this.egoRowIdFilterGen) {
-            return { masks: result, hasEffectiveMask: false };
-        }
+        if (this.destroyed || myGen !== this.egoRowIdFilterGen) return emptyEgo();
         this.hasActiveEgoRowIdFilter = true;
 
         const workerResponses = await Promise.all(
@@ -863,6 +905,18 @@ export class PMTilesClient {
                 const tile = this.activeTiles.get(m.key);
                 if (tile && !tile.uploadedToGpu) {
                     tile.egoRowMaskSlices = m.slices;
+                }
+            }
+        }
+        if (this.hasUnindexedActiveTiles()) {
+            await this.ensureResidentTilesIndexed();
+            if (this.destroyed || myGen !== this.egoRowIdFilterGen) {
+                return { masks: result, hasEffectiveMask: false };
+            }
+            for (const [k, tile] of this.activeTiles.entries()) {
+                if (!result.has(k) && tile.egoRowMaskSlices) {
+                    result.set(k, tile.egoRowMaskSlices);
+                    if (tile.uploadedToGpu) delete tile.egoRowMaskSlices;
                 }
             }
         }
@@ -1047,6 +1101,7 @@ export class PMTilesClient {
             tile.columns = {};
         }
         delete tile.rowMaskSlices;
+        delete tile.rowMaskCatBitsets;
         delete tile.egoRowMaskSlices;
         tile.uploadedToGpu = true;
     }
@@ -1652,7 +1707,12 @@ export class PMTilesClient {
                     ...(this.hasActiveRowIdFilter &&
                     Array.isArray(data.rowMaskSlices) &&
                     data.rowMaskSlices.length > 0
-                        ? { rowMaskSlices: data.rowMaskSlices }
+                        ? {
+                              rowMaskSlices: data.rowMaskSlices,
+                              ...(data.rowMaskCatBitsets
+                                  ? { rowMaskCatBitsets: data.rowMaskCatBitsets }
+                                  : {}),
+                          }
                         : {}),
                     ...(this.hasActiveEgoRowIdFilter &&
                     Array.isArray(data.egoRowMaskSlices) &&

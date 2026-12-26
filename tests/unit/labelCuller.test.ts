@@ -273,4 +273,51 @@ describe('cullScreenSpaceLabels (pure headless collision culler)', () => {
             ['Deep Node']
         );
     });
+
+    it('prioritizes non-dimmed active filter matches over higher-priority dimmed pills', () => {
+        const candidates: LabelCandidateInput[] = [
+            {
+                spec: {
+                    id: 'dim_huge',
+                    text: 'Dimmed Giant Cluster',
+                    x: 0,
+                    y: 0,
+                    priority: 5000,
+                    kind: 'cluster',
+                },
+                tier: 0,
+                orderIndex: 0,
+                dimmed: true,
+            },
+            {
+                spec: {
+                    id: 'active_match',
+                    text: 'Active Matched Node',
+                    x: 0,
+                    y: 0,
+                    priority: 12,
+                    kind: 'node',
+                },
+                tier: 0,
+                orderIndex: 1,
+                dimmed: false,
+            },
+        ];
+
+        const accepted = cullScreenSpaceLabels({
+            candidates,
+            cssWidth: 600,
+            cssHeight: 400,
+            camera: makeCamera(1.61),
+            baseZoom: 1.0,
+            projCtx: makeSpatialProjCtx(),
+            maxVisible: 1,
+            collisionPaddingPx: 8,
+        });
+
+        assert.deepEqual(
+            accepted.map((p) => ({ text: p.text, dimmed: p.dimmed })),
+            [{ text: 'Active Matched Node', dimmed: false }]
+        );
+    });
 });

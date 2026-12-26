@@ -18,6 +18,7 @@ import {
 import { Query, sql } from '@uwdata/mosaic-sql';
 import {
     evaluatePointMatchesFilterCpu,
+    FilterGpuResources,
     FILTER_FLAG_HAS_CAT0,
     FILTER_FLAG_HAS_CAT1,
     FILTER_FLAG_HAS_EGO_MASK,
@@ -384,6 +385,59 @@ describe('FilterGpuResources — RDP Lasso, Float64 Projection, Idle-Slot Planne
         assert.equal(egoOnly.activeFlags, FILTER_FLAG_HAS_EGO_MASK);
         assert.ok(Math.abs(f32[12] - 0.12) < 1e-6);
         assert.ok(Math.abs(f32[13] - 0.0) < 1e-6);
+    });
+
+    it('preserves active category bitsets across transient column-reload slot clears without flashing hidden cluster pills', () => {
+        const prevUsage = (globalThis as any).GPUBufferUsage;
+        if (!prevUsage) {
+            (globalThis as any).GPUBufferUsage = { UNIFORM: 64, COPY_DST: 8 };
+        }
+        try {
+            const mockDevice: any = {
+                limits: { maxBufferSize: 268435456 },
+                createBuffer: ({ size, label }: any) => ({ size, label, destroy() {} }),
+                createCommandEncoder: () => ({ copyBufferToBuffer() {}, finish: () => ({}) }),
+                queue: { writeBuffer() {}, submit() {} },
+            };
+            const fg = new FilterGpuResources(mockDevice, 64);
+            const dicts = {
+                group_cat: ['g0', 'g1', 'g2'],
+                untracked_cat: ['u0', 'u1'],
+            };
+
+            // Pre-upload (0 uploaded slots) right after enableUserSlotBitmasks(): never returns null to flash pills
+            fg.enableUserSlotBitmasks();
+            assert.equal(fg.isUserMaskCategoryPresent('group_cat', 'g0', dicts), false);
+            assert.equal(fg.isUserMaskCategoryPresent('group_cat', 'g1', dicts), false);
+
+            // Upload slot 0 with only 'g1' (bit 1) matched
+            const slice0 = new ArrayBuffer(SLOT_MASK_SLICE_BYTES);
+            new Uint32Array(slice0)[0] = 0b010;
+            const cat0 = new Uint32Array(16);
+            cat0[0] = 0b010;
+            fg.writeUserSlotMaskSlices(0, [slice0], { group_cat: cat0 });
+
+            assert.equal(fg.isUserMaskCategoryPresent('group_cat', 'g0', dicts), false);
+            assert.equal(fg.isUserMaskCategoryPresent('group_cat', 'g1', dicts), true);
+            // Genuinely untracked column while slots ARE resident -> null (never false-hides!)
+            assert.equal(fg.isUserMaskCategoryPresent('untracked_cat', 'u0', dicts), null);
+
+            // Transient setEncoding -> setRequestedColumns unloads slot 0 while workers reload new column:
+            // 'g0' MUST stay false (0 flash!) and 'g1' MUST stay true!
+            fg.clearSingleSlotMask(0);
+            assert.equal(fg.isUserMaskCategoryPresent('group_cat', 'g0', dicts), false);
+            assert.equal(fg.isUserMaskCategoryPresent('group_cat', 'g1', dicts), true);
+
+            // Replacing user row_id filter (enableUserSlotBitmasks) resets stale 'g1' history
+            fg.enableUserSlotBitmasks();
+            assert.equal(fg.isUserMaskCategoryPresent('group_cat', 'g1', dicts), false);
+
+            fg.dispose();
+        } finally {
+            if (!prevUsage) {
+                delete (globalThis as any).GPUBufferUsage;
+            }
+        }
     });
 });
 
