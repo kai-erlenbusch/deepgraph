@@ -385,6 +385,22 @@ describe('FilterGpuResources — RDP Lasso, Float64 Projection, Idle-Slot Planne
         assert.equal(egoOnly.activeFlags, FILTER_FLAG_HAS_EGO_MASK);
         assert.ok(Math.abs(f32[12] - 0.12) < 1e-6);
         assert.ok(Math.abs(f32[13] - 0.0) < 1e-6);
+
+        // Empty-string column keys must never match idle `""` slots in `boundChannelCols`
+        const emptyColKey = packGlobalFilterUniforms(buf, {
+            filter: { ranges: { '': [10, 20] }, categories: { '': ['cat_0'] } },
+            hasSlotBitmask: false,
+            hasEgoSlotBitmask: false,
+            camLeft: 0.0,
+            camTop: 1.0,
+            projCtx,
+            boundChannelCols: ['cat_a', '', '', ''],
+            categories: { cat_a: ['cat_0', 'cat_1'] },
+            fallbackUnselectedOpacity: 0.0,
+            egoFocusUnselectedOpacity: null,
+        });
+        assert.equal(emptyColKey.activeFlags, 0);
+        assert.equal(new Uint32Array(buf)[2], 0);
     });
 
     it('preserves active category bitsets across transient column-reload slot clears without flashing hidden cluster pills', () => {

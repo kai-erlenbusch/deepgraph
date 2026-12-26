@@ -4004,4 +4004,477 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
         expect(pageErrors).toEqual([]);
         expect(consoleErrors).toEqual([]);
     });
+
+    test('Priority 2.1.1 Commit 1: exact-target time-based disc scale settling across all 5 entry paths, 0 idle draws over 3s, and unbound filter-column guard', async ({
+        browser,
+        baseURL,
+    }) => {
+        test.setTimeout(150000);
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+
+        const ctx = await browser.newContext({
+            baseURL: baseURL ?? 'http://127.0.0.1:5179',
+            viewport: { width: 1200, height: 800 },
+            deviceScaleFactor: 1,
+        });
+        const page = await ctx.newPage();
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+
+        try {
+            let rangeDelayMs = 0;
+            await ctx.route('**/samples/lmsys_sample.arrowtiles*', async (route) => {
+                if (rangeDelayMs > 0) {
+                    await new Promise((r) => setTimeout(r, rangeDelayMs));
+                }
+                await route.continue();
+            });
+            await page.route('**/__p211_commit1_disc_settle.html', (route) =>
+                route.fulfill({
+                    status: 200,
+                    contentType: 'text/html; charset=utf-8',
+                    body: `<!doctype html><html><body style="margin:0;background:#121621">
+                        <div id="stage" style="width:1200px;height:800px;"></div>
+                    </body></html>`,
+                })
+            );
+            await page.goto('/__p211_commit1_disc_settle.html');
+            await page.mouse.move(600, 400);
+
+            // (a) Direct jump to crowded `zoom 6.0` on a brand-new plot WHILE deep tiles are still loading asynchronously!
+            rangeDelayMs = 35;
+            const coldJumpSetup = await page.evaluate(async (pref) => {
+                const { installGpuStatsInstrumentation } = await import(
+                    '/tests/helpers/gpuStats.ts'
+                );
+                installGpuStatsInstrumentation();
+
+                const w = window as any;
+                w.__splatDraws = 0;
+                const origBeginCompute = GPUCommandEncoder.prototype.beginComputePass;
+                GPUCommandEncoder.prototype.beginComputePass = function (desc) {
+                    if (/Splat/.test(desc?.label ?? '')) {
+                        w.__splatDraws++;
+                    }
+                    return origBeginCompute.call(this, desc);
+                };
+
+                const { Deepgraph } = await import('/src/index.ts');
+                const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+                const stage = document.getElementById('stage')!;
+                const plot = await Deepgraph.create(stage, {
+                    url: '/samples/lmsys_sample.arrowtiles',
+                    powerPreference: pref,
+                    encoding: {
+                        pipeline: 'cartesian',
+                        color: { field: 'model' },
+                        size: { field: 'num_of_tokens', domain: [0, 999], range: [2.2, 16.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        maxDiscPixels: 1_000_000,
+                        backgroundColor: '#121621',
+                    },
+                });
+                const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+                w.__p211 = { plot, diag };
+
+                w.__waitRealLoopSettled = async () => {
+                    // Never invoke `computeRasterizer.render` manually — rely strictly on the real `RenderLoop`!
+                    await new Promise((r) => setTimeout(r, 80));
+                    const dl = performance.now() + 20000;
+                    while (performance.now() < dl) {
+                        const tm = diag.getTileManager();
+                        const rl = (plot as any).renderLoop;
+                        const shown = diag.tileStore.slots.filter(
+                            (s: any) => s?.visible && s.activeRows > 0
+                        );
+                        const fadesDone =
+                            shown.length > 0 &&
+                            shown.every(
+                                (s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.42
+                            );
+                        const tilesIdle =
+                            tm &&
+                            tm.loadingTiles.size === 0 &&
+                            tm.queue.size === 0 &&
+                            tm.queue.pending === 0 &&
+                            !rl.hasPendingUpdates &&
+                            !rl.overlayDirty;
+                        if (fadesDone && tilesIdle && diag.tileStore.isDiscScaleSettled) {
+                            break;
+                        }
+                        await new Promise((r) => setTimeout(r, 40));
+                    }
+                    const dev: GPUDevice = (plot as any).device;
+                    await dev.queue.onSubmittedWorkDone();
+                    await new Promise((r) =>
+                        requestAnimationFrame(() => requestAnimationFrame(r))
+                    );
+                };
+
+                w.__captureCanvasBytes = async (): Promise<Uint8ClampedArray> => {
+                    const canvas = stage.querySelector('canvas')!;
+                    const resp = await fetch(canvas.toDataURL('image/png'));
+                    const bmp = await createImageBitmap(await resp.blob());
+                    const oc = new OffscreenCanvas(bmp.width, bmp.height);
+                    const ctx2d = oc.getContext('2d')!;
+                    ctx2d.drawImage(bmp, 0, 0);
+                    bmp.close();
+                    return ctx2d.getImageData(0, 0, oc.width, oc.height).data;
+                };
+
+                const vp = plot.getViewport();
+                // Jump immediately while deep Z3..Z5 tiles have NOT been fetched yet, and inspect after the first RenderLoop frame!
+                plot.setViewport({ x: vp.x, y: vp.y, zoom: 6.0 });
+                await new Promise((r) => requestAnimationFrame(r));
+                const tmNow = diag.getTileManager();
+                const loadingRightAfterJump =
+                    (tmNow?.loadingTiles?.size ?? 0) +
+                    (tmNow?.queue?.size ?? 0) +
+                    (tmNow?.queue?.pending ?? 0);
+                const initialScaleAtJump = diag.tileStore.currentDiscScaleFactor;
+
+                await w.__waitRealLoopSettled();
+                w.__coldBytes = await w.__captureCanvasBytes();
+                return {
+                    cx: vp.x,
+                    cy: vp.y,
+                    loadingRightAfterJump,
+                    initialScaleAtJump,
+                    current: diag.tileStore.currentDiscScaleFactor,
+                    target: diag.tileStore.lastTargetDiscScaleFactor,
+                    settled: diag.tileStore.isDiscScaleSettled,
+                };
+            }, expectedPowerPref);
+            rangeDelayMs = 0;
+
+            // Verify 0 idle draws over a full 3-second (`3000 ms`) window once settled!
+            const idleDrawsAfterColdJump = await page.evaluate(async () => {
+                const w = window as any;
+                const before = w.__splatDraws;
+                await new Promise((r) => setTimeout(r, 3050));
+                return w.__splatDraws - before;
+            });
+
+            // (b) Quick mouse wheel: start at `6.0 * 0.9^12` and fire 12 rapid real wheel ticks at `(600, 400)` -> exact `zoom 6.0`
+            await page.evaluate(({ cx, cy }) => {
+                const w = window as any;
+                w.__p211.plot.setViewport({ x: cx, y: cy, zoom: 6.0 * Math.pow(0.9, 12) });
+            }, coldJumpSetup);
+            await page.evaluate(() => (window as any).__waitRealLoopSettled());
+            await page.mouse.move(600, 400);
+            for (let i = 0; i < 12; i++) {
+                await page.mouse.wheel(0, -100);
+                await page.waitForTimeout(4);
+            }
+            const quickWheelRes = await page.evaluate(async () => {
+                const w = window as any;
+                await w.__waitRealLoopSettled();
+                const bytes = await w.__captureCanvasBytes();
+                let diffPixels = 0;
+                for (let i = 0; i < bytes.length; i += 4) {
+                    if (
+                        bytes[i] !== w.__coldBytes[i] ||
+                        bytes[i + 1] !== w.__coldBytes[i + 1] ||
+                        bytes[i + 2] !== w.__coldBytes[i + 2]
+                    ) {
+                        diffPixels++;
+                    }
+                }
+                return {
+                    zoom: w.__p211.plot.getViewport().zoom,
+                    current: w.__p211.diag.tileStore.currentDiscScaleFactor,
+                    target: w.__p211.diag.tileStore.lastTargetDiscScaleFactor,
+                    settled: w.__p211.diag.tileStore.isDiscScaleSettled,
+                    diffPixels,
+                };
+            });
+
+            // (c) Slow mouse wheel: start at `6.0 * 0.9^12` and fire 12 spaced (`65 ms`) real wheel ticks -> exact `zoom 6.0`
+            await page.evaluate(({ cx, cy }) => {
+                const w = window as any;
+                w.__p211.plot.setViewport({ x: cx, y: cy, zoom: 6.0 * Math.pow(0.9, 12) });
+            }, coldJumpSetup);
+            await page.evaluate(() => (window as any).__waitRealLoopSettled());
+            for (let i = 0; i < 12; i++) {
+                await page.mouse.wheel(0, -100);
+                await page.waitForTimeout(65);
+            }
+            const slowWheelRes = await page.evaluate(async () => {
+                const w = window as any;
+                await w.__waitRealLoopSettled();
+                return {
+                    zoom: w.__p211.plot.getViewport().zoom,
+                    current: w.__p211.diag.tileStore.currentDiscScaleFactor,
+                    target: w.__p211.diag.tileStore.lastTargetDiscScaleFactor,
+                    settled: w.__p211.diag.tileStore.isDiscScaleSettled,
+                };
+            });
+
+            // (d) Zoom out from `zoom ~40.37` (`6.0 * 1.1^20`) via 20 real wheel-out ticks -> exact `zoom 6.0`
+            await page.evaluate(({ cx, cy }) => {
+                const w = window as any;
+                w.__p211.plot.setViewport({ x: cx, y: cy, zoom: 6.0 * Math.pow(1.1, 20) });
+            }, coldJumpSetup);
+            await page.evaluate(() => (window as any).__waitRealLoopSettled());
+            for (let i = 0; i < 20; i++) {
+                await page.mouse.wheel(0, 100);
+                await page.waitForTimeout(18);
+            }
+            const zoomOutFrom40Res = await page.evaluate(async () => {
+                const w = window as any;
+                await w.__waitRealLoopSettled();
+                return {
+                    zoom: w.__p211.plot.getViewport().zoom,
+                    current: w.__p211.diag.tileStore.currentDiscScaleFactor,
+                    target: w.__p211.diag.tileStore.lastTargetDiscScaleFactor,
+                    settled: w.__p211.diag.tileStore.isDiscScaleSettled,
+                };
+            });
+
+            // (e) Drag in from a completely empty off-map region (`0` visible points, `discScale === 1.0`) back to `(cx, cy, zoom: 6.0)`
+            await page.evaluate(({ cx, cy }) => {
+                const w = window as any;
+                w.__p211.plot.setViewport({ x: cx, y: cy, zoom: 6.0 });
+            }, coldJumpSetup);
+            // 5 drags of +600 CSS px pan the camera 2.5 screen-widths left into empty space (`activePoints === 0`)
+            for (let d = 0; d < 5; d++) {
+                await page.mouse.move(300, 400);
+                await page.mouse.down();
+                await page.mouse.move(900, 400, { steps: 6 });
+                await page.mouse.up();
+            }
+            const emptyRegionState = await page.evaluate(async () => {
+                await new Promise((r) => setTimeout(r, 120));
+                const { diag } = (window as any).__p211;
+                return {
+                    activePoints: diag.tileStore.getActivePointsCount(),
+                    scaleInEmpty: diag.tileStore.currentDiscScaleFactor,
+                };
+            });
+            // Now drag smoothly back into the crowded `(cx, cy, zoom: 6.0)` view via 5 multi-step mouse drags of -600 CSS px
+            for (let d = 0; d < 5; d++) {
+                await page.mouse.move(900, 400);
+                await page.mouse.down();
+                await page.mouse.move(300, 400, { steps: 14 });
+                await page.mouse.up();
+                await page.waitForTimeout(16);
+            }
+            const dragInFromEmptyRes = await page.evaluate(async () => {
+                const w = window as any;
+                await w.__waitRealLoopSettled();
+                const drawsBefore3s = w.__splatDraws;
+                await new Promise((r) => setTimeout(r, 3050));
+                const idleDraws3s = w.__splatDraws - drawsBefore3s;
+                return {
+                    vp: w.__p211.plot.getViewport(),
+                    current: w.__p211.diag.tileStore.currentDiscScaleFactor,
+                    target: w.__p211.diag.tileStore.lastTargetDiscScaleFactor,
+                    settled: w.__p211.diag.tileStore.isDiscScaleSettled,
+                    idleDraws3s,
+                };
+            });
+
+            // (f) Direct `setViewport` jump into empty off-map space (`activePoints === 0`, `scale === 1.0`) and straight back to `(cx, cy, zoom: 6.0)`
+            //     Plus mid-settle `pointShape: 'disc' -> 'soft' -> 'disc'` toggle & 2s chart axis transition overlap!
+            const jumpFromEmptyAndMidSettleRes = await page.evaluate(
+                async ({ cx, cy }) => {
+                    const w = window as any;
+                    const { plot, diag } = w.__p211;
+
+                    // Visit empty off-map space where `visSlotCount === 0` resets `currentDiscScaleFactor = 1.0`
+                    plot.setViewport({ x: cx + 800, y: cy, zoom: 6.0 });
+                    await new Promise((r) =>
+                        requestAnimationFrame(() => requestAnimationFrame(r))
+                    );
+                    const emptyActivePoints = diag.tileStore.getActivePointsCount();
+                    const emptyScale = diag.tileStore.currentDiscScaleFactor;
+
+                    // Jump straight back to the exact previous `(cx, cy, zoom: 6.0)` cached frustum!
+                    plot.setViewport({ x: cx, y: cy, zoom: 6.0 });
+                    await w.__waitRealLoopSettled();
+                    const jumpBackScale = diag.tileStore.currentDiscScaleFactor;
+                    const jumpBackTarget = diag.tileStore.lastTargetDiscScaleFactor;
+                    const jumpBackSettled = diag.tileStore.isDiscScaleSettled;
+
+                    // Start from `zoom 2.2` (`scale === 1.0`), step to `zoom 6.0` so `isDiscScaleSettled === false` mid-settle,
+                    // immediately toggle `pointShape: 'soft'` (must stop settling cleanly with 0 idle spin!), then back to `'disc'`
+                    // overlapping a 2-second chart axis transition (`x: 'num_of_tokens'`) and back to spatial!
+                    plot.setViewport({ x: cx, y: cy, zoom: 2.2 });
+                    await w.__waitRealLoopSettled();
+                    plot.setViewport({ x: cx, y: cy, zoom: 6.0 * Math.pow(0.9, 1) });
+                    await new Promise((r) => requestAnimationFrame(r));
+                    plot.setEncoding({ pointShape: 'soft' });
+                    await new Promise((r) =>
+                        requestAnimationFrame(() => requestAnimationFrame(r))
+                    );
+                    const softSettled = diag.tileStore.isDiscScaleSettled;
+                    const softDraws0 = w.__splatDraws;
+                    await new Promise((r) => setTimeout(r, 450));
+                    const softIdleDraws = w.__splatDraws - softDraws0;
+
+                    // Switch back to `'disc'` and immediately start a 2-second chart->spatial transition ending at `(cx, cy, zoom: 6.0)`
+                    plot.setEncoding({
+                        x: { field: 'num_of_tokens', domain: [0, 1000] },
+                        y: { field: null },
+                        pointShape: 'disc',
+                    });
+                    await new Promise((r) => setTimeout(r, 120));
+                    plot.setEncoding({
+                        x: { field: null },
+                        y: { field: null },
+                        pointShape: 'disc',
+                    });
+                    plot.setViewport({ x: cx, y: cy, zoom: 6.0 });
+                    const transDl = performance.now() + 5000;
+                    while (performance.now() < transDl && diag.tileStore.isTransitioning) {
+                        await new Promise((r) => setTimeout(r, 40));
+                    }
+                    await w.__waitRealLoopSettled();
+                    const postTransScale = diag.tileStore.currentDiscScaleFactor;
+                    const postTransTarget = diag.tileStore.lastTargetDiscScaleFactor;
+                    const postTransDraws0 = w.__splatDraws;
+                    await new Promise((r) => setTimeout(r, 450));
+                    const postTransIdleDraws = w.__splatDraws - postTransDraws0;
+
+                    return {
+                        emptyActivePoints,
+                        emptyScale,
+                        jumpBackScale,
+                        jumpBackTarget,
+                        jumpBackSettled,
+                        softSettled,
+                        softIdleDraws,
+                        postTransScale,
+                        postTransTarget,
+                        postTransIdleDraws,
+                    };
+                },
+                coldJumpSetup
+            );
+
+            // Unbound extra filter-column guard: passing an unbound 5th range column and unbound 3rd/unknown category column
+            // must NOT treat all sampled rows as culled (`sampleUsed = 0 -> scale = 1.0`) when GPU uniform slots ignore unbound columns!
+            const unboundFilterRes = await page.evaluate(async () => {
+                const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+                const w = window as any;
+                const { plot, diag } = w.__p211;
+
+                // Wide pass-all bounds on bound columns + narrow bounds on a 5th/unbound column (`unbound_extra_metric`)
+                // and an unbound categorical column (`unbound_extra_cat`)
+                plot.setFilter({
+                    ranges: {
+                        num_of_tokens: [-1e9, 1e9],
+                        turn: [-1e9, 1e9],
+                        unbound_fifth_col_a: [10, 20],
+                        unbound_sixth_col_b: [10, 20],
+                    },
+                    categories: {
+                        unbound_extra_cat: ['only_this'],
+                    },
+                });
+                await w.__waitRealLoopSettled();
+                const scaleWithUnboundFilter = diag.tileStore.currentDiscScaleFactor;
+                const targetWithUnboundFilter = diag.tileStore.lastTargetDiscScaleFactor;
+                const estPixelsWithUnboundFilter =
+                    diag.tileStore.lastEstimatedUnscaledDiscPixels;
+
+                plot.setFilter(null);
+                plot.destroy();
+                return {
+                    scaleWithUnboundFilter,
+                    targetWithUnboundFilter,
+                    estPixelsWithUnboundFilter,
+                    gpuStats: getGpuStats(),
+                };
+            });
+
+            console.log(
+                '[Priority 2.1.1 Commit 1 Summary]',
+                JSON.stringify({
+                    coldJumpSetup,
+                    idleDrawsAfterColdJump,
+                    quickWheelRes,
+                    slowWheelRes,
+                    zoomOutFrom40Res,
+                    emptyRegionState,
+                    dragInFromEmptyRes,
+                    jumpFromEmptyAndMidSettleRes,
+                    unboundFilterRes,
+                })
+            );
+
+            // Cold jump genuinely started while deep tiles were still in-flight (`initialScaleAtJump > target`), and eased all the way to exact target (`< 0.65`)
+            expect(coldJumpSetup.loadingRightAfterJump).toBeGreaterThan(0);
+            expect(coldJumpSetup.initialScaleAtJump).toBeGreaterThan(coldJumpSetup.target);
+            expect(coldJumpSetup.current).toBeLessThan(0.65);
+            expect(coldJumpSetup.current).toBeGreaterThan(0.25);
+            expect(coldJumpSetup.current).toBe(coldJumpSetup.target);
+            expect(coldJumpSetup.settled).toBe(true);
+            expect(idleDrawsAfterColdJump).toBe(0);
+
+            // (b) Quick wheel, (c) slow wheel, (d) zoom-out from 40, and (e) drag-in from empty space ALL converge to the EXACT target!
+            expect(quickWheelRes.zoom).toBeCloseTo(6.0, 5);
+            expect(quickWheelRes.settled).toBe(true);
+            expect(quickWheelRes.current).toBe(quickWheelRes.target);
+            expect(quickWheelRes.current).toBe(coldJumpSetup.target);
+            expect(quickWheelRes.diffPixels).toBe(0);
+
+            expect(slowWheelRes.zoom).toBeCloseTo(6.0, 5);
+            expect(slowWheelRes.settled).toBe(true);
+            expect(slowWheelRes.current).toBe(slowWheelRes.target);
+            expect(slowWheelRes.current).toBe(coldJumpSetup.target);
+
+            expect(zoomOutFrom40Res.zoom).toBeCloseTo(6.0, 5);
+            expect(zoomOutFrom40Res.settled).toBe(true);
+            expect(zoomOutFrom40Res.current).toBe(zoomOutFrom40Res.target);
+            expect(zoomOutFrom40Res.current).toBe(coldJumpSetup.target);
+
+            expect(emptyRegionState.activePoints).toBe(0);
+            expect(emptyRegionState.scaleInEmpty).toBe(1.0);
+            expect(dragInFromEmptyRes.vp.x).toBeCloseTo(coldJumpSetup.cx, 5);
+            expect(dragInFromEmptyRes.vp.y).toBeCloseTo(coldJumpSetup.cy, 5);
+            expect(dragInFromEmptyRes.vp.zoom).toBeCloseTo(6.0, 5);
+            expect(dragInFromEmptyRes.settled).toBe(true);
+            expect(dragInFromEmptyRes.current).toBe(dragInFromEmptyRes.target);
+            expect(dragInFromEmptyRes.current).toBe(coldJumpSetup.target);
+            expect(dragInFromEmptyRes.idleDraws3s).toBe(0);
+
+            expect(jumpFromEmptyAndMidSettleRes.emptyActivePoints).toBe(0);
+            expect(jumpFromEmptyAndMidSettleRes.emptyScale).toBe(1.0);
+            expect(jumpFromEmptyAndMidSettleRes.jumpBackSettled).toBe(true);
+            expect(jumpFromEmptyAndMidSettleRes.jumpBackScale).toBe(
+                jumpFromEmptyAndMidSettleRes.jumpBackTarget
+            );
+            expect(jumpFromEmptyAndMidSettleRes.jumpBackScale).toBe(coldJumpSetup.target);
+            expect(jumpFromEmptyAndMidSettleRes.softSettled).toBe(true);
+            expect(jumpFromEmptyAndMidSettleRes.softIdleDraws).toBe(0);
+            expect(jumpFromEmptyAndMidSettleRes.postTransScale).toBe(
+                jumpFromEmptyAndMidSettleRes.postTransTarget
+            );
+            expect(jumpFromEmptyAndMidSettleRes.postTransScale).toBe(coldJumpSetup.target);
+            expect(jumpFromEmptyAndMidSettleRes.postTransIdleDraws).toBe(0);
+
+            // Unbound extra filter columns must NOT disable the disc budget!
+            expect(unboundFilterRes.estPixelsWithUnboundFilter).toBeGreaterThan(1_500_000);
+            expect(unboundFilterRes.scaleWithUnboundFilter).toBe(
+                unboundFilterRes.targetWithUnboundFilter
+            );
+            expect(unboundFilterRes.scaleWithUnboundFilter).toBeCloseTo(
+                coldJumpSetup.target,
+                5
+            );
+
+            expect(unboundFilterRes.gpuStats.liveDevices).toBe(0);
+            expect(unboundFilterRes.gpuStats.liveBuffers).toBe(0);
+            expect(unboundFilterRes.gpuStats.liveBytes).toBe(0);
+            expect(pageErrors).toEqual([]);
+            expect(consoleErrors).toEqual([]);
+        } finally {
+            await ctx.close();
+        }
+    });
 });

@@ -889,6 +889,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                   logZoom,
                   filterResources: this.filterResources,
                   projCtx: resolvedProjCtx,
+                  advance: false,
               })
             : 1.0;
         const sizeScaleCss = unscaledSizeScaleCss * discScale;

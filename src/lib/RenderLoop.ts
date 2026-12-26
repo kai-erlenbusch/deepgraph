@@ -140,6 +140,7 @@ export class RenderLoop {
             this.hasPendingUpdates ||
             session.cacheChanged ||
             store.isTransitioning ||
+            store.isDiscScaleSettled === false ||
             this.edgeOverlay.isPulseAnimated ||
             this.lastViewKey !== this.buildViewKey()
         ) {

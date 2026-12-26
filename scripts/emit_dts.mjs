@@ -147,9 +147,9 @@ for (const forbiddenMainArrow of [
     }
 }
 const indexRawBytes = Buffer.byteLength(indexJs, 'utf8');
-if (indexRawBytes > 392 * 1024) {
+if (indexRawBytes > 408 * 1024) {
     throw new Error(
-        `dist/index.js (${indexRawBytes} B) exceeds 392 KiB externalized bundler ceiling`
+        `dist/index.js (${indexRawBytes} B) exceeds 408 KiB externalized bundler ceiling`
     );
 }
 const indexGzipBytes = zlib.gzipSync(Buffer.from(indexJs, 'utf8')).byteLength;

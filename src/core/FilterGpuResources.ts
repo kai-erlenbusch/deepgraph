@@ -715,7 +715,7 @@ export function packGlobalFilterUniforms(
         if (filter.ranges) {
             const chanRangesBase = 16; // byte 64 / 4 = 16
             for (const [col, pair] of Object.entries(filter.ranges)) {
-                if (!pair || pair.length < 2) continue;
+                if (!col || !pair || pair.length < 2) continue;
                 const rawLo = Math.min(pair[0], pair[1]);
                 const rawHi = Math.max(pair[0], pair[1]);
                 if (!Number.isFinite(rawLo) || !Number.isFinite(rawHi)) continue;
@@ -744,7 +744,7 @@ export function packGlobalFilterUniforms(
         if (filter.categories) {
             let catSlot = 0;
             for (const [col, allowed] of Object.entries(filter.categories)) {
-                if (!Array.isArray(allowed) || catSlot >= 2) continue;
+                if (!col || !Array.isArray(allowed) || catSlot >= 2) continue;
                 const chIdx = boundChannelCols.indexOf(col);
                 if (chIdx < 0) continue;
                 packCategoryBitset512(allowed, categories[col], u32, catSlot === 0 ? 40 : 56);

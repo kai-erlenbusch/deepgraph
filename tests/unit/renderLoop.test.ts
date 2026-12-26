@@ -182,3 +182,187 @@ test('RenderLoop redraws once without a duplicate follow-up tick when devicePixe
         }
     }
 });
+
+test('RenderLoop keeps drawing while disc scale is settling and stops once settled', async () => {
+    const c = setup();
+    try {
+        await c.tick();
+        const before: number = c.draws;
+        (c.store as any).isDiscScaleSettled = false;
+        for (let i = 0; i < 4; i++) await c.tick();
+        assert.equal(c.draws, before + 4, 'settling disc scale keeps drawing');
+        (c.store as any).isDiscScaleSettled = true;
+        for (let i = 0; i < 4; i++) await c.tick();
+        assert.equal(c.draws, before + 4, 'converged disc scale draws 0 idle frames');
+    } finally {
+        c.loop.stop();
+    }
+});
+
+test('TileGpuStore.resolveDiscScaleFactor invalidates empty-region & axis-domain caches, ignores empty-string filter keys, and keeps advance: false side-effect-free', async () => {
+    const prevUsage = (globalThis as any).GPUBufferUsage;
+    if (!prevUsage) {
+        (globalThis as any).GPUBufferUsage = { STORAGE: 128, COPY_DST: 8, COPY_SRC: 4 };
+    }
+    try {
+        const { TileGpuStore } = await import('../../src/core/TileGpuStore.ts');
+        const fakeDevice: any = {
+            createBuffer: ({ size }: { size: number }) => ({ size, destroy() {} }),
+            queue: { writeBuffer() {} },
+        };
+        const store = new TileGpuStore(fakeDevice, { minX: 0, maxX: 1, minY: 0, maxY: 1 }, 8);
+        store.computeMode = 1;
+        store.pointShape = 'disc';
+        store.maxDiscPixels = 50_000;
+
+        const n = 5000;
+        const xy = new Uint32Array(n);
+        const sz = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+            xy[i] = ((i * 13) & 0xffff) | (((i * 29) & 0xffff) << 16);
+            sz[i] = 100;
+        }
+        store.updateEncoding(
+            {
+                x: { field: 'x_u16', transform: 'linear', domain: [0, 1], range: [0, 1] },
+                y: { field: 'y_u16', transform: 'linear', domain: [0, 1], range: [0, 1] },
+                color: { field: '', range: 'viridis', domain: [0, 1] },
+                size: { field: 'deg', domain: [0, 100], range: [16, 16], zoomReveal: null },
+            },
+            false
+        );
+        const tile: any = {
+            key: '0/0/0',
+            z: 0,
+            x: 0,
+            y: 0,
+            numRows: n,
+            needsUpdate: true,
+            columns: { xy_u16: xy.buffer, deg: sz.buffer },
+        };
+        store.updateVisibleTiles([tile]);
+
+        const camCrowded: any = {
+            position: { x: 0.5, y: 0.5 },
+            left: -0.5,
+            right: 0.5,
+            bottom: -0.5,
+            top: 0.5,
+            zoom: 1,
+        };
+
+        // 1. `advance: false` on a cold cache miss must NOT mutate `lastEstimatedUnscaledDiscPixels` or `currentDiscScaleFactor`
+        const previewScale = store.resolveDiscScaleFactor({
+            camera: camCrowded,
+            screenWidth: 800,
+            screenHeight: 600,
+            dpr: 1,
+            logZoom: 4,
+            filterResources: null,
+            advance: false,
+        });
+        assert.ok(previewScale < 0.3, `expected shrunken preview scale, got ${previewScale}`);
+        assert.equal(store.lastEstimatedUnscaledDiscPixels, 0);
+        assert.equal(store.currentDiscScaleFactor, 1.0);
+
+        const s1 = store.resolveDiscScaleFactor({
+            camera: camCrowded,
+            screenWidth: 800,
+            screenHeight: 600,
+            dpr: 1,
+            logZoom: 4,
+            filterResources: null,
+        });
+        assert.equal(s1, previewScale);
+        assert.ok(store.lastEstimatedUnscaledDiscPixels > 50_000);
+
+        // 2. Visiting an empty viewport (`visSlotCount === 0`) and jumping straight back to `camCrowded` must recompute `s1` (not stick at `1.0`!)
+        store.updateVisibleTiles([]);
+        const camEmpty: any = { ...camCrowded, position: { x: 5.0, y: 5.0 } };
+        const sEmpty = store.resolveDiscScaleFactor({
+            camera: camEmpty,
+            screenWidth: 800,
+            screenHeight: 600,
+            dpr: 1,
+            logZoom: 4,
+            filterResources: null,
+        });
+        assert.equal(sEmpty, 1.0);
+        store.updateVisibleTiles([tile]);
+        const sReturn = store.resolveDiscScaleFactor({
+            camera: camCrowded,
+            screenWidth: 800,
+            screenHeight: 600,
+            dpr: 1,
+            logZoom: 4,
+            filterResources: null,
+        });
+        assert.equal(sReturn, s1);
+
+        // 3. Empty-string filter keys (`""`) must NOT match idle `""` slots in `boundChannelCols`
+        const fakeFilterRes: any = {
+            currentFilter: { ranges: { '': [10, 20] }, categories: { '': ['only'] } },
+            hasUserSlotBitmask: false,
+            hasEgoSlotBitmask: false,
+            getEffectiveUserUnselectedOpacity: () => 0.0,
+            egoFocusUnselectedOpacity: null,
+            nonGeoFilterRevision: 1,
+            maskContentGeneration: 0,
+        };
+        const sWithEmptyKey = store.resolveDiscScaleFactor({
+            camera: camCrowded,
+            screenWidth: 800,
+            screenHeight: 600,
+            dpr: 1,
+            logZoom: 4,
+            filterResources: fakeFilterRes,
+        });
+        assert.equal(sWithEmptyKey, s1);
+
+        // 4. In-place chart axis `domain`/`range`/`transform` update on the same `field` (`isTransitioning === false`) must invalidate `hardSnapKey`
+        store.updateEncoding(
+            {
+                x: { field: 'deg', transform: 'literal', domain: [0, 1], range: [999, 1000] },
+                y: { field: 'deg', transform: 'literal', domain: [0, 1], range: [999, 1000] },
+                color: { field: '', range: 'viridis', domain: [0, 1] },
+                size: { field: 'deg', domain: [0, 100], range: [16, 16], zoomReveal: null },
+            },
+            false
+        );
+        const sOffscreen = store.resolveDiscScaleFactor({
+            camera: camCrowded,
+            screenWidth: 800,
+            screenHeight: 600,
+            dpr: 1,
+            logZoom: 4,
+            filterResources: null,
+        });
+        assert.equal(sOffscreen, 1.0);
+
+        store.updateEncoding(
+            {
+                x: { field: 'deg', transform: 'linear', domain: [0, 200], range: [0, 1] },
+                y: { field: 'deg', transform: 'linear', domain: [0, 200], range: [0, 1] },
+                color: { field: '', range: 'viridis', domain: [0, 1] },
+                size: { field: 'deg', domain: [0, 100], range: [16, 16], zoomReveal: null },
+            },
+            false
+        );
+        const sOnscreen = store.resolveDiscScaleFactor({
+            camera: camCrowded,
+            screenWidth: 800,
+            screenHeight: 600,
+            dpr: 1,
+            logZoom: 4,
+            filterResources: null,
+        });
+        assert.equal(sOnscreen, s1);
+        store.dispose();
+    } finally {
+        if (prevUsage === undefined) {
+            delete (globalThis as any).GPUBufferUsage;
+        } else {
+            (globalThis as any).GPUBufferUsage = prevUsage;
+        }
+    }
+});

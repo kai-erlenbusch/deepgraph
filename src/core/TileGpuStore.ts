@@ -22,6 +22,8 @@ import type { Camera2D } from './Renderer.ts';
 
 export const DEFAULT_MAX_DISC_PIXELS = 12_000_000;
 const MAX_TILE_SAMPLE_ROWS = 256;
+/** Wall-clock duration (`ms`) to finish easing `currentDiscScaleFactor` to `lastTargetDiscScaleFactor` once view/tiles stop changing. */
+const DISC_SCALE_SETTLE_MS = 280;
 
 export function normalizeMaxDiscPixels(raw: number | null | undefined): number | null {
     if (raw === null) return null;
@@ -477,6 +479,8 @@ export class TileGpuStore {
     private lastDiscCamX = 0;
     private lastDiscCamY = 0;
     private lastDiscLogZoom = 0;
+    private discSettleStartScale = 1.0;
+    private discSettleStartMs = 0;
     private tileClearGeneration = 0;
     private scratchSampleDiams = new Float32Array(MAX_TILE_SAMPLE_ROWS * 64);
     private scratchSampleWeights = new Float32Array(MAX_TILE_SAMPLE_ROWS * 64);
@@ -1082,6 +1086,13 @@ export class TileGpuStore {
         this.lastDiscBudgetKey = '';
         this.lastDiscHardSnapKey = '';
         this.hasDiscBudgetHistory = false;
+        this.discSettleStartScale = 1.0;
+        this.discSettleStartMs = 0;
+    }
+
+    /** `true` once `currentDiscScaleFactor` has converged to the exact `lastTargetDiscScaleFactor`. */
+    public get isDiscScaleSettled(): boolean {
+        return this.currentDiscScaleFactor === this.lastTargetDiscScaleFactor;
     }
 
     /**
@@ -1098,7 +1109,9 @@ export class TileGpuStore {
         logZoom: number;
         filterResources: FilterGpuResources | null;
         projCtx?: AxisProjectionContext;
+        advance?: boolean;
     }): number {
+        const shouldAdvance = params.advance !== false;
         const budget = this.maxDiscPixels;
         if (
             this.isOpticalPipeline ||
@@ -1108,11 +1121,15 @@ export class TileGpuStore {
             !(budget > 0) ||
             !Number.isFinite(budget)
         ) {
-            this.currentDiscScaleFactor = 1.0;
-            this.lastTargetDiscScaleFactor = 1.0;
-            this.lastEstimatedUnscaledDiscPixels = 0;
-            this.lastDiscBudgetKey = '';
-            this.hasDiscBudgetHistory = false;
+            if (shouldAdvance) {
+                this.currentDiscScaleFactor = 1.0;
+                this.lastTargetDiscScaleFactor = 1.0;
+                this.lastEstimatedUnscaledDiscPixels = 0;
+                this.lastDiscBudgetKey = '';
+                this.hasDiscBudgetHistory = false;
+                this.discSettleStartScale = 1.0;
+                this.discSettleStartMs = 0;
+            }
             return 1.0;
         }
 
@@ -1147,9 +1164,19 @@ export class TileGpuStore {
         }
 
         if (visSlotCount === 0) {
-            this.currentDiscScaleFactor = 1.0;
-            this.lastTargetDiscScaleFactor = 1.0;
-            this.lastEstimatedUnscaledDiscPixels = 0;
+            if (shouldAdvance) {
+                this.currentDiscScaleFactor = 1.0;
+                this.lastTargetDiscScaleFactor = 1.0;
+                this.lastEstimatedUnscaledDiscPixels = 0;
+                this.lastDiscBudgetKey = '';
+                if (this.hasDiscBudgetHistory) {
+                    this.lastDiscCamX = camera.position.x;
+                    this.lastDiscCamY = camera.position.y;
+                    this.lastDiscLogZoom = logZoom;
+                }
+                this.discSettleStartScale = 1.0;
+                this.discSettleStartMs = 0;
+            }
             return 1.0;
         }
 
@@ -1176,10 +1203,28 @@ export class TileGpuStore {
 
         const dict = colorField ? this.categoricalDictionaries[colorField] : undefined;
         const isCategorical = Boolean(dict && dict.length > 0);
-        const hardSnapKey = `${this.tileClearGeneration}|${budget}|${xAxis.field}|${yAxis.field}|${colorField}:${isCategorical ? dict!.length : 0}|${sizeField}|${cfg.size.domain[0]},${cfg.size.domain[1]}|${cfg.size.range[0]},${cfg.size.range[1]}|${this.pointSize}|${this.zoomBalance}|${dpr}|${filterSnapSig}`;
+        const hardSnapKey = `${this.tileClearGeneration}|${budget}|${xAxis.field}:${xAxis.transform}:${xAxis.domain[0]},${xAxis.domain[1]}:${xAxis.range[0]},${xAxis.range[1]}|${yAxis.field}:${yAxis.transform}:${yAxis.domain[0]},${yAxis.domain[1]}:${yAxis.range[0]},${yAxis.range[1]}|${colorField}:${isCategorical ? dict!.length : 0}|${sizeField}|${cfg.size.domain[0]},${cfg.size.domain[1]}|${cfg.size.range[0]},${cfg.size.range[1]}|${this.pointSize}|${this.zoomBalance}|${dpr}|${filterSnapSig}`;
         const stateKey = `${hardSnapKey}|${camLeft},${camRight},${camBottom},${camTop}|${screenWidth}x${screenHeight}|${logZoom}|${this.isTransitioning ? this.transitionT : -1}|${visSlotCount}:${visHash}`;
 
         if (stateKey === this.lastDiscBudgetKey && this.hasDiscBudgetHistory) {
+            if (shouldAdvance && this.currentDiscScaleFactor !== this.lastTargetDiscScaleFactor) {
+                const nowMs = performance.now();
+                const elapsedMs = Math.max(0, nowMs - this.discSettleStartMs);
+                if (elapsedMs >= DISC_SCALE_SETTLE_MS) {
+                    this.currentDiscScaleFactor = this.lastTargetDiscScaleFactor;
+                } else {
+                    const u = elapsedMs / DISC_SCALE_SETTLE_MS;
+                    const inv = 1.0 - u;
+                    const ease = 1.0 - inv * inv * inv;
+                    const next =
+                        this.discSettleStartScale +
+                        (this.lastTargetDiscScaleFactor - this.discSettleStartScale) * ease;
+                    this.currentDiscScaleFactor =
+                        Math.abs(this.lastTargetDiscScaleFactor - next) <= 1e-6
+                            ? this.lastTargetDiscScaleFactor
+                            : Math.max(0.08, Math.min(1.0, next));
+                }
+            }
             return this.currentDiscScaleFactor;
         }
 
@@ -1276,24 +1321,41 @@ export class TileGpuStore {
                     }
                 }
             }
+            const boundChannelCols: [string, string, string, string] = [
+                colorSrc === 0 ? colorField : '',
+                sizeSrc === 0 ? sizeField : '',
+                isXSpatial ? this.filterExtraField1 : xAxis.field,
+                isYSpatial ? this.filterExtraField2 : yAxis.field,
+            ];
             if (filter.ranges) {
                 for (const [col, pair] of Object.entries(filter.ranges)) {
-                    if (!pair || pair.length < 2) continue;
+                    if (!col || !pair || pair.length < 2) continue;
                     const rawLo = Math.min(pair[0], pair[1]);
                     const rawHi = Math.max(pair[0], pair[1]);
                     if (!Number.isFinite(rawLo) || !Number.isFinite(rawHi)) continue;
+                    const norm = normalizeFilterRangeBounds(col, rawLo, rawHi, resolvedProj);
+                    if (
+                        norm.kind !== 'gx' &&
+                        norm.kind !== 'gy' &&
+                        boundChannelCols.indexOf(col) < 0
+                    ) {
+                        continue;
+                    }
                     rangeChecks.push({
-                        ...normalizeFilterRangeBounds(col, rawLo, rawHi, resolvedProj),
+                        ...norm,
                         col,
                     });
                 }
             }
             if (filter.categories) {
+                let catSlot = 0;
                 for (const [col, allowed] of Object.entries(filter.categories)) {
-                    if (!Array.isArray(allowed)) continue;
+                    if (!col || !Array.isArray(allowed) || catSlot >= 2) continue;
+                    if (boundChannelCols.indexOf(col) < 0) continue;
                     const bitset = new Uint32Array(MAX_GPU_CATEGORY_CODES >>> 5);
                     packCategoryBitset512(allowed, this.categoricalDictionaries[col], bitset, 0);
                     catChecks.push({ col, bitset });
+                    catSlot++;
                 }
             }
         }
@@ -1595,7 +1657,9 @@ export class TileGpuStore {
         };
 
         const unscaledPixels = sampleUsed > 0 ? evalPaintedPixels(1.0) : 0.0;
-        this.lastEstimatedUnscaledDiscPixels = unscaledPixels;
+        if (shouldAdvance) {
+            this.lastEstimatedUnscaledDiscPixels = unscaledPixels;
+        }
 
         let targetScale = 1.0;
         if (unscaledPixels > budget) {
@@ -1615,7 +1679,7 @@ export class TileGpuStore {
                 targetScale = lo;
             }
         }
-        this.lastTargetDiscScaleFactor = targetScale;
+        targetScale = Math.max(0.08, Math.min(1.0, targetScale));
 
         const camDiag = Math.max(1e-12, Math.hypot(camSpanX, camSpanY));
         const panFrac = this.hasDiscBudgetHistory
@@ -1655,7 +1719,18 @@ export class TileGpuStore {
             }
         }
 
-        this.currentDiscScaleFactor = Math.max(0.08, Math.min(1.0, nextScale));
+        const clampedNext =
+            Math.abs(targetScale - nextScale) <= 1e-6
+                ? targetScale
+                : Math.max(0.08, Math.min(1.0, nextScale));
+        if (!shouldAdvance) {
+            return clampedNext;
+        }
+
+        this.lastTargetDiscScaleFactor = targetScale;
+        this.currentDiscScaleFactor = clampedNext;
+        this.discSettleStartScale = clampedNext;
+        this.discSettleStartMs = performance.now();
         this.lastDiscBudgetKey = stateKey;
         this.lastDiscHardSnapKey = hardSnapKey;
         this.lastDiscCamX = camera.position.x;
