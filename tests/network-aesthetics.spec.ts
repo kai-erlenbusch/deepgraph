@@ -3384,4 +3384,327 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
         expect(pageErrors).toEqual([]);
         expect(consoleErrors).toEqual([]);
     });
+
+    test('Commit 7 (L1, L2, L4): neighbor pill swatches honor node color & invert, hoverStyle stays decoupled from static edge toggles, and live focus-mode/error hops clean up cleanly', async ({
+        page,
+    }) => {
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+
+        await page.setViewportSize({ width: 960, height: 640 });
+        await page.route('**/__commit7_polish.html', (route) =>
+            route.fulfill({
+                status: 200,
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><html><body style="margin:0;background:#121621">
+                    <div id="stage" style="width:960px;height:640px;"></div>
+                </body></html>`,
+            })
+        );
+        await page.goto('/__commit7_polish.html');
+
+        const rows: SyntheticFixtureRow[] = [
+            { id: 10n, x: -45, y: 0, catIdx: 0, deg: 10, epochVal: 1, name: 'Hub Alpha' },
+            { id: 11n, x: -45, y: 42, catIdx: 1, deg: 90, epochVal: 2, name: 'Neighbor Beta' },
+            { id: 20n, x: 45, y: 0, catIdx: 0, deg: 50, epochVal: 3, name: 'Failing Hub' },
+        ];
+        const b64 = buildSingleTileArchiveB64(rows, ['g0', 'g1']);
+
+        const result = await page.evaluate(
+            async ({ pref, b64Data }) => {
+                const { installGpuStatsInstrumentation, getGpuStats } = await import(
+                    '/tests/helpers/gpuStats.ts'
+                );
+                installGpuStatsInstrumentation();
+                const { Deepgraph } = await import('/src/index.ts');
+                const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+                const { projectDataToWorld64 } = await import('/src/core/FilterGpuResources.ts');
+
+                const bin = atob(b64Data);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const source = {
+                    key: 'commit7-polish',
+                    async getBytes(offset: number, length: number) {
+                        const s = Math.max(0, Math.min(bytes.byteLength, offset));
+                        const e = Math.max(s, Math.min(bytes.byteLength, s + length));
+                        return { data: bytes.slice(s, e).buffer };
+                    },
+                };
+
+                let resolveCallCount = 0;
+                const emittedErrors: string[] = [];
+                const stage = document.getElementById('stage')!;
+                const plot = await Deepgraph.create(stage, {
+                    url: source,
+                    powerPreference: pref,
+                    egoFocusMode: 'arcs',
+                    hoverEdgeStyle: {
+                        opacity: 0.85,
+                        animatePulse: true,
+                        directed: true,
+                        width: [1.2, 2.4],
+                    },
+                    labelStyle: {
+                        labelField: 'name',
+                        autoFocusLabels: true,
+                    },
+                    encoding: {
+                        color: {
+                            field: 'deg',
+                            domain: [0, 100],
+                            scale: [0x112233, 0xaabbcc],
+                            invert: false,
+                        },
+                        size: { field: 'deg', domain: [0, 100], range: [10.0, 14.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#121621',
+                    },
+                    resolveEdges: async (hit, trigger) => {
+                        if (trigger === 'click') resolveCallCount++;
+                        if (hit.rowId === 20) {
+                            throw new Error('simulated hub-20 edge failure');
+                        }
+                        if (hit.rowId === 10) {
+                            return [
+                                {
+                                    sourceRowId: 10,
+                                    targetRowId: 11,
+                                    source: { x: -45, y: 0 },
+                                    target: { x: -45, y: 42 },
+                                    weight: 4,
+                                    // Edge carries bright magenta override `0xff00ff` which MUST NOT overwrite neighbor's node swatch!
+                                    colorHex: 0xff00ff,
+                                    sourceAttributes: { name: 'Hub Alpha', deg: 10, group_cat: 'g0' },
+                                    targetAttributes: { name: 'Neighbor Beta', deg: 90, group_cat: 'g1' },
+                                },
+                            ];
+                        }
+                        return [];
+                    },
+                });
+                plot.on('error', (e) => emittedErrors.push(e.message));
+                const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+
+                const waitFrames = async () => {
+                    await new Promise((r) =>
+                        requestAnimationFrame(() => requestAnimationFrame(r))
+                    );
+                };
+
+                const dl = performance.now() + 5000;
+                while (performance.now() < dl) {
+                    const tm = diag.getTileManager();
+                    const shown = diag.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0
+                    );
+                    if (
+                        shown.length > 0 &&
+                        shown.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+                        tm.loadingTiles.size === 0
+                    ) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitFrames();
+
+                // L2: Toggling static tear edges (`opacity: 0.30, directed: false, animatePulse: false`) on & off
+                // leaves `hoverStyle` opacity at `0.85` and `animatePulse: true`!
+                plot.setEdges(
+                    [{ source: { x: -45, y: 0 }, target: { x: 45, y: 0 } }],
+                    { opacity: 0.30, directed: false, animatePulse: false, width: [0.75, 1.7] }
+                );
+                plot.setEdges([]);
+                const hoverStyleAfterTearToggle = {
+                    opacity: (diag.edgeOverlay as any).hoverStyle.opacity,
+                    animatePulse: (diag.edgeOverlay as any).hoverStyle.animatePulse,
+                    directed: (diag.edgeOverlay as any).hoverStyle.directed,
+                };
+
+                const canvas = stage.querySelector('canvas')!;
+                const { current } = (plot as any).buildProjectionContexts((plot as any).session);
+                const cam = (plot as any).rendererWrapper.camera;
+                const cl = cam.position.x + cam.left / cam.zoom;
+                const cr = cam.position.x + cam.right / cam.zoom;
+                const cb = cam.position.y + cam.bottom / cam.zoom;
+                const ct = cam.position.y + cam.top / cam.zoom;
+                const rect = canvas.getBoundingClientRect();
+                const toCss = (dx: number, dy: number) => {
+                    const w = projectDataToWorld64(dx, dy, current);
+                    return {
+                        x: ((w.worldX - cl) / (cr - cl)) * rect.width,
+                        y: ((ct - w.worldY) / (ct - cb)) * rect.height,
+                    };
+                };
+                const hub10 = toCss(-45, 0);
+                const hub20 = toCss(45, 0);
+
+                // Click Hub 10 in `'arcs'` mode -> check L1 neighbor swatch & invertColorScale!
+                await (plot as any).handleCanvasClick(hub10.x, hub10.y);
+                await new Promise((r) => setTimeout(r, 60));
+                await waitFrames();
+
+                const readSwatchByText = (labelText: string) => {
+                    const pill = Array.from(
+                        stage.querySelectorAll<HTMLDivElement>('.dg-label-pill')
+                    ).find((el) => el.style.display !== 'none' && el.textContent?.trim() === labelText);
+                    const sw = pill?.querySelector('span') as HTMLSpanElement | null;
+                    return sw?.style.background ?? '';
+                };
+                const swatchNormal = readSwatchByText('Neighbor Beta');
+
+                plot.setEncoding({
+                    color: {
+                        field: 'deg',
+                        domain: [0, 100],
+                        scale: [0x112233, 0xaabbcc],
+                        invert: true,
+                    },
+                });
+                await waitFrames();
+                const swatchInverted = readSwatchByText('Neighbor Beta');
+
+                // L4a: Live `setEgoFocusMode('isolate')` while Hub 10 is already selected re-resolves & activates isolation!
+                const callsBeforeIsolate = resolveCallCount;
+                plot.setEgoFocusMode('isolate');
+                const isoDl = performance.now() + 3000;
+                while (performance.now() < isoDl && !(plot as any).hasActiveEgoIsolation) {
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitFrames();
+                const isolatedAfterLiveSwitch = Boolean((plot as any).hasActiveEgoIsolation);
+                const reResolvedOnSwitch = resolveCallCount > callsBeforeIsolate;
+
+                // L4b: Hopping from isolated Hub 10 onto Failing Hub 20 (`resolveEdges` rejects) clears stale Hub 10 isolation!
+                await (plot as any).handleCanvasClick(hub20.x, hub20.y);
+                const errDl = performance.now() + 3000;
+                while (performance.now() < errDl && emittedErrors.length === 0) {
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                const clearDl = performance.now() + 3000;
+                while (
+                    performance.now() < clearDl &&
+                    Boolean((plot as any).hasActiveEgoIsolation)
+                ) {
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitFrames();
+                const staleIsolationClearedOnError = !(plot as any).hasActiveEgoIsolation;
+
+                plot.destroy();
+
+                // L4c: On a `!resolveEdges` plot where `setPinnedEgoEdges` was populated manually in `'arcs'` mode,
+                // switching live to `setEgoFocusMode('isolate')` promotes `pinnedEgoLayer.specs` instead of wiping them!
+                const plotManual = await Deepgraph.create(stage, {
+                    url: source,
+                    powerPreference: pref,
+                    egoFocusMode: 'arcs',
+                    encoding: {
+                        color: { field: 'group_cat' },
+                        size: { field: 'deg', domain: [0, 100], range: [10.0, 14.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#121621',
+                    },
+                });
+                const diagManual = (plotManual as any)[INTERNAL_DIAGNOSTICS]();
+                const mDl = performance.now() + 5000;
+                while (performance.now() < mDl) {
+                    const tm = diagManual.getTileManager();
+                    const shown = diagManual.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0
+                    );
+                    if (shown.length > 0 && tm.loadingTiles.size === 0) break;
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitFrames();
+                const canvasM = stage.querySelector('canvas')!;
+                const { current: curM } = (plotManual as any).buildProjectionContexts(
+                    (plotManual as any).session
+                );
+                const camM = (plotManual as any).rendererWrapper.camera;
+                const clM = camM.position.x + camM.left / camM.zoom;
+                const crM = camM.position.x + camM.right / camM.zoom;
+                const cbM = camM.position.y + camM.bottom / camM.zoom;
+                const ctM = camM.position.y + camM.top / camM.zoom;
+                const rectM = canvasM.getBoundingClientRect();
+                const w10 = projectDataToWorld64(-45, 0, curM);
+                const hub10M = {
+                    x: ((w10.worldX - clM) / (crM - clM)) * rectM.width,
+                    y: ((ctM - w10.worldY) / (ctM - cbM)) * rectM.height,
+                };
+                await (plotManual as any).handleCanvasClick(hub10M.x, hub10M.y);
+                (diagManual.edgeOverlay as any).setPinnedEgoEdges([
+                    {
+                        sourceRowId: 10,
+                        targetRowId: 11,
+                        source: { x: -45, y: 0 },
+                        target: { x: -45, y: 42 },
+                    },
+                ]);
+                plotManual.setEgoFocusMode('isolate');
+                const mIsoDl = performance.now() + 3000;
+                while (
+                    performance.now() < mIsoDl &&
+                    !diagManual.filterResources.hasEgoSlotBitmask
+                ) {
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitFrames();
+                const mSlot = diagManual.tileStore.tileKeyToSlot.get('0/0/0')!;
+                const manualPinnedPromoted = {
+                    pinnedSpecCount: diagManual.edgeOverlay.pinnedEgoLayer.specs.length,
+                    hubSelected: diagManual.filterResources.isEgoSlotRowSelected(mSlot, 0),
+                    neighborSelected: diagManual.filterResources.isEgoSlotRowSelected(mSlot, 1),
+                    outsiderSelected: diagManual.filterResources.isEgoSlotRowSelected(mSlot, 2),
+                };
+                plotManual.destroy();
+
+                return {
+                    hoverStyleAfterTearToggle,
+                    swatchNormal,
+                    swatchInverted,
+                    isolatedAfterLiveSwitch,
+                    reResolvedOnSwitch,
+                    emittedErrors,
+                    staleIsolationClearedOnError,
+                    manualPinnedPromoted,
+                    gpuStats: getGpuStats(),
+                };
+            },
+            { pref: expectedPowerPref, b64Data: b64 }
+        );
+
+        expect(result.hoverStyleAfterTearToggle).toEqual({
+            opacity: 0.85,
+            animatePulse: true,
+            directed: true,
+        });
+        // Not edge's `rgb(255, 0, 255)` (`#ff00ff`), and `invert: true` flips the ramp color!
+        expect(result.swatchNormal).not.toBe('');
+        expect(result.swatchNormal).not.toContain('255, 0, 255');
+        expect(result.swatchInverted).not.toBe('');
+        expect(result.swatchInverted).not.toBe(result.swatchNormal);
+        expect(result.isolatedAfterLiveSwitch).toBe(true);
+        expect(result.reResolvedOnSwitch).toBe(true);
+        expect(result.emittedErrors).toEqual(['simulated hub-20 edge failure']);
+        expect(result.staleIsolationClearedOnError).toBe(true);
+        expect(result.manualPinnedPromoted).toEqual({
+            pinnedSpecCount: 1,
+            hubSelected: true,
+            neighborSelected: true,
+            outsiderSelected: false,
+        });
+        expect(result.gpuStats.liveDevices).toBe(0);
+        expect(result.gpuStats.liveBuffers).toBe(0);
+        expect(result.gpuStats.liveBytes).toBe(0);
+        expect(pageErrors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+    });
 });

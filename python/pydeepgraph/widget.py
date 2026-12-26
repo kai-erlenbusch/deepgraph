@@ -197,6 +197,40 @@ def _align8(n: int) -> int:
 
 _MAX_JS_SAFE_INT = (1 << 53) - 1
 _MAX_LABEL_SPECS = 4096
+_UNSET = object()
+
+
+_RESERVED_LABEL_KEYS = frozenset(
+    {
+        "id",
+        "row_id",
+        "text",
+        "label",
+        "x",
+        "y",
+        "attributes",
+        "priority",
+        "colorHex",
+        "color_hex",
+        "kind",
+        "zoomRange",
+        "zoom_range",
+    }
+)
+
+
+def _sanitize_label_attr_value(av: Any) -> tuple[bool, Any]:
+    if av is None:
+        return False, None
+    if isinstance(av, bool):
+        return True, av
+    if isinstance(av, float):
+        return (True, av) if math.isfinite(av) else (False, None)
+    if isinstance(av, int):
+        return True, (str(av) if abs(av) > _MAX_JS_SAFE_INT else av)
+    if isinstance(av, str):
+        return True, av
+    return True, str(av)
 
 
 def _normalize_label_specs(labels_input: Any | None) -> list[dict[str, Any]]:
@@ -243,17 +277,21 @@ def _normalize_label_specs(labels_input: Any | None) -> list[dict[str, Any]]:
             else:
                 spec["id"] = str(raw_id)
 
+        clean_attrs: dict[str, Any] = {}
+        for fk, fv in item.items():
+            s_fk = str(fk)
+            if s_fk in _RESERVED_LABEL_KEYS:
+                continue
+            keep, norm_v = _sanitize_label_attr_value(fv)
+            if keep:
+                clean_attrs[s_fk] = norm_v
         if isinstance(item.get("attributes"), dict):
-            clean_attrs: dict[str, Any] = {}
             for ak, av in item["attributes"].items():
-                if isinstance(av, float) and not math.isfinite(av):
-                    continue
-                if isinstance(av, int) and not isinstance(av, bool) and abs(av) > _MAX_JS_SAFE_INT:
-                    clean_attrs[str(ak)] = str(av)
-                else:
-                    clean_attrs[str(ak)] = av
-            if clean_attrs:
-                spec["attributes"] = clean_attrs
+                keep, norm_v = _sanitize_label_attr_value(av)
+                if keep:
+                    clean_attrs[str(ak)] = norm_v
+        if clean_attrs:
+            spec["attributes"] = clean_attrs
 
         if item.get("priority") is not None and not isinstance(item.get("priority"), bool):
             try:
@@ -803,6 +841,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
     filter_spec = traitlets.Dict(allow_none=True, default_value=None).tag(sync=True)
     static_edges = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
     edge_style = traitlets.Dict(default_value={}).tag(sync=True)
+    hover_edge_style = traitlets.Dict(default_value={}).tag(sync=True)
     pinned_edge_style = traitlets.Dict(default_value={}).tag(sync=True)
     ego_focus_mode = traitlets.Unicode("arcs").tag(sync=True)
     focus_unselected_opacity = traitlets.Float(0.12).tag(sync=True)
@@ -838,6 +877,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
         sort_col: str | None = None,
         max_capacity: int = 25_000,
         point_shape: str | None = None,
+        max_disc_pixels: Any = _UNSET,
         background_color: str | int | None = None,
         encoding: dict[str, Any] | None = None,
         view_options: dict[str, Any] | None = None,
@@ -847,6 +887,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
         edges: Any | None = None,
         static_edges: Any | None = None,
         edge_style: dict[str, Any] | None = None,
+        hover_edge_style: dict[str, Any] | None = None,
         pinned_edge_style: dict[str, Any] | None = None,
         ego_focus_mode: str = "arcs",
         focus_unselected_opacity: float = 0.12,
@@ -892,6 +933,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
         self._latest_row_filter: tuple[int, str, bytes] | None = None
         self._edge_seq: int = 0
         self._latest_static_edges: tuple[int, bytes] | None = None
+        self._latest_static_edge_style: dict[str, Any] | None = None
         self.max_filtered_row_ids: int = max(0, int(max_filtered_row_ids))
         self._validated_selection_sql: str = ""
         self._updating_selection_sql: bool = False
@@ -925,6 +967,10 @@ class DeepgraphWidget(anywidget.AnyWidget):
             merged_enc["size"] = {"field": size} if isinstance(size, str) else size
         if point_shape is not None and "pointShape" not in merged_enc:
             merged_enc["pointShape"] = str(point_shape)
+        if max_disc_pixels is not _UNSET and "maxDiscPixels" not in merged_enc:
+            merged_enc["maxDiscPixels"] = (
+                None if max_disc_pixels is None else float(max_disc_pixels)
+            )
         if background_color is not None and "backgroundColor" not in merged_enc:
             merged_enc["backgroundColor"] = background_color
 
@@ -938,6 +984,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
             view_options=dict(view_options or {}),
             filter_spec=filter_spec,
             edge_style=dict(edge_style or {}),
+            hover_edge_style=dict(hover_edge_style or {}),
             pinned_edge_style=dict(pinned_edge_style or {}),
             ego_focus_mode=norm_focus_mode,
             focus_unselected_opacity=safe_focus_op,
@@ -1225,7 +1272,18 @@ class DeepgraphWidget(anywidget.AnyWidget):
                 self._send_binary_row_filter(seq, dtype, raw_bytes)
             if self._latest_static_edges is not None:
                 eseq, edge_bytes = self._latest_static_edges
-                self._send_binary_static_edges(eseq, edge_bytes)
+                self._send_binary_static_edges(
+                    eseq, edge_bytes, style=self._latest_static_edge_style
+                )
+            elif self._latest_static_edge_style is not None:
+                self.send(
+                    {
+                        "type": "static_edges_bin",
+                        "edgeSeq": self._edge_seq,
+                        "dtype": "supersede_json",
+                        "style": self._latest_static_edge_style,
+                    }
+                )
             return
 
         if mtype in ("range_abort", "rpc_abort"):
@@ -1573,8 +1631,15 @@ class DeepgraphWidget(anywidget.AnyWidget):
         except (TypeError, ValueError, OverflowError):
             return None
 
-    def _send_binary_static_edges(self, seq: int, raw_bytes: bytes) -> None:
+    def _send_binary_static_edges(
+        self,
+        seq: int,
+        raw_bytes: bytes,
+        *,
+        style: dict[str, Any] | None = None,
+    ) -> None:
         total_bytes = len(raw_bytes)
+        style_extra = {"style": style} if style is not None else {}
         if total_bytes <= COMM_CHUNK_BYTES:
             self.send(
                 {
@@ -1585,6 +1650,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
                     "totalParts": 1,
                     "byteOffset": 0,
                     "totalBytes": total_bytes,
+                    **style_extra,
                 },
                 buffers=[memoryview(raw_bytes)],
             )
@@ -1595,6 +1661,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
             for part_idx in range(total_parts):
                 off = part_idx * COMM_CHUNK_BYTES
                 end = min(total_bytes, off + COMM_CHUNK_BYTES)
+                part_extra = style_extra if part_idx == 0 else {}
                 self.send(
                     {
                         "type": "static_edges_bin",
@@ -1604,6 +1671,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
                         "totalParts": total_parts,
                         "byteOffset": off,
                         "totalBytes": total_bytes,
+                        **part_extra,
                     },
                     buffers=[mv_all[off:end]],
                 )
@@ -1619,7 +1687,12 @@ class DeepgraphWidget(anywidget.AnyWidget):
         via JSON traitlet; larger lists, DataFrames, Arrow Tables, DuckDB relations, and Parquet paths
         stream via `<= 512 KiB` `DGE1` binary WebSocket chunks."""
         if style is not None:
-            self.edge_style = dict(style)
+            self._latest_static_edge_style = dict(style)
+        style_extra = (
+            {"style": self._latest_static_edge_style}
+            if style is not None and self._latest_static_edge_style is not None
+            else {}
+        )
 
         self._edge_seq += 1
         seq = self._edge_seq
@@ -1627,7 +1700,9 @@ class DeepgraphWidget(anywidget.AnyWidget):
         if edges is None or (isinstance(edges, list) and len(edges) == 0):
             self._latest_static_edges = None
             self.static_edges = []
-            self.send({"type": "static_edges_bin", "edgeSeq": seq, "dtype": "clear"})
+            self.send(
+                {"type": "static_edges_bin", "edgeSeq": seq, "dtype": "clear", **style_extra}
+            )
             return
 
         if (
@@ -1638,7 +1713,14 @@ class DeepgraphWidget(anywidget.AnyWidget):
             and isinstance(edges[0].get("target"), dict)
         ):
             self._latest_static_edges = None
-            self.send({"type": "static_edges_bin", "edgeSeq": seq, "dtype": "supersede_json"})
+            self.send(
+                {
+                    "type": "static_edges_bin",
+                    "edgeSeq": seq,
+                    "dtype": "supersede_json",
+                    **style_extra,
+                }
+            )
             if self.static_edges:
                 self.static_edges = []
             self.static_edges = list(edges)
@@ -1656,16 +1738,24 @@ class DeepgraphWidget(anywidget.AnyWidget):
         if hdr_count == 0:
             self._latest_static_edges = None
             self.static_edges = []
-            self.send({"type": "static_edges_bin", "edgeSeq": seq, "dtype": "clear"})
+            self.send(
+                {"type": "static_edges_bin", "edgeSeq": seq, "dtype": "clear", **style_extra}
+            )
             return
 
         if self.static_edges:
             self.static_edges = []
         self._latest_static_edges = (seq, dge1_bytes)
-        self._send_binary_static_edges(seq, dge1_bytes)
+        self._send_binary_static_edges(
+            seq, dge1_bytes, style=self._latest_static_edge_style
+        )
 
     def set_edge_style(self, style: dict[str, Any]) -> None:
+        self._latest_static_edge_style = None
         self.edge_style = dict(style)
+
+    def set_hover_edge_style(self, style: dict[str, Any]) -> None:
+        self.hover_edge_style = dict(style)
 
     def set_pinned_edge_style(self, style: dict[str, Any]) -> None:
         self.pinned_edge_style = dict(style)
@@ -1677,11 +1767,15 @@ class DeepgraphWidget(anywidget.AnyWidget):
         unselected_opacity: float | None = None,
     ) -> None:
         norm = "isolate" if str(mode).strip().lower() == "isolate" else "arcs"
-        self.ego_focus_mode = norm
+        if not self._explicit_max_click_neighbors:
+            self._max_click_neighbors = (
+                max(2048, self._max_hover_neighbors)
+                if norm == "isolate"
+                else self._max_hover_neighbors
+            )
         if unselected_opacity is not None:
             self.focus_unselected_opacity = max(0.0, min(1.0, float(unselected_opacity)))
-        if norm == "isolate" and not self._explicit_max_click_neighbors:
-            self._max_click_neighbors = max(2048, self._max_hover_neighbors)
+        self.ego_focus_mode = norm
 
     def set_labels(
         self,
@@ -1751,6 +1845,7 @@ class DeepgraphWidget(anywidget.AnyWidget):
         self._archive_path = None
         self._latest_row_filter = None
         self._latest_static_edges = None
+        self._latest_static_edge_style = None
         if self._duck_edge_resolver is not None:
             self._duck_edge_resolver.close()
             self._duck_edge_resolver = None

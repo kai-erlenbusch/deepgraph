@@ -1012,6 +1012,7 @@ def _(
         "color": _default_color_key,
         "bg": "#111111",
         "shape": "soft",
+        "focus": "isolate",
     }
 
     _plot_widget = dg.plot(
@@ -1031,6 +1032,15 @@ def _(
             "opacity": 0.85,
             "animatePulse": True,
         },
+        hover_edge_style={
+            "layer": "auto",
+            "colorMode": "gradient",
+            "width": [1.0, 2.4],
+            "curvature": 0.22,
+            "opacity": 0.85,
+            "directed": True,
+            "animatePulse": True,
+        },
         pinned_edge_style={
             "layer": "auto",
             "colorMode": "gradient",
@@ -1048,6 +1058,8 @@ def _(
         }
         if has_clusters_28
         else None,
+        ego_focus_mode="isolate",
+        focus_unselected_opacity=0.12,
         resolve_edges_on_hover=True,
         max_ego_neighbors=24,
         transport=transport_pref,
@@ -1129,6 +1141,10 @@ def _(
         _active_state["shape"] = sh_val
         _apply_active_encoding(reset_camera=False)
 
+    def _on_focus_change(focus_val: str) -> None:
+        _active_state["focus"] = focus_val
+        scatter.widget.set_ego_focus_mode(focus_val, unselected_opacity=0.12)
+
     layout_options = (
         {
             "UMAP Manifold (Spatial Pyramid)": "umap",
@@ -1201,6 +1217,16 @@ def _(
         inline=True,
         on_change=_on_shape_change,
     )
+    focus_radio = mo.ui.radio(
+        options={
+            "1-Hop Isolate": "isolate",
+            "1-Hop Arcs": "arcs",
+        },
+        value="1-Hop Isolate",
+        label="Click Focus:",
+        inline=True,
+        on_change=_on_focus_change,
+    )
 
     def _on_zoom_ego(_: object) -> None:
         clicked = scatter.widget.clicked_row
@@ -1240,6 +1266,7 @@ def _(
         scatter.widget.set_viewport(x=cx, y=cy, zoom=target_zoom)
 
     def _on_reset_view(_: object) -> None:
+        scatter.widget.clear_selection()
         scatter.widget.fit_view()
 
     _search_placeholder = (
@@ -1265,6 +1292,7 @@ def _(
     )
     return (
         color_radio,
+        focus_radio,
         layout_radio,
         reset_view_btn,
         scatter,
@@ -1323,6 +1351,7 @@ def _(has_ncvis, mo, scatter, sql_search):
 @app.cell
 def _(
     color_radio,
+    focus_radio,
     has_conv,
     has_ncvis,
     indexed_nodes,
@@ -1460,7 +1489,12 @@ def _(
             if tears_checkbox is not None
             else layout_radio,
             color_radio,
-            mo.hstack([theme_radio, shape_radio], justify="start", gap=1.5, wrap=True),
+            mo.hstack(
+                [theme_radio, shape_radio, focus_radio],
+                justify="start",
+                gap=1.5,
+                wrap=True,
+            ),
         ]
     )
     controls_row = mo.hstack(

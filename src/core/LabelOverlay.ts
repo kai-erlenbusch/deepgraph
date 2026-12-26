@@ -192,7 +192,13 @@ function resolveAutoPillColorHex(
     if (!Number.isFinite(num)) return null;
     const shifted = num - (tileStore.colOrigins[field] ?? 0);
     const span = colorCfg.domain[1] - colorCfg.domain[0];
-    const t = Math.abs(span) < 1e-12 ? 0.5 : (shifted - colorCfg.domain[0]) / span;
+    let t =
+        Math.abs(span) < 1e-12
+            ? 0.5
+            : Math.max(0.0, Math.min(1.0, (shifted - colorCfg.domain[0]) / span));
+    if (tileStore.invertColorScale) {
+        t = 1.0 - t;
+    }
     return evaluateColorRampHex24(t, colorCfg.range, tileStore.customColorStops);
 }
 
@@ -326,9 +332,10 @@ export function cullScreenSpaceLabels(params: ScreenSpaceLabelCullParams): Culle
         const colorHex = sanitizeColorHex24(spec.colorHex);
         const displayStr = rawText.length > 42 ? `${rawText.slice(0, 41)}…` : rawText;
 
-        const textW = Math.max(12, measureFn(displayStr, fontSizePx, kind === 'cluster'));
+        const isBold = kind === 'cluster' || cand.tier === 2;
+        const textW = Math.max(12, measureFn(displayStr, fontSizePx, isBold));
         const swatchExtraPx = colorHex !== null ? 12 : 0;
-        const horizPadPx = kind === 'cluster' ? 18 : 15;
+        const horizPadPx = kind === 'cluster' ? 18 : cand.tier === 2 ? 16 : 15;
         const pillW = Math.max(
             24,
             Math.min(pillCapW, Math.ceil(textW + horizPadPx + swatchExtraPx + 2))
@@ -416,6 +423,7 @@ export class LabelOverlay {
     private userSpecsById64 = new Map<bigint, LabelSpec>();
     private focusHubSpec: LabelSpec | null = null;
     private focusNeighborSpecs: LabelSpec[] = [];
+    private focusNeighborEdgeColors = new Map<LabelSpec, number>();
     private focusIdSet = new Set<bigint>();
     private lastFocusedHit: PointHitEvent | null = null;
     private lastFocusedEdges: EdgeSpec[] = [];
@@ -529,6 +537,7 @@ export class LabelOverlay {
         this.lastFocusedEdges = [];
         this.focusHubSpec = null;
         this.focusNeighborSpecs = [];
+        this.focusNeighborEdgeColors.clear();
         this.focusIdSet.clear();
         if (!this.hasAnyLabels) {
             this.hideAllDomPills();
@@ -642,6 +651,7 @@ export class LabelOverlay {
     ): void {
         this.focusHubSpec = null;
         this.focusNeighborSpecs = [];
+        this.focusNeighborEdgeColors.clear();
         this.focusIdSet.clear();
 
         const hubId64 = parseOptionalRowId64(hubHit.rowIdBigInt ?? hubHit.rowId);
@@ -697,19 +707,25 @@ export class LabelOverlay {
             const text = this.extractFocusText(attrs, id64);
             if (!text) return;
             const existing = id64 !== null ? this.userSpecsById64.get(id64) : undefined;
-            neighborEntries.push({
-                weight,
-                spec: {
-                    ...(rawId !== undefined ? { id: rawId } : {}),
-                    text,
-                    x: pt.x,
-                    y: pt.y,
-                    ...(attrs ? { attributes: { ...attrs } } : existing?.attributes ? { attributes: { ...existing.attributes } } : {}),
-                    priority: weight,
-                    colorHex: existing?.colorHex ?? sanitizeColorHex24(edgeColorHex) ?? undefined,
-                    kind: 'node',
-                },
-            });
+            const spec: LabelSpec = {
+                ...(rawId !== undefined ? { id: rawId } : {}),
+                text,
+                x: pt.x,
+                y: pt.y,
+                ...(attrs
+                    ? { attributes: { ...attrs } }
+                    : existing?.attributes
+                      ? { attributes: { ...existing.attributes } }
+                      : {}),
+                priority: weight,
+                ...(existing?.colorHex !== undefined ? { colorHex: existing.colorHex } : {}),
+                kind: 'node',
+            };
+            const cleanEdgeHex = sanitizeColorHex24(edgeColorHex);
+            if (cleanEdgeHex !== null) {
+                this.focusNeighborEdgeColors.set(spec, cleanEdgeHex);
+            }
+            neighborEntries.push({ weight, spec });
         };
 
         for (let i = 0; i < edges.length; i++) {
@@ -940,7 +956,10 @@ export class LabelOverlay {
             if (!userOk && hideUserRejected) {
                 continue;
             }
-            const autoHex = resolveAutoPillColorHex(nb, tileStore);
+            const autoHex =
+                resolveAutoPillColorHex(nb, tileStore) ??
+                this.focusNeighborEdgeColors.get(nb) ??
+                null;
             candidates.push({
                 spec: autoHex !== null && nb.colorHex === undefined ? { ...nb, colorHex: autoHex } : nb,
                 tier: 1,

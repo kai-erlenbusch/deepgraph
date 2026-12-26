@@ -1,3 +1,4 @@
+import { formatColorHexCss, parseColorHex24 } from '../core/TileGpuStore.ts';
 import { decodeDge1ColumnarEdgeBatch } from '../edgeBinaryCodec.ts';
 import {
     Deepgraph,
@@ -138,10 +139,19 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     let completedFilterSeq = 0;
     let pendingStaticEdges: PendingBinaryStaticEdges | null = null;
     let deferredStaticEdges: ColumnarEdgeBatch | 'clear' | null = null;
+    let latestStaticEdgeStyle: EdgeStyleOptions | undefined = undefined;
     let hasActiveBinaryEdges = false;
     let latestEdgeSeq = 0;
     let completedEdgeSeq = 0;
     let pinnedHit: PointHitEvent | null = null;
+
+    const resolveEffectiveStaticEdgeStyle = (): EdgeStyleOptions | undefined => {
+        if (latestStaticEdgeStyle && Object.keys(latestStaticEdgeStyle).length > 0) {
+            return latestStaticEdgeStyle;
+        }
+        const base = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
+        return base && Object.keys(base).length > 0 ? base : undefined;
+    };
 
     const applyRowIdFilter = (val: Uint32Array | BigUint64Array | 'clear') => {
         if (!plot) {
@@ -152,7 +162,10 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         void plot.setFilteredRowIds(val === 'clear' ? null : val);
     };
 
-    const applyBinaryStaticEdges = (val: ColumnarEdgeBatch | 'clear') => {
+    const applyBinaryStaticEdges = (
+        val: ColumnarEdgeBatch | 'clear',
+        clearStyle?: EdgeStyleOptions
+    ) => {
         hasActiveBinaryEdges = val !== 'clear';
         if (!plot) {
             deferredStaticEdges = val;
@@ -160,11 +173,10 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         }
         deferredStaticEdges = null;
         if (val === 'clear') {
-            plot.setEdges([]);
+            plot.setEdges([], clearStyle);
             return;
         }
-        const style = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
-        plot.setEdges(val, style && Object.keys(style).length > 0 ? style : undefined);
+        plot.setEdges(val, resolveEffectiveStaticEdgeStyle());
     };
 
     // Host wrapper strictly inside `el` (`AGENTS.md` §3.1)
@@ -184,11 +196,9 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         const vo = model.get('view_options') as ViewOptionsPatch | undefined;
         const enc = model.get('encoding') as DeepgraphEncoding | undefined;
         const rawBg = vo?.backgroundColor !== undefined ? vo.backgroundColor : enc?.backgroundColor;
-        if (typeof rawBg === 'string' && rawBg.trim()) {
-            rootWrap.style.background = rawBg.trim();
-        } else if (typeof rawBg === 'number' && Number.isFinite(rawBg)) {
-            rootWrap.style.background =
-                '#' + (Math.max(0, Math.min(0xffffff, Math.trunc(rawBg))) >>> 0).toString(16).padStart(6, '0');
+        const parsedBg = parseColorHex24(rawBg);
+        if (parsedBg !== null) {
+            rootWrap.style.background = formatColorHexCss(parsedBg);
         } else {
             const isLight = Boolean(vo?.lightBackground ?? enc?.lightBackground);
             rootWrap.style.background = isLight ? '#f9f9fb' : '#111111';
@@ -546,17 +556,28 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
                     pendingStaticEdges = null;
                 }
             }
+            const msgStaticStyle =
+                msg.style && typeof msg.style === 'object' && !Array.isArray(msg.style)
+                    ? (msg.style as EdgeStyleOptions)
+                    : undefined;
+            if (msgStaticStyle) {
+                latestStaticEdgeStyle = msgStaticStyle;
+            }
             if (msg.dtype === 'supersede_json') {
                 if (msgSeq > 0) completedEdgeSeq = msgSeq;
                 pendingStaticEdges = null;
                 deferredStaticEdges = null;
                 hasActiveBinaryEdges = false;
+                if (msgStaticStyle && plot) {
+                    const curEdges = (model.get('static_edges') as EdgeSpec[] | undefined) || [];
+                    plot.setEdges(curEdges, msgStaticStyle);
+                }
                 return;
             }
             if (msg.dtype === 'clear') {
                 if (msgSeq > 0) completedEdgeSeq = msgSeq;
                 pendingStaticEdges = null;
-                applyBinaryStaticEdges('clear');
+                applyBinaryStaticEdges('clear', msgStaticStyle);
                 return;
             }
             const totalParts = Math.max(1, Math.trunc(Number(msg.totalParts || 1)));
@@ -687,6 +708,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     const initFilter = (model.get('filter_spec') as DeepgraphFilter | null | undefined) ?? null;
     const initEdges = (model.get('static_edges') as EdgeSpec[] | undefined) || undefined;
     const initEdgeStyle = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
+    const initHoverEdgeStyle =
+        (model.get('hover_edge_style') as EdgeStyleOptions | undefined) || undefined;
     const initPinnedEdgeStyle =
         (model.get('pinned_edge_style') as EdgeStyleOptions | undefined) || undefined;
     const initEgoFocusMode: EgoFocusMode =
@@ -719,6 +742,9 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
             ...(initEdges && initEdges.length > 0 ? { edges: initEdges } : {}),
             ...(initEdgeStyle && Object.keys(initEdgeStyle).length > 0
                 ? { edgeStyle: initEdgeStyle }
+                : {}),
+            ...(initHoverEdgeStyle && Object.keys(initHoverEdgeStyle).length > 0
+                ? { hoverEdgeStyle: initHoverEdgeStyle }
                 : {}),
             ...(initPinnedEdgeStyle && Object.keys(initPinnedEdgeStyle).length > 0
                 ? { pinnedEdgeStyle: initPinnedEdgeStyle }
@@ -826,11 +852,12 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         const pendingEdges = deferredStaticEdges;
         deferredStaticEdges = null;
         if (pendingEdges === 'clear') {
-            plot.setEdges([]);
+            plot.setEdges([], latestStaticEdgeStyle);
         } else {
-            const st = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
-            plot.setEdges(pendingEdges, st && Object.keys(st).length > 0 ? st : undefined);
+            plot.setEdges(pendingEdges, resolveEffectiveStaticEdgeStyle());
         }
+    } else if (latestStaticEdgeStyle && initEdges && initEdges.length > 0) {
+        plot.setEdges(initEdges, latestStaticEdgeStyle);
     }
 
     // Expose diagnostic reference on rootWrap ONLY for local E2E verification (`0` window globals!)
@@ -927,13 +954,18 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
             return;
         }
         hasActiveBinaryEdges = false;
-        const style = (model.get('edge_style') as EdgeStyleOptions | undefined) || undefined;
-        plot.setEdges(edges, style);
+        plot.setEdges(edges, resolveEffectiveStaticEdgeStyle());
     };
     const onEdgeStyleChange = () => {
         if (!plot) return;
+        latestStaticEdgeStyle = undefined;
         const style = model.get('edge_style') as EdgeStyleOptions | undefined;
         if (style) plot.setEdgeStyle(style);
+    };
+    const onHoverEdgeStyleChange = () => {
+        if (!plot) return;
+        const style = model.get('hover_edge_style') as EdgeStyleOptions | undefined;
+        if (style && Object.keys(style).length > 0) plot.setHoverEdgeStyle(style);
     };
     const onPinnedEdgeStyleChange = () => {
         if (!plot) return;
@@ -1009,6 +1041,7 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     model.on('change:filter_spec', onFilterSpecChange);
     model.on('change:static_edges', onStaticEdgesChange);
     model.on('change:edge_style', onEdgeStyleChange);
+    model.on('change:hover_edge_style', onHoverEdgeStyleChange);
     model.on('change:pinned_edge_style', onPinnedEdgeStyleChange);
     model.on('change:ego_focus_mode', onEgoFocusChange);
     model.on('change:focus_unselected_opacity', onEgoFocusChange);
@@ -1031,6 +1064,7 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         model.off('change:filter_spec', onFilterSpecChange);
         model.off('change:static_edges', onStaticEdgesChange);
         model.off('change:edge_style', onEdgeStyleChange);
+        model.off('change:hover_edge_style', onHoverEdgeStyleChange);
         model.off('change:pinned_edge_style', onPinnedEdgeStyleChange);
         model.off('change:ego_focus_mode', onEgoFocusChange);
         model.off('change:focus_unselected_opacity', onEgoFocusChange);

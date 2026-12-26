@@ -587,8 +587,10 @@ export interface DeepgraphOptions {
     filter?: DeepgraphFilter | null;
     /** Initial static curved graph/kNN edges (`EdgeOverlay`, object array or `ColumnarEdgeBatch`). */
     edges?: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch;
-    /** Initial visual styling for static & hover `EdgeOverlay` arcs. */
+    /** Initial visual styling for static `EdgeOverlay` arcs (`slot 0`, plus shared geometry defaults). */
     edgeStyle?: EdgeStyleOptions;
+    /** Optional visual styling override for hover-preview ego-network arcs (`slot 2`). */
+    hoverEdgeStyle?: EdgeStyleOptions;
     /** Optional visual styling override for click-pinned ego-network arcs (`slot 1`). */
     pinnedEdgeStyle?: EdgeStyleOptions;
     /** Optional async/sync resolver for 1-hop ego-network / kNN arcs on hover or click. */
@@ -681,8 +683,10 @@ export interface DeepgraphPlot {
     }>;
     /** Replaces the static curved graph/kNN edge layer (`<= 100,000` instanced quadratic Bézier arcs). */
     setEdges(edges: ReadonlyArray<EdgeSpec> | ColumnarEdgeBatch, style?: EdgeStyleOptions): void;
-    /** Updates visual styling for static and hover-preview graph arcs. */
+    /** Updates visual styling for static graph arcs (and uncustomized geometry defaults). */
     setEdgeStyle(style: EdgeStyleOptions): void;
+    /** Updates visual styling for hover-preview ego-network arcs (`slot 2`). */
+    setHoverEdgeStyle(style: EdgeStyleOptions): void;
     /** Updates visual styling for click-pinned ego-network arcs (`slot 1`). */
     setPinnedEdgeStyle(style: EdgeStyleOptions): void;
     /** Switches 1-hop click behavior between `'arcs'` overlay and `'isolate'` subgraph dimming. */

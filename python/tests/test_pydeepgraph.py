@@ -1654,3 +1654,102 @@ def test_arxiv_research_network_atlas_layout_and_computed_groups_wording(
     periph_link_lengths = np.hypot(x_atlas[u[p_edges]] - x_atlas[v[p_edges]], y_atlas[u[p_edges]] - y_atlas[v[p_edges]])
     median_pct = float(np.median(periph_link_lengths) / atlas_width * 100.0)
     assert median_pct < 1.0
+
+
+def test_set_labels_folds_flat_table_columns_and_syncs_focus_neighbors(tmp_path: Path) -> None:
+    sample = _find_lmsys_sample(tmp_path)
+    big_int = (1 << 56) + 77
+    lbl_table = pa.table(
+        {
+            "row_id": [10, 20],
+            "label": ["Cluster Alpha", "Author Beta"],
+            "x": [1.25, -3.5],
+            "y": [4.0, 2.75],
+            "priority": [500.0, 42.0],
+            "kind": ["cluster", "node"],
+            "x_atlas": [11.5, -18.25],
+            "y_atlas": [9.0, 14.5],
+            "community": ["Uchida · Cheong", "Stanley · Havlin"],
+            "degree": [38.0, float("nan")],
+            "external_u64": [big_int, 99],
+            "missing_note": [None, "hub"],
+        }
+    )
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.register("lbl_src", lbl_table)
+        rel = con.sql("SELECT * FROM lbl_src")
+        with plot(
+            sample,
+            point_shape="disc",
+            max_disc_pixels=None,
+            edge_style={"opacity": 0.85, "animatePulse": True, "directed": True},
+            hover_edge_style={"opacity": 0.85, "animatePulse": True},
+            max_ego_neighbors=24,
+            transport="comm",
+        ) as w:
+            assert w.encoding["pointShape"] == "disc"
+            assert w.encoding["maxDiscPixels"] is None
+            assert w.hover_edge_style == {"opacity": 0.85, "animatePulse": True}
+            w.set_hover_edge_style({"opacity": 0.9, "directed": True})
+            assert w.hover_edge_style == {"opacity": 0.9, "directed": True}
+
+            # `set_edges(..., style=...)` applies static-only style via `static_edges_bin` without clobbering `w.edge_style`
+            sent_custom: list[dict[str, object]] = []
+            orig_send = w.send
+            w.send = lambda msg, buffers=None: sent_custom.append(dict(msg)) or orig_send(msg, buffers=buffers)  # type: ignore[method-assign]
+            w.set_edges(
+                [{"source": {"x": 0.0, "y": 0.0}, "target": {"x": 1.0, "y": 1.0}}],
+                style={"opacity": 0.30, "directed": False, "animatePulse": False},
+            )
+            assert w.edge_style == {"opacity": 0.85, "animatePulse": True, "directed": True}
+            assert sent_custom[-1]["type"] == "static_edges_bin"
+            assert sent_custom[-1]["style"] == {
+                "opacity": 0.30,
+                "directed": False,
+                "animatePulse": False,
+            }
+            w.set_edges([])
+            assert w.edge_style == {"opacity": 0.85, "animatePulse": True, "directed": True}
+
+            # Arrow Table input
+            w.set_labels(lbl_table)
+            assert len(w.labels) == 2
+            assert w.labels[0]["id"] == 10
+            assert w.labels[0]["text"] == "Cluster Alpha"
+            assert w.labels[0]["attributes"] == {
+                "x_atlas": 11.5,
+                "y_atlas": 9.0,
+                "community": "Uchida · Cheong",
+                "degree": 38.0,
+                "external_u64": str(big_int),
+            }
+            # NaN & None stripped cleanly on row 1
+            assert w.labels[1]["attributes"] == {
+                "x_atlas": -18.25,
+                "y_atlas": 14.5,
+                "community": "Stanley · Havlin",
+                "external_u64": 99,
+                "missing_note": "hub",
+            }
+
+            # DuckDB relation, Pandas DataFrame, and Polars DataFrame produce identical folded attributes
+            w.set_labels(rel)
+            assert w.labels[0]["attributes"]["community"] == "Uchida · Cheong"
+            w.set_labels(pd.DataFrame({"text": ["P"], "x": [0.0], "y": [1.0], "x_ncvis": [3.5]}))
+            assert w.labels[0]["attributes"] == {"x_ncvis": 3.5}
+            w.set_labels(pl.DataFrame({"text": ["Q"], "x": [0.0], "y": [1.0], "y_ncvis": [-2.25]}))
+            assert w.labels[0]["attributes"] == {"y_ncvis": -2.25}
+
+            # `_max_click_neighbors` updates BEFORE `ego_focus_mode` observer fires and restores on `"arcs"`
+            observed_click_limits: list[tuple[str, int]] = []
+            w.observe(
+                lambda ch: observed_click_limits.append((str(ch["new"]), w._max_click_neighbors)),
+                names=["ego_focus_mode"],
+            )
+            w.set_ego_focus_mode("isolate")
+            w.set_ego_focus_mode("arcs")
+            assert observed_click_limits == [("isolate", 2048), ("arcs", 24)]
+    finally:
+        con.close()

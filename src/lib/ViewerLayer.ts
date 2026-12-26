@@ -236,6 +236,9 @@ export class ViewerLayer implements DeepgraphPlot {
             this.filterResources.currentFilter = hasAnyFilterClause(cloned) ? cloned : null;
             this.filterResources.bumpNonGeoFilterRevision();
         }
+        if (options.hoverEdgeStyle) {
+            this.edgeOverlay.setHoverStyle(options.hoverEdgeStyle);
+        }
         if (options.pinnedEdgeStyle) {
             this.edgeOverlay.setPinnedStyle(options.pinnedEdgeStyle);
         }
@@ -439,7 +442,8 @@ export class ViewerLayer implements DeepgraphPlot {
             rendererWrapper,
             filterResources,
             options.edgeStyle,
-            options.pinnedEdgeStyle
+            options.pinnedEdgeStyle,
+            options.hoverEdgeStyle
         );
         const selectionOverlay = new SelectionOverlay(rendererWrapper);
         const highlightOverlay = new HighlightOverlay(rendererWrapper);
@@ -1376,6 +1380,10 @@ export class ViewerLayer implements DeepgraphPlot {
                 })
                 .catch((err) => {
                     if (controller.signal.aborted || this.isExpectedPickAbort(err, gen)) return;
+                    if (this.hasActiveEgoIsolation) {
+                        void this.clearEgoFocusIsolation();
+                    }
+                    this.renderLoop.markDirty();
                     this.emit('error', err instanceof Error ? err : new Error(String(err)));
                 })
                 .finally(() => {
@@ -1620,80 +1628,32 @@ export class ViewerLayer implements DeepgraphPlot {
             return null;
         }
 
-        let finalAttrs: Record<string, unknown> = { ...decoded.attributes };
-        if (runResolver && this.resolveRowAttributes) {
-            if (this.destroyed || expectedGen !== this.loadGeneration || signal?.aborted) {
-                return null;
-            }
-            const enriched = await this.resolveRowAttributes(
-                decoded.rowId,
-                { ...decoded.attributes },
-                decoded.rowIdBigInt,
-                signal
-            );
-            if (this.destroyed || expectedGen !== this.loadGeneration || signal?.aborted) {
-                return null;
-            }
-            if (enriched && typeof enriched === 'object') {
-                // Preserve `enriched` key order first (so cold sidecar summaries/prompts lead inspect UIs)
-                // while retaining any `decoded.attributes` columns omitted by partial resolvers.
-                const nextAttrs: Record<string, unknown> = { ...enriched };
-                for (const [k, v] of Object.entries(decoded.attributes)) {
-                    if (!(k in nextAttrs)) {
-                        nextAttrs[k] = v;
-                    }
-                }
-                finalAttrs = nextAttrs;
-            }
-        }
+        const finalAttrs = await this.enrichHitAttributes(
+            decoded.rowId,
+            decoded.attributes,
+            decoded.rowIdBigInt,
+            expectedGen,
+            runResolver,
+            signal
+        );
+        if (!finalAttrs) return null;
 
-        const vs = this.viewState.snapshot();
-        const scale = Math.pow(2.0, -winner.z);
-        const xNorm = (winner.x + decoded.xU16 / 65535.0) * scale;
-        const yNorm = (winner.y + decoded.yU16 / 65535.0) * scale;
-        const db = session.summary.dataBounds;
-        const rb = session.summary.rootBounds;
-        const effFlip = vs.effectiveFlipY;
-
-        const spatialX = db
-            ? db.min_x + xNorm * (db.max_x - db.min_x)
-            : rb.minX + xNorm * (rb.maxX - rb.minX);
-        const spatialY = db
-            ? db.max_y - yNorm * (db.max_y - db.min_y)
-            : effFlip
-              ? rb.minY + yNorm * (rb.maxY - rb.minY)
-              : rb.maxY - yNorm * (rb.maxY - rb.minY);
-
-        const resolveAxisHitCoord = (field: string | null, fallbackSpatial: number): number => {
-            if (!field) return fallbackSpatial;
-            if (field === 'x_u16') return spatialX;
-            if (field === 'y_u16') return spatialY;
-            const raw = finalAttrs[field];
-            if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-            if (typeof raw === 'string') {
-                const cats = this.tileStore.categoricalDictionaries[field];
-                const idx = cats ? cats.indexOf(raw) : -1;
-                if (idx >= 0) return idx;
-            }
-            return fallbackSpatial;
-        };
-
-        const isOptical = vs.pipeline === 'optical' || this.tileStore.computeMode === 3;
-        const dataX = isOptical ? spatialX : resolveAxisHitCoord(vs.xField, spatialX);
-        const dataY = isOptical ? spatialY : resolveAxisHitCoord(vs.yField, spatialY);
-
-        const hit: PointHitEvent = {
-            rowId: decoded.rowId,
-            ...(decoded.rowIdBigInt !== undefined ? { rowIdBigInt: decoded.rowIdBigInt } : {}),
-            screenX: cssX,
-            screenY: cssY,
-            dataX,
-            dataY,
+        const { spatialX, spatialY } = this.tileU16ToSpatial(
+            winner.z,
+            winner.x,
+            winner.y,
+            decoded.xU16,
+            decoded.yU16
+        );
+        const hit = this.composeHitEvent(
+            decoded.rowId,
+            decoded.rowIdBigInt,
+            cssX,
+            cssY,
             spatialX,
             spatialY,
-            attributes: finalAttrs,
-        };
-
+            finalAttrs
+        );
         return {
             hit,
             marker: {
@@ -1723,62 +1683,27 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!this.session || this.destroyed || expectedGen !== this.loadGeneration || signal?.aborted) {
             return null;
         }
+        const finalAttrs = await this.enrichHitAttributes(
+            neighbor.rowId,
+            neighbor.attributes,
+            neighbor.rowIdBigInt,
+            expectedGen,
+            runResolver,
+            signal
+        );
+        if (!finalAttrs) return null;
+
         const spatialX = neighbor.spatialX ?? 0;
         const spatialY = neighbor.spatialY ?? 0;
-
-        let finalAttrs: Record<string, unknown> = { ...neighbor.attributes };
-        if (runResolver && this.resolveRowAttributes) {
-            const enriched = await this.resolveRowAttributes(
-                neighbor.rowId,
-                { ...neighbor.attributes },
-                neighbor.rowIdBigInt,
-                signal
-            );
-            if (this.destroyed || expectedGen !== this.loadGeneration || signal?.aborted) {
-                return null;
-            }
-            if (enriched && typeof enriched === 'object') {
-                const nextAttrs: Record<string, unknown> = { ...enriched };
-                for (const [k, v] of Object.entries(neighbor.attributes)) {
-                    if (!(k in nextAttrs)) {
-                        nextAttrs[k] = v;
-                    }
-                }
-                finalAttrs = nextAttrs;
-            }
-        }
-
-        const vs = this.viewState.snapshot();
-        const resolveAxisHitCoord = (field: string | null, fallbackSpatial: number): number => {
-            if (!field) return fallbackSpatial;
-            if (field === 'x_u16') return spatialX;
-            if (field === 'y_u16') return spatialY;
-            const raw = finalAttrs[field];
-            if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-            if (typeof raw === 'string') {
-                const cats = this.tileStore.categoricalDictionaries[field];
-                const idx = cats ? cats.indexOf(raw) : -1;
-                if (idx >= 0) return idx;
-            }
-            return fallbackSpatial;
-        };
-
-        const isOptical = vs.pipeline === 'optical' || this.tileStore.computeMode === 3;
-        const dataX = isOptical ? spatialX : resolveAxisHitCoord(vs.xField, spatialX);
-        const dataY = isOptical ? spatialY : resolveAxisHitCoord(vs.yField, spatialY);
-
-        const hit: PointHitEvent = {
-            rowId: neighbor.rowId,
-            ...(neighbor.rowIdBigInt !== undefined ? { rowIdBigInt: neighbor.rowIdBigInt } : {}),
-            screenX: cssX,
-            screenY: cssY,
-            dataX,
-            dataY,
+        const hit = this.composeHitEvent(
+            neighbor.rowId,
+            neighbor.rowIdBigInt,
+            cssX,
+            cssY,
             spatialX,
             spatialY,
-            attributes: finalAttrs,
-        };
-
+            finalAttrs
+        );
         return {
             hit,
             marker: {
@@ -1795,6 +1720,99 @@ export class ViewerLayer implements DeepgraphPlot {
                 attributes: finalAttrs,
             },
         };
+    }
+
+    private tileU16ToSpatial(
+        tileZ: number,
+        tileX: number,
+        tileY: number,
+        xU16: number,
+        yU16: number
+    ): { spatialX: number; spatialY: number } {
+        if (!this.session) return { spatialX: 0, spatialY: 0 };
+        const scale = Math.pow(2.0, -tileZ);
+        const xNorm = (tileX + xU16 / 65535.0) * scale;
+        const yNorm = (tileY + yU16 / 65535.0) * scale;
+        const db = this.session.summary.dataBounds;
+        const rb = this.session.summary.rootBounds;
+        const effFlip = this.viewState.effectiveFlipY;
+        return {
+            spatialX: db
+                ? db.min_x + xNorm * (db.max_x - db.min_x)
+                : rb.minX + xNorm * (rb.maxX - rb.minX),
+            spatialY: db
+                ? db.max_y - yNorm * (db.max_y - db.min_y)
+                : effFlip
+                  ? rb.minY + yNorm * (rb.maxY - rb.minY)
+                  : rb.maxY - yNorm * (rb.maxY - rb.minY),
+        };
+    }
+
+    private composeHitEvent(
+        rowId: number,
+        rowIdBigInt: bigint | undefined,
+        cssX: number,
+        cssY: number,
+        spatialX: number,
+        spatialY: number,
+        attrs: Record<string, unknown>
+    ): PointHitEvent {
+        const vs = this.viewState.snapshot();
+        const resolveAxisHitCoord = (field: string | null, fallbackSpatial: number): number => {
+            if (!field) return fallbackSpatial;
+            if (field === 'x_u16') return spatialX;
+            if (field === 'y_u16') return spatialY;
+            const raw = attrs[field];
+            if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+            if (typeof raw === 'string') {
+                const cats = this.tileStore.categoricalDictionaries[field];
+                const idx = cats ? cats.indexOf(raw) : -1;
+                if (idx >= 0) return idx;
+            }
+            return fallbackSpatial;
+        };
+        const isOptical = vs.pipeline === 'optical' || this.tileStore.computeMode === 0;
+        return {
+            rowId,
+            ...(rowIdBigInt !== undefined ? { rowIdBigInt } : {}),
+            screenX: cssX,
+            screenY: cssY,
+            dataX: isOptical ? spatialX : resolveAxisHitCoord(vs.xField, spatialX),
+            dataY: isOptical ? spatialY : resolveAxisHitCoord(vs.yField, spatialY),
+            spatialX,
+            spatialY,
+            attributes: attrs,
+        };
+    }
+
+    private async enrichHitAttributes(
+        rowId: number,
+        baseAttrs: Record<string, unknown>,
+        rowIdBigInt: bigint | undefined,
+        expectedGen: number,
+        runResolver: boolean,
+        signal?: AbortSignal
+    ): Promise<Record<string, unknown> | null> {
+        let finalAttrs: Record<string, unknown> = { ...baseAttrs };
+        if (runResolver && this.resolveRowAttributes) {
+            const enriched = await this.resolveRowAttributes(
+                rowId,
+                { ...baseAttrs },
+                rowIdBigInt,
+                signal
+            );
+            if (this.destroyed || expectedGen !== this.loadGeneration || signal?.aborted) {
+                return null;
+            }
+            if (enriched && typeof enriched === 'object') {
+                const nextAttrs: Record<string, unknown> = { ...enriched };
+                for (const [k, v] of Object.entries(baseAttrs)) {
+                    if (!(k in nextAttrs)) nextAttrs[k] = v;
+                }
+                finalAttrs = nextAttrs;
+            }
+        }
+        return finalAttrs;
     }
 
     public async pickAt(cssX: number, cssY: number): Promise<PointHitEvent | null> {
@@ -2453,6 +2471,12 @@ export class ViewerLayer implements DeepgraphPlot {
         this.renderLoop.markDirty();
     }
 
+    public setHoverEdgeStyle(style: EdgeStyleOptions): void {
+        if (this.destroyed) return;
+        this.edgeOverlay.setHoverStyle(style);
+        this.renderLoop.markDirty();
+    }
+
     public setPinnedEdgeStyle(style: EdgeStyleOptions): void {
         if (this.destroyed) return;
         this.edgeOverlay.setPinnedStyle(style);
@@ -2476,11 +2500,28 @@ export class ViewerLayer implements DeepgraphPlot {
         this.renderLoop.markDirty();
     }
 
+    private buildHitFromSelectedMarker(m: HighlightMarkerSpec): PointHitEvent {
+        const sp =
+            m.spatialX !== undefined && m.spatialY !== undefined
+                ? { spatialX: m.spatialX, spatialY: m.spatialY }
+                : this.tileU16ToSpatial(m.tileZ, m.tileX, m.tileY, m.xU16, m.yU16);
+        return this.composeHitEvent(
+            m.rowId,
+            m.rowIdBigInt,
+            0,
+            0,
+            sp.spatialX,
+            sp.spatialY,
+            m.attributes
+        );
+    }
+
     public setEgoFocusMode(
         mode: EgoFocusMode,
         options?: { focusUnselectedOpacity?: number }
     ): void {
         if (this.destroyed) return;
+        const prevMode = this.egoFocusMode;
         const nextMode: EgoFocusMode = mode === 'isolate' ? 'isolate' : 'arcs';
         if (
             options?.focusUnselectedOpacity !== undefined &&
@@ -2500,27 +2541,56 @@ export class ViewerLayer implements DeepgraphPlot {
         if (nextMode === 'isolate') {
             this.enableRowIdIndex = true;
             this.session?.setRetainRowIds(true);
-            if (this.highlightOverlay.selectedMarkers.length > 0 && !this.hasActiveEgoIsolation) {
-                const m = this.highlightOverlay.selectedMarkers[0];
-                const hitLike: PointHitEvent = {
-                    rowId: m.rowId,
-                    ...(m.rowIdBigInt !== undefined ? { rowIdBigInt: m.rowIdBigInt } : {}),
-                    screenX: 0,
-                    screenY: 0,
-                    dataX: m.spatialX ?? 0,
-                    dataY: m.spatialY ?? 0,
-                    spatialX: m.spatialX ?? 0,
-                    spatialY: m.spatialY ?? 0,
-                    attributes: m.attributes,
-                };
-                const pinnedSpecs =
-                    this.edgeOverlay.pinnedEgoLayer.specs.length > 0
-                        ? this.edgeOverlay.pinnedEgoLayer.specs
-                        : this.edgeOverlay.extractStaticIncidentEdges(hitLike);
-                void this.applyEgoFocusIsolation(this.collectEgoFocusRowIds(hitLike, pinnedSpecs));
+            if (
+                this.highlightOverlay.selectedMarkers.length > 0 &&
+                (!this.hasActiveEgoIsolation || prevMode !== 'isolate')
+            ) {
+                const hitLike = this.buildHitFromSelectedMarker(
+                    this.highlightOverlay.selectedMarkers[0]
+                );
+                if (this.resolveEdges) {
+                    this.triggerEgoEdgeResolution(hitLike, 'click');
+                } else {
+                    const existingPinned = this.edgeOverlay.pinnedEgoLayer.specs;
+                    const egoSpecs =
+                        existingPinned.length > 0
+                            ? existingPinned
+                            : this.edgeOverlay.extractStaticIncidentEdges(hitLike);
+                    if (existingPinned.length === 0) {
+                        this.edgeOverlay.setPinnedEgoEdges(egoSpecs);
+                    }
+                    this.highlightOverlay.neighborMarkers = this.extractNeighborMarkersFromEdges(
+                        hitLike,
+                        egoSpecs
+                    );
+                    this.labelOverlay.setFocusedNeighborhood(hitLike, egoSpecs);
+                    if (this.filterResources.hasUserSlotBitmask && !this.isRowIdFilterInFlight) {
+                        this.scheduleActiveRowIdProbe(['pinnedEgo'], true);
+                    }
+                    const egoIds = this.collectEgoFocusRowIds(hitLike, egoSpecs);
+                    void this.applyEgoFocusIsolation(egoIds);
+                }
             }
         } else {
             void this.clearEgoFocusIsolation();
+            if (prevMode === 'isolate' && this.highlightOverlay.selectedMarkers.length > 0) {
+                const hitLike = this.buildHitFromSelectedMarker(
+                    this.highlightOverlay.selectedMarkers[0]
+                );
+                if (this.resolveEdges) {
+                    this.triggerEgoEdgeResolution(hitLike, 'click');
+                } else {
+                    if (this.egoClickAbortController) {
+                        this.egoClickAbortController.abort();
+                        this.egoClickAbortController = null;
+                    }
+                    this.edgeOverlay.clearPinnedEgoEdges();
+                    this.highlightOverlay.neighborMarkers = [];
+                    const staticIncident = this.edgeOverlay.extractStaticIncidentEdges(hitLike);
+                    this.labelOverlay.setFocusedNeighborhood(hitLike, staticIncident);
+                    this.ensureUnprobedLabelsScheduled();
+                }
+            }
         }
         this.renderLoop.markDirty();
     }

@@ -224,7 +224,21 @@ export class EdgeOverlay {
         colorMode: 'uniform',
     };
 
+    private hoverStyle: Required<EdgeStyleOptions> = {
+        width: 1.35,
+        weightDomain: [0.0, 1.0],
+        curvature: 0.18,
+        opacity: 0.80,
+        colorHex: 0x7dd3fc,
+        directed: true,
+        animatePulse: false,
+        filterMode: 'auto',
+        layer: 'auto',
+        colorMode: 'uniform',
+    };
+
     private pinnedExplicitKeys = new Set<keyof EdgeStyleOptions>();
+    private hoverExplicitKeys = new Set<keyof EdgeStyleOptions>();
     private activeRowIdFilterSeq = 0;
     /** $O(1)$ uniform opacity multiplier applied to selected `staticLayer` edges during `'isolate'` ego focus (`1.0` idle). */
     public egoFocusStaticOpacityMul = 1.0;
@@ -236,7 +250,8 @@ export class EdgeOverlay {
         rendererWrapper: Renderer,
         filterResources: FilterGpuResources,
         initialStyle?: EdgeStyleOptions,
-        initialPinnedStyle?: EdgeStyleOptions
+        initialPinnedStyle?: EdgeStyleOptions,
+        initialHoverStyle?: EdgeStyleOptions
     ) {
         this.rendererWrapper = rendererWrapper;
         this.filterResources = filterResources;
@@ -246,12 +261,15 @@ export class EdgeOverlay {
         if (initialPinnedStyle) {
             this.setPinnedStyle(initialPinnedStyle);
         }
+        if (initialHoverStyle) {
+            this.setHoverStyle(initialHoverStyle);
+        }
     }
 
     public get isPulseAnimated(): boolean {
         return (
-            (this.staticStyle.animatePulse &&
-                (this.staticLayer.rawCount > 0 || this.hoverEgoLayer.rawCount > 0)) ||
+            (this.staticStyle.animatePulse && this.staticLayer.rawCount > 0) ||
+            (this.hoverStyle.animatePulse && this.hoverEgoLayer.rawCount > 0) ||
             (this.pinnedStyle.animatePulse && this.pinnedEgoLayer.rawCount > 0)
         );
     }
@@ -383,6 +401,35 @@ export class EdgeOverlay {
         const repackStatic = this.applyStylePatch(this.staticStyle, patch);
         if (repackStatic) {
             this.invalidateLayerPacking(this.staticLayer);
+        }
+
+        // Propagate shared geometry/filter/colorMode defaults to `hoverStyle` unless explicitly customized via `setHoverStyle`
+        const inheritedForHover: EdgeStyleOptions = {};
+        if (patch.width !== undefined && !this.hoverExplicitKeys.has('width')) {
+            inheritedForHover.width = patch.width;
+        }
+        if (patch.weightDomain !== undefined && !this.hoverExplicitKeys.has('weightDomain')) {
+            inheritedForHover.weightDomain = patch.weightDomain;
+        }
+        if (patch.curvature !== undefined && !this.hoverExplicitKeys.has('curvature')) {
+            inheritedForHover.curvature = patch.curvature;
+        }
+        if (patch.directed !== undefined && !this.hoverExplicitKeys.has('directed')) {
+            inheritedForHover.directed = patch.directed;
+        }
+        if (patch.animatePulse !== undefined && !this.hoverExplicitKeys.has('animatePulse')) {
+            inheritedForHover.animatePulse = patch.animatePulse;
+        }
+        if (patch.filterMode !== undefined && !this.hoverExplicitKeys.has('filterMode')) {
+            inheritedForHover.filterMode = patch.filterMode;
+        }
+        if (patch.layer !== undefined && !this.hoverExplicitKeys.has('layer')) {
+            inheritedForHover.layer = patch.layer;
+        }
+        if (patch.colorMode !== undefined && !this.hoverExplicitKeys.has('colorMode')) {
+            inheritedForHover.colorMode = patch.colorMode;
+        }
+        if (this.applyStylePatch(this.hoverStyle, inheritedForHover)) {
             this.invalidateLayerPacking(this.hoverEgoLayer);
         }
 
@@ -414,6 +461,17 @@ export class EdgeOverlay {
         }
         if (this.applyStylePatch(this.pinnedStyle, inheritedForPinned)) {
             this.invalidateLayerPacking(this.pinnedEgoLayer);
+        }
+    }
+
+    public setHoverStyle(patch: EdgeStyleOptions): void {
+        for (const k of Object.keys(patch) as (keyof EdgeStyleOptions)[]) {
+            if (patch[k] !== undefined) {
+                this.hoverExplicitKeys.add(k);
+            }
+        }
+        if (this.applyStylePatch(this.hoverStyle, patch)) {
+            this.invalidateLayerPacking(this.hoverEgoLayer);
         }
     }
 
@@ -467,7 +525,9 @@ export class EdgeOverlay {
         style?: EdgeStyleOptions
     ): void {
         if (this.disposed) return;
-        if (style) this.setStyle(style);
+        if (style) {
+            this.applyStylePatch(this.staticStyle, style);
+        }
         this.assignLayerInput(this.staticLayer, edges);
     }
 
@@ -1816,7 +1876,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             this.resolveEffectivePlacement(this.pinnedStyle, tileStore) === placement;
         const hoverMatches =
             this.hoverEgoLayer.rawCount > 0 &&
-            this.resolveEffectivePlacement(this.staticStyle, tileStore) === placement;
+            this.resolveEffectivePlacement(this.hoverStyle, tileStore) === placement;
         return staticMatches || pinnedMatches || hoverMatches;
     }
 
@@ -1841,7 +1901,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const wantHover =
             this.hoverEgoLayer.rawCount > 0 &&
             (placement === 'all' ||
-                this.resolveEffectivePlacement(this.staticStyle, tileStore) === placement);
+                this.resolveEffectivePlacement(this.hoverStyle, tileStore) === placement);
         if (!wantStatic && !wantPinned && !wantHover) return;
         if (!this.init() || !this.uniformBuffer || !this.bindGroup) return;
 
@@ -1911,11 +1971,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         if (wantHover) {
             this.ensureLayerPacked(
                 this.hoverEgoLayer,
-                this.staticStyle,
+                this.hoverStyle,
                 projCtx,
                 effPrevCtx,
                 tileStore,
-                buildLayerKey(this.staticStyle)
+                buildLayerKey(this.hoverStyle)
             );
         }
 
@@ -1978,7 +2038,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 encoder,
                 targetView,
                 this.hoverEgoLayer,
-                this.staticStyle,
+                this.hoverStyle,
                 2,
                 camLeft,
                 camTop,
