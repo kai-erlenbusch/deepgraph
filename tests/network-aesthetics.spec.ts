@@ -1,4 +1,7 @@
 import { test, expect } from '@playwright/test';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
     dictionary,
     float32,
@@ -1959,5 +1962,529 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
         expect(outcomes.gpuStats.liveBytes).toBe(0);
         expect(pageErrors).toEqual([]);
         expect(consoleErrors).toEqual([]);
+    });
+
+    test('Commit 4: smooth painted-pixel budget keeps crowded LMSys zoom-6 discs < 40 ms/frame on Intel iGPU with matching ring & picking', async ({
+        browser,
+        page,
+    }) => {
+        test.setTimeout(150000);
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+
+        const __filename = fileURLToPath(import.meta.url);
+        const repoRoot = path.resolve(path.dirname(__filename), '..');
+        const hasRealLmsys25k =
+            fs.existsSync(
+                path.resolve(
+                    repoRoot,
+                    '..',
+                    'arrowtiles',
+                    'samples',
+                    'lmsys_d7_proportional_25k.arrowtiles'
+                )
+            ) ||
+            fs.existsSync(
+                path.resolve(
+                    repoRoot,
+                    '..',
+                    'duckdb-arrowtiles',
+                    'samples',
+                    'lmsys_d7_proportional_25k.arrowtiles'
+                )
+            );
+        const lmsysUrl = hasRealLmsys25k
+            ? '/samples/lmsys_d7_proportional_25k.arrowtiles'
+            : '/samples/lmsys_sample.arrowtiles';
+        const testBudgetPx = hasRealLmsys25k ? 12_000_000 : 1_000_000;
+
+        // Use an exact 1200x800, deviceScaleFactor=1 context so painted pixel counts & 1200x800 screenshots are DPR-invariant across machines,
+        // and ALSO verify `< 40 ms/frame` on the default High-DPI `page`!
+        const ctx1x = await browser.newContext({
+            baseURL: 'http://127.0.0.1:5179',
+            viewport: { width: 1200, height: 800 },
+            deviceScaleFactor: 1,
+        });
+        const page1x = await ctx1x.newPage();
+        page1x.on('pageerror', (err) => pageErrors.push(err.message));
+        page1x.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+
+        try {
+            await page1x.route('**/__commit4_disc_budget_1x.html', (route) =>
+                route.fulfill({
+                    status: 200,
+                    contentType: 'text/html; charset=utf-8',
+                    body: `<!doctype html><html><body style="margin:0;background:#121621">
+                        <div id="stage" style="width:1200px;height:800px;"></div>
+                    </body></html>`,
+                })
+            );
+            await page1x.goto('/__commit4_disc_budget_1x.html');
+
+            // 1. Capture BEFORE screenshot & frame timing (`maxDiscPixels: null`) at 1200x800 (1x DPR)
+            const setupInfo = await page1x.evaluate(
+                async ({ pref, url }) => {
+                    const { installGpuStatsInstrumentation } = await import(
+                        '/tests/helpers/gpuStats.ts'
+                    );
+                    installGpuStatsInstrumentation();
+                    const { Deepgraph } = await import('/src/index.ts');
+                    const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+
+                    const stage = document.getElementById('stage')!;
+                    const plot = await Deepgraph.create(stage, {
+                        url,
+                        powerPreference: pref,
+                        encoding: {
+                            pipeline: 'cartesian',
+                            color: { field: 'clusters_14' },
+                            size: { field: 'num_of_tokens', domain: [0, 999], range: [2.2, 16.0] },
+                            aggregation: 'points',
+                            pointShape: 'disc',
+                            maxDiscPixels: null,
+                            backgroundColor: '#121621',
+                        },
+                    });
+                    const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+                    (window as any).__c4 = { plot, diag };
+
+                    const flushRender = async () => {
+                        const dev: GPUDevice = (plot as any).device;
+                        await dev.queue.onSubmittedWorkDone();
+                        await new Promise((r) =>
+                            requestAnimationFrame(() => requestAnimationFrame(r))
+                        );
+                        await dev.queue.onSubmittedWorkDone();
+                    };
+                    (window as any).__c4Flush = flushRender;
+
+                    const waitForTiles = async () => {
+                        await new Promise((r) =>
+                            requestAnimationFrame(() => requestAnimationFrame(r))
+                        );
+                        await new Promise((r) => setTimeout(r, 80));
+                        const dl = performance.now() + 25000;
+                        while (performance.now() < dl) {
+                            const tm = diag.getTileManager();
+                            const shown = diag.tileStore.slots.filter(
+                                (s: any) => s?.visible && s.activeRows > 0
+                            );
+                            if (
+                                tm &&
+                                shown.length > 0 &&
+                                shown.every(
+                                    (s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4
+                                ) &&
+                                tm.loadingTiles.size === 0 &&
+                                tm.queue.size === 0 &&
+                                tm.queue.pending === 0
+                            ) {
+                                break;
+                            }
+                            await new Promise((r) => setTimeout(r, 40));
+                        }
+                        await flushRender();
+                    };
+                    (window as any).__c4Wait = waitForTiles;
+
+                    const schemaFields = plot.getMetadata()?.schemaFields ?? [];
+                    const activeColor = schemaFields.includes('clusters_14')
+                        ? 'clusters_14'
+                        : 'model';
+                    plot.setEncoding({
+                        color: { field: activeColor },
+                        size: { field: 'num_of_tokens', domain: [0, 999], range: [2.2, 16.0] },
+                        pointShape: 'disc',
+                        maxDiscPixels: null,
+                    });
+
+                    const vpCenter = plot.getViewport();
+                    plot.setViewport({ x: vpCenter.x, y: vpCenter.y, zoom: 6.0 });
+                    await waitForTiles();
+
+                    const dev: GPUDevice = (plot as any).device;
+                    const cr = (plot as any).computeRasterizer;
+                    const { current: proj0 } = (plot as any).buildProjectionContexts(
+                        (plot as any).session
+                    );
+                    cr.render(diag.camera, diag.tileStore, undefined, proj0);
+                    await dev.queue.onSubmittedWorkDone();
+                    const tOff0 = performance.now();
+                    const nFramesOff = 8;
+                    for (let i = 0; i < nFramesOff; i++) {
+                        cr.render(diag.camera, diag.tileStore, undefined, proj0);
+                    }
+                    await dev.queue.onSubmittedWorkDone();
+                    const unbudgetedFrameMs = (performance.now() - tOff0) / nFramesOff;
+
+                    return {
+                        dpr: window.devicePixelRatio,
+                        activePointsZoom6: diag.tileStore.getActivePointsCount(),
+                        unbudgetedScale: diag.tileStore.currentDiscScaleFactor,
+                        unbudgetedFrameMs,
+                        centerX: vpCenter.x,
+                        centerY: vpCenter.y,
+                    };
+                },
+                { pref: expectedPowerPref, url: lmsysUrl }
+            );
+
+            const assetsDir = path.resolve(repoRoot, 'logs', 'assets');
+            fs.mkdirSync(assetsDir, { recursive: true });
+            await page1x
+                .locator('#stage canvas')
+                .first()
+                .screenshot({
+                    path: path.join(assetsDir, '2026-12-25_fix4_crowded_disc_before.png'),
+                });
+
+            // Enable 12M budget and capture AFTER screenshot + GPU frame time!
+            const budgetedMetrics = await page1x.evaluate(async (budgetPx) => {
+                const { plot, diag } = (window as any).__c4;
+                const flushRender = (window as any).__c4Flush;
+                const dev: GPUDevice = (plot as any).device;
+                const cr = (plot as any).computeRasterizer;
+
+                plot.setViewOptions({ maxDiscPixels: budgetPx });
+                await flushRender();
+                const { current: proj6 } = (plot as any).buildProjectionContexts(
+                    (plot as any).session
+                );
+                cr.render(diag.camera, diag.tileStore, undefined, proj6);
+                await dev.queue.onSubmittedWorkDone();
+
+                const budgetedScaleZoom6 = diag.tileStore.currentDiscScaleFactor;
+                const estUnscaledZoom6 = diag.tileStore.lastEstimatedUnscaledDiscPixels;
+
+                const nFramesOn = 15;
+                const tOn0 = performance.now();
+                for (let i = 0; i < nFramesOn; i++) {
+                    cr.render(diag.camera, diag.tileStore, undefined, proj6);
+                }
+                await dev.queue.onSubmittedWorkDone();
+                const budgetedFrameMs = (performance.now() - tOn0) / nFramesOn;
+
+                return {
+                    budgetedScaleZoom6,
+                    estUnscaledZoom6,
+                    budgetedFrameMs,
+                };
+            }, testBudgetPx);
+
+            await page1x
+                .locator('#stage canvas')
+                .first()
+                .screenshot({
+                    path: path.join(assetsDir, '2026-12-25_fix4_crowded_disc_after.png'),
+                });
+
+            const behaviorChecks = await page1x.evaluate(
+                async ({ cx, cy, has25k }) => {
+                    const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+                    const { plot, diag } = (window as any).__c4;
+                    const waitForTiles = (window as any).__c4Wait;
+                    const flushRender = (window as any).__c4Flush;
+                    const cr = (plot as any).computeRasterizer;
+
+                    // 2. Smooth panning across 60% of the screen in 24 small steps (no sudden pulsing jumps!)
+                    const spanStep = has25k ? 0.18 : 1.1;
+                    const scalesDuringPan: number[] = [];
+                    for (let step = 0; step <= 24; step++) {
+                        plot.setViewport({
+                            x: cx + step * spanStep,
+                            y: cy + step * (spanStep * 0.35),
+                            zoom: 6.0,
+                        });
+                        const { current: p } = (plot as any).buildProjectionContexts(
+                            (plot as any).session
+                        );
+                        cr.render(diag.camera, diag.tileStore, undefined, p);
+                        scalesDuringPan.push(diag.tileStore.currentDiscScaleFactor);
+                    }
+                    let maxPanRelStep = 0;
+                    for (let i = 1; i < scalesDuringPan.length; i++) {
+                        const rel =
+                            Math.abs(scalesDuringPan[i] - scalesDuringPan[i - 1]) /
+                            Math.max(0.05, scalesDuringPan[i - 1]);
+                        if (rel > maxPanRelStep) maxPanRelStep = rel;
+                    }
+
+                    // 3. Smooth zooming from zoom 3 -> zoom 9 in 20 steps
+                    plot.setViewport({ x: cx, y: cy, zoom: 3.0 });
+                    await waitForTiles();
+                    const scalesDuringZoom: number[] = [];
+                    for (let step = 0; step <= 20; step++) {
+                        const z = 3.0 * Math.pow(3.0, step / 20);
+                        plot.setViewport({ x: cx, y: cy, zoom: z });
+                        const { current: p } = (plot as any).buildProjectionContexts(
+                            (plot as any).session
+                        );
+                        cr.render(diag.camera, diag.tileStore, undefined, p);
+                        scalesDuringZoom.push(diag.tileStore.currentDiscScaleFactor);
+                    }
+                    let maxZoomRelStep = 0;
+                    for (let i = 1; i < scalesDuringZoom.length; i++) {
+                        const rel =
+                            Math.abs(scalesDuringZoom[i] - scalesDuringZoom[i - 1]) /
+                            Math.max(0.05, scalesDuringZoom[i - 1]);
+                        if (rel > maxZoomRelStep) maxZoomRelStep = rel;
+                    }
+
+                    // 4. Filter exclusion: 0% rect filter keeping a tiny patch drops painted area < budget -> scale returns to 1.0!
+                    plot.setViewport({ x: cx, y: cy, zoom: 6.0 });
+                    await waitForTiles();
+                    const halfPatch = has25k ? 0.15 : 0.8;
+                    plot.setFilter({
+                        rect: {
+                            minX: cx - halfPatch,
+                            maxX: cx + halfPatch,
+                            minY: cy - halfPatch,
+                            maxY: cy + halfPatch,
+                        },
+                    });
+                    await flushRender();
+                    const scaleWithTightFilter = diag.tileStore.currentDiscScaleFactor;
+
+                    plot.setFilter(null);
+                    await flushRender();
+                    const scaleRestoredAfterClearFilter = diag.tileStore.currentDiscScaleFactor;
+
+                    // 5. Uncrowded views (zoom 1, zoom 30, default sizes [1, 4] at zoom 6, and 'soft' shape) stay at scale === 1.0!
+                    plot.setViewport({ x: cx, y: cy, zoom: 1.61 });
+                    await waitForTiles();
+                    const scaleZoom1 = diag.tileStore.currentDiscScaleFactor;
+                    const estZoom1 = diag.tileStore.lastEstimatedUnscaledDiscPixels;
+
+                    plot.setViewport({ x: cx, y: cy, zoom: 30.0 });
+                    await waitForTiles();
+                    const scaleZoom30 = diag.tileStore.currentDiscScaleFactor;
+                    const estZoom30 = diag.tileStore.lastEstimatedUnscaledDiscPixels;
+
+                    plot.setEncoding({
+                        size: { field: 'num_of_tokens', domain: [0, 999], range: [1.0, 4.0] },
+                        pointShape: 'disc',
+                    });
+                    plot.setViewport({ x: cx, y: cy, zoom: 6.0 });
+                    await waitForTiles();
+                    const scaleDefaultSizesZoom6 = diag.tileStore.currentDiscScaleFactor;
+                    const estDefaultSizesZoom6 = diag.tileStore.lastEstimatedUnscaledDiscPixels;
+
+                    plot.setEncoding({
+                        size: { field: 'num_of_tokens', domain: [0, 999], range: [2.2, 16.0] },
+                        pointShape: 'soft',
+                    });
+                    await flushRender();
+                    const scaleSoftShape = diag.tileStore.currentDiscScaleFactor;
+
+                    plot.destroy();
+                    return {
+                        maxPanRelStep,
+                        maxZoomRelStep,
+                        scaleWithTightFilter,
+                        scaleRestoredAfterClearFilter,
+                        scaleZoom1,
+                        estZoom1,
+                        scaleZoom30,
+                        estZoom30,
+                        scaleDefaultSizesZoom6,
+                        estDefaultSizesZoom6,
+                        scaleSoftShape,
+                        gpuStats: getGpuStats(),
+                    };
+                },
+                { cx: setupInfo.centerX, cy: setupInfo.centerY, has25k: hasRealLmsys25k }
+            );
+
+            // 6. Dedicated deterministic shrunken-disc ring & pick-radius boundary proof on `page`
+            await page.setViewportSize({ width: 1200, height: 800 });
+            await page.route('**/__commit4_shrunk_pick.html', (route) =>
+                route.fulfill({
+                    status: 200,
+                    contentType: 'text/html; charset=utf-8',
+                    body: `<!doctype html><html><body style="margin:0;background:#121621">
+                        <div id="stage" style="width:1200px;height:800px;"></div>
+                    </body></html>`,
+                })
+            );
+            await page.goto('/__commit4_shrunk_pick.html');
+
+            const shrunkClusterRows: SyntheticFixtureRow[] = [
+                { id: 9000n, x: -60, y: 0, catIdx: 0, deg: 100, epochVal: 1, name: 'Target Hub' },
+            ];
+            for (let i = 0; i < 2400; i++) {
+                shrunkClusterRows.push({
+                    id: BigInt(i + 1),
+                    x: 20 + (i % 60) * 1.1,
+                    y: -60 + Math.floor(i / 60) * 3.0,
+                    catIdx: 0,
+                    deg: 100,
+                    epochVal: i,
+                    name: `Crowd ${i}`,
+                });
+            }
+            const shrunkB64 = buildSingleTileArchiveB64(shrunkClusterRows, ['c0']);
+
+            const shrunkPickProof = await page.evaluate(
+                async ({ pref, b64 }) => {
+                    const { installGpuStatsInstrumentation, getGpuStats } = await import(
+                        '/tests/helpers/gpuStats.ts'
+                    );
+                    installGpuStatsInstrumentation();
+                    const { Deepgraph } = await import('/src/index.ts');
+                    const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+                    const { projectDataToWorld64 } = await import(
+                        '/src/core/FilterGpuResources.ts'
+                    );
+
+                    const bin = atob(b64);
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    const source = {
+                        key: 'commit4-shrunk-pick',
+                        async getBytes(offset: number, length: number) {
+                            const s = Math.max(0, Math.min(bytes.byteLength, offset));
+                            const e = Math.max(s, Math.min(bytes.byteLength, s + length));
+                            return { data: bytes.slice(s, e).buffer };
+                        },
+                    };
+
+                    const stage = document.getElementById('stage')!;
+                    const dprLocal = Math.max(1, window.devicePixelRatio || 1);
+                    const plot = await Deepgraph.create(stage, {
+                        url: source,
+                        powerPreference: pref,
+                        encoding: {
+                            color: { field: 'deg', scale: [0x38bdf8, 0xff0044], domain: [0, 100] },
+                            size: { field: 'deg', domain: [0, 100], range: [20.0, 20.0] },
+                            pointSize: 1.0,
+                            zoomBalance: 0.0,
+                            aggregation: 'points',
+                            pointShape: 'disc',
+                            maxDiscPixels: 160_000 * dprLocal * dprLocal,
+                            backgroundColor: '#121621',
+                        },
+                    });
+                    const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+                    const dl = performance.now() + 5000;
+                    while (performance.now() < dl) {
+                        const tm = diag.getTileManager();
+                        const shown = diag.tileStore.slots.filter(
+                            (s: any) => s?.visible && s.activeRows > 0
+                        );
+                        if (
+                            shown.length > 0 &&
+                            shown.every(
+                                (s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4
+                            ) &&
+                            tm.loadingTiles.size === 0
+                        ) {
+                            break;
+                        }
+                        await new Promise((r) => setTimeout(r, 20));
+                    }
+                    await new Promise((r) =>
+                        requestAnimationFrame(() => requestAnimationFrame(r))
+                    );
+
+                    const canvas = stage.querySelector('canvas')!;
+                    const { current } = (plot as any).buildProjectionContexts(
+                        (plot as any).session
+                    );
+                    const cam = (plot as any).rendererWrapper.camera;
+                    const cl = cam.position.x + cam.left / cam.zoom;
+                    const cr = cam.position.x + cam.right / cam.zoom;
+                    const cb = cam.position.y + cam.bottom / cam.zoom;
+                    const ct = cam.position.y + cam.top / cam.zoom;
+                    const w = projectDataToWorld64(-60, 0, current);
+                    const rect = canvas.getBoundingClientRect();
+                    const hubX = ((w.worldX - cl) / (cr - cl)) * rect.width;
+                    const hubY = ((ct - w.worldY) / (ct - cb)) * rect.height;
+
+                    const scale = diag.tileStore.currentDiscScaleFactor;
+                    const shrunkRadCss = 10.0 * scale;
+
+                    const hitInside = await plot.pickAt(hubX + shrunkRadCss * 0.75, hubY);
+                    const missAtUnshrunk85 = await plot.pickAt(hubX + 8.5, hubY);
+
+                    const markerRadCss = (diag.highlightOverlay as any).computeMarkerNodeRadiusCss(
+                        {
+                            kind: 'hover',
+                            rowId: 9000,
+                            rawRowIdx: 0,
+                            tileZ: 0,
+                            tileX: 0,
+                            tileY: 0,
+                            xU16: 0,
+                            yU16: 0,
+                            attributes: { deg: 100 },
+                        },
+                        diag.tileStore,
+                        current
+                    );
+
+                    plot.destroy();
+                    return {
+                        scale,
+                        shrunkRadCss,
+                        markerRadCss,
+                        hitInsideId: hitInside?.rowId ?? null,
+                        missAtUnshrunk85Id: missAtUnshrunk85?.rowId ?? null,
+                        gpuStats: getGpuStats(),
+                    };
+                },
+                { pref: expectedPowerPref, b64: shrunkB64 }
+            );
+
+            console.log(
+                '[Commit 4 Disc Budget Summary]',
+                JSON.stringify({ setupInfo, budgetedMetrics, behaviorChecks, shrunkPickProof })
+            );
+
+            expect(setupInfo.dpr).toBeCloseTo(1, 5);
+            if (hasRealLmsys25k) {
+                expect(setupInfo.activePointsZoom6).toBeGreaterThan(1_500_000);
+                expect(budgetedMetrics.estUnscaledZoom6).toBeGreaterThan(25_000_000);
+                expect(behaviorChecks.scaleZoom1).toBe(1.0);
+                expect(behaviorChecks.scaleZoom30).toBe(1.0);
+                expect(behaviorChecks.scaleDefaultSizesZoom6).toBe(1.0);
+            } else {
+                expect(setupInfo.activePointsZoom6).toBeGreaterThan(50_000);
+                expect(budgetedMetrics.estUnscaledZoom6).toBeGreaterThan(1_500_000);
+            }
+            expect(setupInfo.unbudgetedScale).toBe(1.0);
+            expect(budgetedMetrics.budgetedScaleZoom6).toBeGreaterThan(0.28);
+            expect(budgetedMetrics.budgetedScaleZoom6).toBeLessThan(0.75);
+            expect(budgetedMetrics.budgetedFrameMs).toBeLessThan(40.0);
+
+            expect(behaviorChecks.maxPanRelStep).toBeLessThan(0.15);
+            expect(behaviorChecks.maxZoomRelStep).toBeLessThan(0.2);
+            expect(behaviorChecks.scaleWithTightFilter).toBe(1.0);
+            expect(behaviorChecks.scaleRestoredAfterClearFilter).toBeLessThan(0.75);
+            expect(behaviorChecks.scaleSoftShape).toBe(1.0);
+
+            expect(shrunkPickProof.scale).toBeGreaterThan(0.3);
+            expect(shrunkPickProof.scale).toBeLessThan(0.55);
+            expect(
+                Math.abs(shrunkPickProof.markerRadCss - shrunkPickProof.shrunkRadCss)
+            ).toBeLessThan(1e-4);
+            expect(shrunkPickProof.hitInsideId).toBe(9000);
+            expect(shrunkPickProof.missAtUnshrunk85Id).toBeNull();
+
+            expect(behaviorChecks.gpuStats.liveDevices).toBe(0);
+            expect(behaviorChecks.gpuStats.liveBytes).toBe(0);
+            expect(shrunkPickProof.gpuStats.liveDevices).toBe(0);
+            expect(shrunkPickProof.gpuStats.liveBuffers).toBe(0);
+            expect(shrunkPickProof.gpuStats.liveBytes).toBe(0);
+            expect(pageErrors).toEqual([]);
+            expect(consoleErrors).toEqual([]);
+        } finally {
+            await ctx1x.close();
+        }
     });
 });

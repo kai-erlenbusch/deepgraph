@@ -8,7 +8,9 @@ import {
 } from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
 import {
+    computeRtcAxis,
     resolveBackgroundRgb,
+    smoothstep01 as smoothstepCpu,
     type AnyColorScaleName,
     type InternalAxisConfig,
     type TileGpuStore,
@@ -19,11 +21,6 @@ type SplatEntry = 'main' | 'main_unselected' | 'main_selected';
 const SLOT_UNIFORM_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment is 256 bytes
 const UNIFORM_BINDING_SIZE = 256; // 64 x 4-byte scalars (16-byte aligned, exact 256-byte slot stride)
 const PALETTE_UNIFORM_BYTES = 100 * 4; // 64 categorical + 16 custom stops + vec4 stopCount + 3xvec4 optical tone + vec4 bgColor = 400 B
-
-function smoothstepCpu(edge0: number, edge1: number, x: number): number {
-    const t = Math.max(0.0, Math.min(1.0, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
-    return t * t * (3.0 - 2.0 * t);
-}
 
 interface CachedSlotBindGroup {
     bindGroup: GPUBindGroup;
@@ -1819,52 +1816,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         return bindGroup;
     }
 
-    private computeRtcAxis(
-        axis: InternalAxisConfig,
-        tileOffsetX: number,
-        tileOffsetY: number,
-        tileScale: number,
-        isYAxis: boolean,
-        camLeftOrTop: number
-    ): { base: number; step: number } {
-        const isSpatial = axis.field === 'x_u16' || axis.field === 'y_u16';
-        const domSpan = axis.domain[1] - axis.domain[0];
-        const safeDomSpan = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
-        if (!isSpatial) {
-            const worldSpan = axis.range[1] - axis.range[0];
-            if (Math.abs(worldSpan) < 1e-12) {
-                return {
-                    base: isYAxis ? camLeftOrTop - axis.range[0] : axis.range[0] - camLeftOrTop,
-                    step: 0.0,
-                };
-            }
-            const worldScale = worldSpan / safeDomSpan;
-            const camAnchorData = axis.domain[0] + (camLeftOrTop - axis.range[0]) / worldScale;
-            return {
-                base: camAnchorData,
-                step: isYAxis ? -worldScale : worldScale,
-            };
-        }
-
-        const isY16 = axis.field === 'y_u16';
-        const tileOff = isY16 ? tileOffsetY : tileOffsetX;
-        const worldScale = (axis.range[1] - axis.range[0]) / safeDomSpan;
-        const worldTile0 = axis.range[0] + (tileOff - axis.domain[0]) * worldScale;
-
-        if (isYAxis) {
-            // Relative to camTop (`fromTopY = camTop - worldY`) in IEEE-754 Float64
-            return {
-                base: camLeftOrTop - worldTile0,
-                step: -tileScale * worldScale,
-            };
-        }
-        // Relative to camLeft (`relWorldX = worldX - camLeft`) in IEEE-754 Float64
-        return {
-            base: worldTile0 - camLeftOrTop,
-            step: tileScale * worldScale,
-        };
-    }
-
     public render(
         camera: Camera2D,
         tileStore: TileGpuStore,
@@ -2002,7 +1953,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         const bCutoff = tileStore.opticalIntensityCutoff;
         const dpr = this.rendererWrapper.dpr;
 
-        const pointSizeScale = Math.max(0.1, tileStore.pointSize);
+        const rawPointSizeScale = Math.max(0.1, tileStore.pointSize);
         const zoomBalance = Math.max(0.0, Math.min(1.0, tileStore.zoomBalance));
         const opticalPxScale = Math.max(
             dpr,
@@ -2031,16 +1982,15 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             (isOptical
                 ? 2.5 + overviewDiamLift + (6.0 - 2.5) * smoothstepCpu(5.20, 9.0, logZoom)
                 : 2.25 + (6.5 - 2.25) * smoothstepCpu(2.5, 8.5, logZoom)) *
-            Math.max(1.0, pointSizeScale);
+            Math.max(1.0, rawPointSizeScale);
         const discRequestedMaxCss = isDiscShape
-            ? pointSizeScale *
+            ? rawPointSizeScale *
               Math.pow(2.0, logZoom * zoomBalance) *
               Math.max(cfg.size.range[0], cfg.size.range[1])
             : 0.0;
-        const maxDiamCss = isDiscShape
+        const unscaledMaxDiamCss = isDiscShape
             ? Math.min(20.0, Math.max(baseMaxDiamCss, discRequestedMaxCss))
             : baseMaxDiamCss;
-        const maxPointDiameterPx = maxDiamCss * (isOptical ? opticalPxScale : dpr);
         const mode1RefCount =
             1.15 + 94.85 * Math.pow(0.5, Math.pow(logZoom / 1.45, 1.45));
 
@@ -2074,6 +2024,41 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             : tileStore.exposure === 'auto'
               ? 1.0
               : tileStore.exposure;
+
+        const xOrExtra1FieldGlobal = isXSpatial ? tileStore.filterExtraField1 : xAxis.field;
+        const yOrExtra2FieldGlobal = isYSpatial ? tileStore.filterExtraField2 : yAxis.field;
+
+        const resolvedProjCtx: AxisProjectionContext = projCtx ?? {
+            xAxis,
+            yAxis,
+            rootBounds: tileStore.rootBounds,
+            effectiveFlipY: false,
+            colOrigins: tileStore.colOrigins,
+        };
+
+        const { useTwoPassDim } = this.filterResources.updateFrameUniforms(
+            camera,
+            tileStore,
+            resolvedProjCtx,
+            [
+                colorSrc === 0 ? colorField : '',
+                sizeSrc === 0 ? sizeField : '',
+                xOrExtra1FieldGlobal,
+                yOrExtra2FieldGlobal,
+            ]
+        );
+        const discScale = tileStore.resolveDiscScaleFactor({
+            camera,
+            screenWidth: this.width,
+            screenHeight: this.height,
+            dpr,
+            logZoom,
+            filterResources: this.filterResources,
+            projCtx: resolvedProjCtx,
+        });
+        const pointSizeScale = isDiscShape ? rawPointSizeScale * discScale : rawPointSizeScale;
+        const maxDiamCss = isDiscShape ? unscaledMaxDiamCss * discScale : unscaledMaxDiamCss;
+        const maxPointDiameterPx = maxDiamCss * (isOptical ? opticalPxScale : dpr);
 
         // Populate Slot 0 header uniforms so Resolve Pass always reads active global uniforms at offset 0
         const writeCommonUniforms = (base: number) => {
@@ -2141,29 +2126,6 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             this.uniformF32[base + 62] = mode1RefCount;
             this.uniformU32[base + 63] = 0;
         };
-
-        const xOrExtra1FieldGlobal = isXSpatial ? tileStore.filterExtraField1 : xAxis.field;
-        const yOrExtra2FieldGlobal = isYSpatial ? tileStore.filterExtraField2 : yAxis.field;
-
-        const resolvedProjCtx: AxisProjectionContext = projCtx ?? {
-            xAxis,
-            yAxis,
-            rootBounds: tileStore.rootBounds,
-            effectiveFlipY: false,
-            colOrigins: tileStore.colOrigins,
-        };
-
-        const { useTwoPassDim } = this.filterResources.updateFrameUniforms(
-            camera,
-            tileStore,
-            resolvedProjCtx,
-            [
-                colorSrc === 0 ? colorField : '',
-                sizeSrc === 0 ? sizeField : '',
-                xOrExtra1FieldGlobal,
-                yOrExtra2FieldGlobal,
-            ]
-        );
         const globalFilterBuf = this.filterResources.globalFilterBuffer!;
         const activeUserMaskBuf = this.filterResources.getActiveUserMaskBuffer()!;
         const activeEgoMaskBuf = this.filterResources.getActiveEgoMaskBuffer()!;
@@ -2215,7 +2177,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 (prevXField ? slotObj.buffers.get(prevXField) : undefined) || dummy;
             const prevYBuf = (prevYField ? slotObj.buffers.get(prevYField) : undefined) || dummy;
 
-            const rtcX = this.computeRtcAxis(
+            const rtcX = computeRtcAxis(
                 xAxis,
                 slotObj.tileOffsetX,
                 slotObj.tileOffsetY,
@@ -2223,7 +2185,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 false,
                 camLeft
             );
-            const rtcY = this.computeRtcAxis(
+            const rtcY = computeRtcAxis(
                 yAxis,
                 slotObj.tileOffsetX,
                 slotObj.tileOffsetY,
@@ -2232,7 +2194,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 camTop
             );
             const prevRtcX = isTransitioning
-                ? this.computeRtcAxis(
+                ? computeRtcAxis(
                       prevCfg.x,
                       slotObj.tileOffsetX,
                       slotObj.tileOffsetY,
@@ -2242,7 +2204,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                   )
                 : null;
             const prevRtcY = isTransitioning
-                ? this.computeRtcAxis(
+                ? computeRtcAxis(
                       prevCfg.y,
                       slotObj.tileOffsetX,
                       slotObj.tileOffsetY,

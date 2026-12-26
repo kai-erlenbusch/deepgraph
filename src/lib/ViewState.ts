@@ -1,7 +1,9 @@
 import {
     cloneOpticalTone,
     cloneZoomReveal,
+    DEFAULT_MAX_DISC_PIXELS,
     formatColorHexCss,
+    normalizeMaxDiscPixels,
     parseColorHex24,
     srgbRelativeLuminance,
     type AnyColorScaleName,
@@ -58,6 +60,7 @@ export class ViewState {
     private colorScale: AnyColorScaleName = 'viridis';
     private invertScale = false;
     private pointShape: PointShape = 'soft';
+    private maxDiscPixels: number | null = DEFAULT_MAX_DISC_PIXELS;
     private lightBackground = false;
     private backgroundColorHex: number | null = null;
     private smoothingKernel = 1;
@@ -150,6 +153,7 @@ export class ViewState {
         this.colorScale = embeddedView.colorScale || 'viridis';
         this.invertScale = false;
         this.pointShape = 'soft';
+        this.maxDiscPixels = DEFAULT_MAX_DISC_PIXELS;
         this.lightBackground = false;
         this.backgroundColorHex = null;
         this.smoothingKernel = 1;
@@ -364,6 +368,9 @@ export class ViewState {
         if (encoding.pointShape === 'disc' || encoding.pointShape === 'soft') {
             this.pointShape = encoding.pointShape;
         }
+        if (encoding.maxDiscPixels !== undefined) {
+            this.maxDiscPixels = normalizeMaxDiscPixels(encoding.maxDiscPixels);
+        }
         if (encoding.backgroundColor !== undefined) {
             this.backgroundColorHex = parseColorHex24(encoding.backgroundColor);
             if (encoding.lightBackground === undefined) {
@@ -429,6 +436,9 @@ export class ViewState {
         if (patch.invertScale !== undefined) this.invertScale = patch.invertScale;
         if (patch.pointShape === 'disc' || patch.pointShape === 'soft') {
             this.pointShape = patch.pointShape;
+        }
+        if (patch.maxDiscPixels !== undefined) {
+            this.maxDiscPixels = normalizeMaxDiscPixels(patch.maxDiscPixels);
         }
         if (patch.backgroundColor !== undefined) {
             this.backgroundColorHex = parseColorHex24(patch.backgroundColor);
@@ -606,6 +616,7 @@ export class ViewState {
             flipY: this.flipY,
             ...(this.pipeline === 'cartesian' ? { aggregation: this.aggregation } : {}),
             pointShape: this.pointShape,
+            maxDiscPixels: this.maxDiscPixels,
             lightBackground: this.lightBackground,
             backgroundColor:
                 this.backgroundColorHex !== null
@@ -670,6 +681,7 @@ export class ViewState {
             colorScale: Array.isArray(this.colorScale) ? [...this.colorScale] : this.colorScale,
             invertScale: this.invertScale,
             pointShape: this.pointShape,
+            maxDiscPixels: this.maxDiscPixels,
             lightBackground: this.lightBackground,
             backgroundColor:
                 this.backgroundColorHex !== null
@@ -700,6 +712,7 @@ export class ViewState {
         tileStore.isOpticalPipeline = isOptical;
         tileStore.invertColorScale = this.invertScale;
         tileStore.pointShape = this.pointShape;
+        tileStore.maxDiscPixels = this.maxDiscPixels;
         tileStore.lightBackground = this.lightBackground;
         tileStore.backgroundColorHex = this.backgroundColorHex;
         tileStore.kernelRadius = this.smoothingKernel;

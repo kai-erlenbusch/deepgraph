@@ -341,6 +341,12 @@ export interface DeepgraphEncoding {
     aggregation?: AggregationStrategy;
     /** Point glyph profile in `'points'` mode (`'soft'` default, or `'disc'` for crisp circular node discs up to `20 CSS px`). */
     pointShape?: PointShape;
+    /**
+     * Painted-pixel area ceiling per frame (`12_000_000` default) for `pointShape: 'disc'` in `'points'` mode.
+     * When estimated visible painted disc pixels exceed this budget, discs shrink proportionally across
+     * rendering, highlight rings, and GPU picking; set `null` (or `<= 0`) to disable.
+     */
+    maxDiscPixels?: number | null;
     lightBackground?: boolean;
     /** Optional explicit canvas clear color (`0xRRGGBB` integer or `'#RRGGBB'` CSS hex; `null` uses `lightBackground` default). */
     backgroundColor?: number | string | null;
@@ -409,6 +415,7 @@ export interface ViewOptionsPatch {
     colorScale?: ColorScaleName | CustomColorStops;
     invertScale?: boolean;
     pointShape?: PointShape;
+    maxDiscPixels?: number | null;
     lightBackground?: boolean;
     backgroundColor?: number | string | null;
     smoothingKernel?: number;
@@ -445,6 +452,7 @@ export interface ViewStateSnapshot {
     colorScale: ColorScaleName | CustomColorStops;
     invertScale: boolean;
     pointShape: PointShape;
+    maxDiscPixels: number | null;
     lightBackground: boolean;
     backgroundColor: string | null;
     smoothingKernel: number;

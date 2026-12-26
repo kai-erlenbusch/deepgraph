@@ -550,6 +550,58 @@ export function planGpuFilterExecution(
     };
 }
 
+export function normalizeFilterRangeBounds(
+    col: string,
+    rawLo: number,
+    rawHi: number,
+    projCtx: AxisProjectionContext
+): { kind: 'gx' | 'gy' | 'col'; lo: number; hi: number } {
+    const db = projCtx.dataBounds;
+    const rb = projCtx.rootBounds;
+    if (col === 'x_u16') {
+        const minD = db ? db.min_x : rb.minX;
+        const spanD = Math.max(1e-12, (db ? db.max_x : rb.maxX) - minD);
+        const g0 = (rawLo - minD) / spanD;
+        const g1 = (rawHi - minD) / spanD;
+        return { kind: 'gx', lo: Math.min(g0, g1), hi: Math.max(g0, g1) };
+    }
+    if (col === 'y_u16') {
+        const spanY = Math.max(1e-12, db ? db.max_y - db.min_y : rb.maxY - rb.minY);
+        const g0 = db
+            ? (db.max_y - rawLo) / spanY
+            : projCtx.effectiveFlipY
+              ? (rawLo - rb.minY) / spanY
+              : (rb.maxY - rawLo) / spanY;
+        const g1 = db
+            ? (db.max_y - rawHi) / spanY
+            : projCtx.effectiveFlipY
+              ? (rawHi - rb.minY) / spanY
+              : (rb.maxY - rawHi) / spanY;
+        return { kind: 'gy', lo: Math.min(g0, g1), hi: Math.max(g0, g1) };
+    }
+    const origin = projCtx.colOrigins[col] ?? 0;
+    return { kind: 'col', lo: rawLo - origin, hi: rawHi - origin };
+}
+
+export function packCategoryBitset512(
+    allowed: ReadonlyArray<string | number>,
+    dict: string[] | undefined,
+    outU32: Uint32Array,
+    baseOffset = 0
+): void {
+    for (const item of allowed) {
+        let code = -1;
+        if (typeof item === 'number' && Number.isInteger(item)) {
+            code = item;
+        } else if (typeof item === 'string' && dict) {
+            code = dict.indexOf(item);
+        }
+        if (code >= 0 && code < MAX_GPU_CATEGORY_CODES) {
+            outU32[baseOffset + (code >>> 5)] |= (1 << (code & 31)) >>> 0;
+        }
+    }
+}
+
 export interface PackFilterUniformParams {
     filter: DeepgraphFilter | null;
     hasSlotBitmask: boolean;
@@ -667,47 +719,19 @@ export function packGlobalFilterUniforms(
                 const rawLo = Math.min(pair[0], pair[1]);
                 const rawHi = Math.max(pair[0], pair[1]);
                 if (!Number.isFinite(rawLo) || !Number.isFinite(rawHi)) continue;
-
-                if (col === 'x_u16') {
-                    const db = projCtx.dataBounds;
-                    const rb = projCtx.rootBounds;
-                    const minD = db ? db.min_x : rb.minX;
-                    const spanD = Math.max(1e-12, (db ? db.max_x : rb.maxX) - minD);
-                    const g0 = (rawLo - minD) / spanD;
-                    const g1 = (rawHi - minD) / spanD;
-                    f32[chanRangesBase + 4 * 4 + 0] = Math.min(g0, g1);
-                    f32[chanRangesBase + 4 * 4 + 1] = Math.max(g0, g1);
-                    rangeActiveMask |= 1 << 4;
+                const norm = normalizeFilterRangeBounds(col, rawLo, rawHi, projCtx);
+                if (norm.kind === 'gx' || norm.kind === 'gy') {
+                    const slot = norm.kind === 'gx' ? 4 : 5;
+                    f32[chanRangesBase + slot * 4 + 0] = norm.lo;
+                    f32[chanRangesBase + slot * 4 + 1] = norm.hi;
+                    rangeActiveMask |= 1 << slot;
                     activeFlags |= FILTER_FLAG_HAS_GLOBAL;
                     continue;
                 }
-                if (col === 'y_u16') {
-                    const db = projCtx.dataBounds;
-                    const rb = projCtx.rootBounds;
-                    const g0 = db
-                        ? (db.max_y - rawLo) / Math.max(1e-12, db.max_y - db.min_y)
-                        : projCtx.effectiveFlipY
-                          ? (rawLo - rb.minY) / Math.max(1e-12, rb.maxY - rb.minY)
-                          : (rb.maxY - rawLo) / Math.max(1e-12, rb.maxY - rb.minY);
-                    const g1 = db
-                        ? (db.max_y - rawHi) / Math.max(1e-12, db.max_y - db.min_y)
-                        : projCtx.effectiveFlipY
-                          ? (rawHi - rb.minY) / Math.max(1e-12, rb.maxY - rb.minY)
-                          : (rb.maxY - rawHi) / Math.max(1e-12, rb.maxY - rb.minY);
-                    f32[chanRangesBase + 5 * 4 + 0] = Math.min(g0, g1);
-                    f32[chanRangesBase + 5 * 4 + 1] = Math.max(g0, g1);
-                    rangeActiveMask |= 1 << 5;
-                    activeFlags |= FILTER_FLAG_HAS_GLOBAL;
-                    continue;
-                }
-
-                const origin = projCtx.colOrigins[col] ?? 0;
-                const shiftedLo = rawLo - origin;
-                const shiftedHi = rawHi - origin;
                 for (let ch = 0; ch < 4; ch++) {
                     if (boundChannelCols[ch] === col) {
-                        f32[chanRangesBase + ch * 4 + 0] = shiftedLo;
-                        f32[chanRangesBase + ch * 4 + 1] = shiftedHi;
+                        f32[chanRangesBase + ch * 4 + 0] = norm.lo;
+                        f32[chanRangesBase + ch * 4 + 1] = norm.hi;
                         rangeActiveMask |= 1 << ch;
                         activeFlags |= FILTER_FLAG_HAS_GLOBAL;
                         break;
@@ -723,20 +747,7 @@ export function packGlobalFilterUniforms(
                 if (!Array.isArray(allowed) || catSlot >= 2) continue;
                 const chIdx = boundChannelCols.indexOf(col);
                 if (chIdx < 0) continue;
-
-                const maskBase = catSlot === 0 ? 40 : 56;
-                const dict = categories[col];
-                for (const item of allowed) {
-                    let code = -1;
-                    if (typeof item === 'number' && Number.isInteger(item)) {
-                        code = item;
-                    } else if (typeof item === 'string' && dict) {
-                        code = dict.indexOf(item);
-                    }
-                    if (code >= 0 && code < MAX_GPU_CATEGORY_CODES) {
-                        u32[maskBase + (code >>> 5)] |= (1 << (code & 31)) >>> 0;
-                    }
-                }
+                packCategoryBitset512(allowed, categories[col], u32, catSlot === 0 ? 40 : 56);
                 if (catSlot === 0) {
                     catChannels |= chIdx & 0xff;
                     activeFlags |= FILTER_FLAG_HAS_GLOBAL | FILTER_FLAG_HAS_CAT0;
@@ -848,15 +859,14 @@ function coerceFiniteRangeScalar(raw: unknown): number | null {
     return null;
 }
 
-export function evaluateNonGeoFilterCpu(
-    attributes: Record<string, unknown> | undefined,
+function evaluateNonGeoByGetter(
+    getAttr: ((col: string) => { ok: boolean; value: unknown }) | null,
     filter: DeepgraphFilter | null,
     categories: Record<string, string[]>,
     spatialX?: number,
     spatialY?: number
 ): boolean {
     if (!filter) return true;
-
     if (filter.ranges) {
         for (const [col, pair] of Object.entries(filter.ranges)) {
             if (!pair || pair.length < 2) continue;
@@ -871,23 +881,40 @@ export function evaluateNonGeoFilterCpu(
                 if (!Number.isFinite(spatialY) || spatialY < lo || spatialY > hi) return false;
                 continue;
             }
-            if (!attributes) return false;
-            const v = coerceFiniteRangeScalar(attributes[col]);
+            if (!getAttr) return false;
+            const entry = getAttr(col);
+            if (!entry.ok) return false;
+            const v = coerceFiniteRangeScalar(entry.value);
             if (v === null || v < lo || v > hi) return false;
         }
     }
-
     if (filter.categories) {
         for (const [col, allowed] of Object.entries(filter.categories)) {
             if (!Array.isArray(allowed)) continue;
-            if (!attributes) return false;
-            if (!matchesSingleCategoryValue(attributes[col], allowed, categories[col])) {
+            if (!getAttr) return false;
+            const entry = getAttr(col);
+            if (!entry.ok || !matchesSingleCategoryValue(entry.value, allowed, categories[col])) {
                 return false;
             }
         }
     }
-
     return true;
+}
+
+export function evaluateNonGeoFilterCpu(
+    attributes: Record<string, unknown> | undefined,
+    filter: DeepgraphFilter | null,
+    categories: Record<string, string[]>,
+    spatialX?: number,
+    spatialY?: number
+): boolean {
+    return evaluateNonGeoByGetter(
+        attributes ? (col) => ({ ok: true, value: attributes[col] }) : null,
+        filter,
+        categories,
+        spatialX,
+        spatialY
+    );
 }
 
 /** Evaluates non-geometric (`ranges` & `categories`) filter clauses on CPU for row `rowIdx` of a `ColumnarEdgeBatch`. */
@@ -899,41 +926,20 @@ export function evaluateNonGeoFilterColumnarCpu(
     spatialX?: number,
     spatialY?: number
 ): boolean {
-    if (!filter) return true;
-
-    if (filter.ranges) {
-        for (const [col, pair] of Object.entries(filter.ranges)) {
-            if (!pair || pair.length < 2) continue;
-            const lo = Math.min(pair[0], pair[1]);
-            const hi = Math.max(pair[0], pair[1]);
-            if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
-            if (col === 'x_u16' && spatialX !== undefined) {
-                if (!Number.isFinite(spatialX) || spatialX < lo || spatialX > hi) return false;
-                continue;
-            }
-            if (col === 'y_u16' && spatialY !== undefined) {
-                if (!Number.isFinite(spatialY) || spatialY < lo || spatialY > hi) return false;
-                continue;
-            }
-            const arr = colAttrs?.[col];
-            if (!arr || rowIdx < 0 || rowIdx >= arr.length) return false;
-            const v = coerceFiniteRangeScalar(arr[rowIdx]);
-            if (v === null || v < lo || v > hi) return false;
-        }
-    }
-
-    if (filter.categories) {
-        for (const [col, allowed] of Object.entries(filter.categories)) {
-            if (!Array.isArray(allowed)) continue;
-            const arr = colAttrs?.[col];
-            if (!arr || rowIdx < 0 || rowIdx >= arr.length) return false;
-            if (!matchesSingleCategoryValue(arr[rowIdx], allowed, categories[col])) {
-                return false;
-            }
-        }
-    }
-
-    return true;
+    return evaluateNonGeoByGetter(
+        colAttrs && rowIdx >= 0
+            ? (col) => {
+                  const arr = colAttrs[col];
+                  return arr && rowIdx < arr.length
+                      ? { ok: true, value: arr[rowIdx] }
+                      : { ok: false, value: undefined };
+              }
+            : null,
+        filter,
+        categories,
+        spatialX,
+        spatialY
+    );
 }
 
 /** Evaluates a `DeepgraphFilter` on CPU for a single decoded marker/row (used by `HighlightOverlay` & tests). */
@@ -1472,6 +1478,7 @@ export class FilterGpuResources {
     public lastUnselectedOpacity = 0.0;
     public lastUserUnselectedOpacity = 0.0;
     public maskBufferGeneration = 1;
+    public maskContentGeneration = 1;
     public nonGeoFilterRevision = 0;
 
     private initialized = false;
@@ -1575,6 +1582,7 @@ export class FilterGpuResources {
         if (this.userMaskChannel.enable(this.device)) {
             this.maskBufferGeneration++;
         }
+        this.maskContentGeneration++;
         this.nonGeoFilterRevision++;
     }
 
@@ -1584,6 +1592,7 @@ export class FilterGpuResources {
         if (this.egoMaskChannel.enable(this.device)) {
             this.maskBufferGeneration++;
         }
+        this.maskContentGeneration++;
         this.nonGeoFilterRevision++;
     }
 
@@ -1595,6 +1604,7 @@ export class FilterGpuResources {
         if (this.userMaskChannel.clearAll()) {
             this.maskBufferGeneration++;
         }
+        this.maskContentGeneration++;
         this.nonGeoFilterRevision++;
     }
 
@@ -1602,6 +1612,7 @@ export class FilterGpuResources {
         if (this.egoMaskChannel.clearAll()) {
             this.maskBufferGeneration++;
         }
+        this.maskContentGeneration++;
         this.nonGeoFilterRevision++;
     }
 
@@ -1611,15 +1622,18 @@ export class FilterGpuResources {
         if (uCleared || eCleared) {
             this.maskBufferGeneration++;
         }
+        this.maskContentGeneration++;
         this.nonGeoFilterRevision++;
     }
 
     public clearSingleUserSlotMask(slotIdx: number): void {
         this.userMaskChannel.clearSingleSlot(this.device, slotIdx, this.zeroSlice);
+        this.maskContentGeneration++;
     }
 
     public clearSingleEgoSlotMask(slotIdx: number): void {
         this.egoMaskChannel.clearSingleSlot(this.device, slotIdx, this.zeroSlice);
+        this.maskContentGeneration++;
     }
 
     public clearSingleSlotMask(slotIdx: number): void {
@@ -1651,6 +1665,7 @@ export class FilterGpuResources {
         if (this.userMaskChannel.writeSlotSlices(this.device, slotIdx, slices, this.zeroSlice)) {
             this.maskBufferGeneration++;
         }
+        this.maskContentGeneration++;
     }
 
     public writeEgoSlotMaskSlices(slotIdx: number, slices: ReadonlyArray<ArrayBuffer>): void {
@@ -1659,6 +1674,7 @@ export class FilterGpuResources {
         if (this.egoMaskChannel.writeSlotSlices(this.device, slotIdx, slices, this.zeroSlice)) {
             this.maskBufferGeneration++;
         }
+        this.maskContentGeneration++;
     }
 
     public writeSlotMaskSlices(slotIdx: number, slices: ReadonlyArray<ArrayBuffer>): void {

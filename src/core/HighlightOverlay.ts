@@ -1,6 +1,6 @@
 import { parseOptionalRowId64, type AxisProjectionContext } from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
-import type { InternalAxisConfig, TileGpuStore } from './TileGpuStore.ts';
+import { pcgHash01, type InternalAxisConfig, type TileGpuStore } from './TileGpuStore.ts';
 
 export const MAX_OVERLAY_MARKERS = 64;
 export const MAX_NEIGHBOR_HIT_MARKERS = 2048;
@@ -22,14 +22,6 @@ export interface HighlightMarkerSpec {
     /** `true` ONLY on transient undecoded GPU hover markers before `decodeTileRow` resolves. */
     pendingDecode?: boolean;
     attributes: Record<string, unknown>;
-}
-
-function pcgHashJS(vIn: number): number {
-    const state = (Math.imul(vIn >>> 0, 747796405) + 2891336453) >>> 0;
-    const shift = ((state >>> 28) + 4) >>> 0;
-    const word = Math.imul((state >>> shift) ^ state, 277803737) >>> 0;
-    const res = ((word >>> 22) ^ word) >>> 0;
-    return res / 4294967295.0;
 }
 
 export function isSameHighlightMarker(a: HighlightMarkerSpec, b: HighlightMarkerSpec): boolean {
@@ -378,11 +370,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     ): { bx: number; by: number } | null {
         const subX =
             m.rawRowIdx >= 0
-                ? m.xU16 / 65535.0 + (pcgHashJS(m.rawRowIdx) - 0.5) / 65535.0
+                ? m.xU16 / 65535.0 + (pcgHash01(m.rawRowIdx) - 0.5) / 65535.0
                 : 0.0;
         const subY =
             m.rawRowIdx >= 0
-                ? m.yU16 / 65535.0 + (pcgHashJS(m.rawRowIdx + 12345) - 0.5) / 65535.0
+                ? m.yU16 / 65535.0 + (pcgHash01(m.rawRowIdx + 12345) - 0.5) / 65535.0
                 : 0.0;
 
         let relX = this.projectAxisRelWorld(
@@ -550,7 +542,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const safeSpan = Math.abs(domSpan) < 1e-6 ? 1e-6 : domSpan;
         const sT = Math.max(0.0, Math.min(1.0, (shiftedVal - cfg.size.domain[0]) / safeSpan));
         const mappedSize = cfg.size.range[0] + (cfg.size.range[1] - cfg.size.range[0]) * sT;
-        return 0.5 * Math.min(sizeScaleCss * mappedSize, maxDiamCss);
+        const discScale = isDisc ? tileStore.currentDiscScaleFactor : 1.0;
+        return 0.5 * Math.min(sizeScaleCss * mappedSize, maxDiamCss) * discScale;
     }
 
     public findNearestNeighborMarkerCss(

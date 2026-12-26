@@ -277,5 +277,18 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
         assert.equal(vs.snapshot().backgroundColor, null);
         assert.equal(vs.snapshot().lightBackground, false);
         assert.equal(vs.snapshot().pointShape, 'soft');
+        assert.equal(vs.snapshot().maxDiscPixels, 12_000_000);
+
+        // Configurable & disableable maxDiscPixels round-trips cleanly across toEncoding()
+        vs.applyEncoding({ pointShape: 'disc', maxDiscPixels: 8_500_000 });
+        assert.equal(vs.snapshot().maxDiscPixels, 8_500_000);
+        const encCustomBudget = vs.toEncoding();
+        vs.applyEncoding(encCustomBudget);
+        assert.equal(vs.snapshot().maxDiscPixels, 8_500_000);
+
+        vs.patch({ maxDiscPixels: null });
+        assert.equal(vs.snapshot().maxDiscPixels, null);
+        vs.applyEncoding(vs.toEncoding());
+        assert.equal(vs.snapshot().maxDiscPixels, null);
     });
 });

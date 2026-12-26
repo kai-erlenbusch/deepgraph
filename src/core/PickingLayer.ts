@@ -7,7 +7,7 @@ import {
     type AxisProjectionContext,
 } from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
-import type { InternalAxisConfig, TileGpuStore } from './TileGpuStore.ts';
+import { computeRtcAxis, type InternalAxisConfig, type TileGpuStore } from './TileGpuStore.ts';
 
 const SLOT_UNIFORM_STRIDE = 256;
 const UNIFORM_BINDING_SIZE = 240; // 60 x 4-byte scalars (16-byte aligned, <= 256)
@@ -620,50 +620,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         });
     }
 
-    private computeRtcAxis(
-        axis: InternalAxisConfig,
-        tileOffsetX: number,
-        tileOffsetY: number,
-        tileScale: number,
-        isYAxis: boolean,
-        camLeftOrTop: number
-    ): { base: number; step: number } {
-        const isSpatial = axis.field === 'x_u16' || axis.field === 'y_u16';
-        const domSpan = axis.domain[1] - axis.domain[0];
-        const safeDomSpan = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
-        if (!isSpatial) {
-            const worldSpan = axis.range[1] - axis.range[0];
-            if (Math.abs(worldSpan) < 1e-12) {
-                return {
-                    base: isYAxis ? camLeftOrTop - axis.range[0] : axis.range[0] - camLeftOrTop,
-                    step: 0.0,
-                };
-            }
-            const worldScale = worldSpan / safeDomSpan;
-            const camAnchorData = axis.domain[0] + (camLeftOrTop - axis.range[0]) / worldScale;
-            return {
-                base: camAnchorData,
-                step: isYAxis ? -worldScale : worldScale,
-            };
-        }
-
-        const isY16 = axis.field === 'y_u16';
-        const tileOff = isY16 ? tileOffsetY : tileOffsetX;
-        const worldScale = (axis.range[1] - axis.range[0]) / safeDomSpan;
-        const worldTile0 = axis.range[0] + (tileOff - axis.domain[0]) * worldScale;
-
-        if (isYAxis) {
-            return {
-                base: camLeftOrTop - worldTile0,
-                step: -tileScale * worldScale,
-            };
-        }
-        return {
-            base: worldTile0 - camLeftOrTop,
-            step: tileScale * worldScale,
-        };
-    }
-
     private getOrCreateSlotBindGroup(
         slot: number,
         xyBuf: GPUBuffer,
@@ -882,9 +838,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         const zoomT = Math.max(0.0, Math.min(1.0, this.rendererWrapper.zoomT));
         const logZoom = Math.max(0.0, this.rendererWrapper.logZoom);
-        const pointSizeScale = Math.max(0.1, tileStore.pointSize);
+        const rawPointSizeScale = Math.max(0.1, tileStore.pointSize);
         const zoomBalance = Math.max(0.0, Math.min(1.0, tileStore.zoomBalance));
-        const sizeScaleCss = pointSizeScale * Math.pow(2.0, logZoom * zoomBalance);
+        const unscaledSizeScaleCss = rawPointSizeScale * Math.pow(2.0, logZoom * zoomBalance);
         const smoothT = isOptical
             ? Math.max(0.0, Math.min(1.0, (logZoom - 5.20) / 3.80))
             : Math.max(0.0, Math.min(1.0, (logZoom - 2.5) / 6.0));
@@ -893,17 +849,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const maxBaseCss = isOptical ? 6.0 : 6.5;
         const baseMaxDiamCss =
             (minBaseCss + (maxBaseCss - minBaseCss) * smoothReveal) *
-            Math.max(1.0, pointSizeScale);
+            Math.max(1.0, rawPointSizeScale);
         const discRequestedMaxCss = isDiscShape
-            ? sizeScaleCss * Math.max(cfg.size.range[0], cfg.size.range[1])
+            ? unscaledSizeScaleCss * Math.max(cfg.size.range[0], cfg.size.range[1])
             : 0.0;
-        const maxDiamCss = isDiscShape
+        const unscaledMaxDiamCss = isDiscShape
             ? Math.min(20.0, Math.max(baseMaxDiamCss, discRequestedMaxCss))
             : baseMaxDiamCss;
-        const baseHalfWindowCssPx = isDiscShape
-            ? halfWindowCssPx
-            : Math.max(halfWindowCssPx, 0.5 * baseMaxDiamCss + 1.5);
-        const cullWindowCssPx = Math.max(baseHalfWindowCssPx, 0.5 * maxDiamCss + 1.5);
         const bCutoff = tileStore.opticalIntensityCutoff;
         const dummy = this.dummyStorageBuffer;
         const limitSlots = Math.min(this.maxSlots, tileStore.maxSlots);
@@ -923,6 +875,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             xOrExtra1Field,
             yOrExtra2Field,
         ]);
+        const discScale = isDiscShape
+            ? tileStore.resolveDiscScaleFactor({
+                  camera,
+                  screenWidth,
+                  screenHeight,
+                  dpr,
+                  logZoom,
+                  filterResources: this.filterResources,
+                  projCtx: resolvedProjCtx,
+              })
+            : 1.0;
+        const sizeScaleCss = unscaledSizeScaleCss * discScale;
+        const maxDiamCss = unscaledMaxDiamCss * discScale;
+        const baseHalfWindowCssPx = isDiscShape
+            ? halfWindowCssPx
+            : Math.max(halfWindowCssPx, 0.5 * baseMaxDiamCss + 1.5);
+        const cullWindowCssPx = Math.max(baseHalfWindowCssPx, 0.5 * maxDiamCss + 1.5);
         const globalFilterBuf = this.filterResources.globalFilterBuffer!;
         const activeUserMaskBuf = this.filterResources.getActiveUserMaskBuffer()!;
         const activeEgoMaskBuf = this.filterResources.getActiveEgoMaskBuffer()!;
@@ -974,7 +943,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 const xyBuf = slotObj.buffers.get('xy_u16');
                 if (!xyBuf) continue;
 
-                const rtcX = this.computeRtcAxis(
+                const rtcX = computeRtcAxis(
                     xAxis,
                     slotObj.tileOffsetX,
                     slotObj.tileOffsetY,
@@ -982,7 +951,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     false,
                     camLeft
                 );
-                const rtcY = this.computeRtcAxis(
+                const rtcY = computeRtcAxis(
                     yAxis,
                     slotObj.tileOffsetX,
                     slotObj.tileOffsetY,
@@ -1122,7 +1091,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 this.uniformF32[base + 51] = prevCfg.y.range[1];
 
                 if (isTransitioning) {
-                    const prevRtcX = this.computeRtcAxis(
+                    const prevRtcX = computeRtcAxis(
                         prevCfg.x,
                         slotObj.tileOffsetX,
                         slotObj.tileOffsetY,
@@ -1130,7 +1099,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         false,
                         camLeft
                     );
-                    const prevRtcY = this.computeRtcAxis(
+                    const prevRtcY = computeRtcAxis(
                         prevCfg.y,
                         slotObj.tileOffsetX,
                         slotObj.tileOffsetY,
