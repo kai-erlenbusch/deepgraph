@@ -97,6 +97,15 @@ def _(dg, gaia_archive, mo, power_pref, transport_pref):
             x="x_hammer",
             y="y_hammer",
             row_id="row_id",
+            keep_columns=[
+                "phot_g_mean_mag",
+                "bp_rp",
+                "parallax",
+                "pmra",
+                "pmdec",
+                "radial_velocity",
+                "teff_gspphot",
+            ],
             encoding={
                 "pipeline": "optical",
                 "color": {

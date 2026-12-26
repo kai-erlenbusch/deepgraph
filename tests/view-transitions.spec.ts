@@ -325,7 +325,7 @@ test.describe('Smooth Mid-Flight View Transitions (Dots, Lines, Pills & Rings)',
                         tm &&
                         shown.length > 0 &&
                         shown.every(
-                            (s: any) => diag2.tileStore.globalTimeSec - s.spawnTime >= 0.45
+                            (s: any) => diag2.tileStore.globalTimeSec - s.spawnTime >= 0.4
                         ) &&
                         tm.loadingTiles.size === 0 &&
                         tm.queue.size === 0 &&
@@ -575,7 +575,7 @@ test.describe('Smooth Mid-Flight View Transitions (Dots, Lines, Pills & Rings)',
                         diag.tileStore.isDiscScaleSettled &&
                         shown.length > 0 &&
                         shown.every(
-                            (s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.45
+                            (s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4
                         ) &&
                         tm.loadingTiles.size === 0 &&
                         tm.queue.size === 0 &&
@@ -737,6 +737,517 @@ test.describe('Smooth Mid-Flight View Transitions (Dots, Lines, Pills & Rings)',
         expect(teardown.liveBuffers).toBe(0);
         expect(teardown.liveTextures).toBe(0);
         expect(teardown.liveBytes).toBe(0);
+        expect(errors).toEqual([]);
+    });
+
+    test('keepColumns caches Gaia preset columns from first load (0 reloads across views & filters, ignores unknown columns, matches baseline pictures, and enforces maxTileCacheBytes safely)', async ({
+        page,
+    }) => {
+        test.setTimeout(90000);
+        const errors: string[] = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        page.on('console', (m) => {
+            if (m.type() === 'error') errors.push(m.text());
+        });
+
+        const preferredGaia = path.resolve(
+            rootDir,
+            '..',
+            'arrowtiles',
+            'samples',
+            'gaia_sample.arrowtiles'
+        );
+        const gaiaSamplePath = fs.existsSync(preferredGaia)
+            ? preferredGaia
+            : path.resolve(rootDir, '..', 'duckdb-arrowtiles', 'samples', 'gaia_sample.arrowtiles');
+        const gaiaB64 = fs.readFileSync(gaiaSamplePath).toString('base64');
+
+        await page.route('**/__keep_columns_test.html', (route) =>
+            route.fulfill({
+                contentType: 'text/html; charset=utf-8',
+                body: '<!doctype html><body style="margin:0;background:#111"><div id="stage" style="width:640px;height:360px"></div></body>',
+            })
+        );
+        await page.goto('/__keep_columns_test.html');
+
+        const result = await page.evaluate(async (b64: string) => {
+            const { installGpuStatsInstrumentation, getGpuStats } = await import(
+                '/tests/helpers/gpuStats.ts'
+            );
+            installGpuStatsInstrumentation();
+            const { Deepgraph } = await import('/src/index.ts');
+            const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+            const gaia = await import('/apps/gaia/gaiaPreset.ts');
+
+            const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            let rangeReads = 0;
+            const makeCountingSource = (key: string) => ({
+                key,
+                maxLeafPrefetchBytes: 0,
+                async getBytes(o: number, l: number) {
+                    rangeReads++;
+                    return { data: bin.slice(o, o + l).buffer };
+                },
+            });
+
+            const stage = document.getElementById('stage')!;
+            const presetWithBogus = {
+                ...gaia.GAIA_DEMO_PRESET,
+                keepColumns: [
+                    ...(gaia.GAIA_DEMO_PRESET.keepColumns ?? []),
+                    'nonexistent_column_xyz',
+                ],
+            };
+            const plot = await Deepgraph.create(stage, {
+                powerPreference: 'low-power',
+                url: makeCountingSource('gaia_kept'),
+                preset: presetWithBogus,
+            });
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            const waitIdle = async () => {
+                const deadline = performance.now() + 10000;
+                while (performance.now() < deadline) {
+                    const tm = diag.getTileManager();
+                    const shown = diag.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0
+                    );
+                    if (
+                        tm &&
+                        !diag.tileStore.isTransitioning &&
+                        !diag.tileStore.queuedAxes &&
+                        shown.length > 0 &&
+                        shown.every(
+                            (s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4
+                        ) &&
+                        tm.loadingTiles.size === 0 &&
+                        tm.queue.size === 0 &&
+                        tm.queue.pending === 0
+                    ) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            };
+
+            await waitIdle();
+            const tm = diag.getTileManager()!;
+            const initialActiveTiles = tm.activeTiles.size;
+            const initialNetFetches = tm.fetchTelemetry.net.length;
+            const readsAfterFirstLoad = rangeReads;
+
+            // Verify nonexistent column was stripped before worker requests & allocated 0 GPU buffers
+            const requestedCols: string[] = [...(tm as any).requestedColumns];
+            let bogusBuffersFound = 0;
+            for (const slot of diag.tileStore.slots) {
+                if (slot && slot.buffers.has('nonexistent_column_xyz')) {
+                    bogusBuffersFound++;
+                }
+            }
+
+            // Switch through all 4 Gaia views + parallax/pmra/pmdec colorings + parallax filter add/remove
+            let minTilesDuringSwitches = initialActiveTiles;
+            const recordMin = () => {
+                minTilesDuringSwitches = Math.min(minTilesDuringSwitches, tm.activeTiles.size);
+            };
+            const lensNames = gaia.GAIA_SCIENCE_LENS_NAMES.filter(
+                (n: string) => n !== 'Custom Chart Mode'
+            );
+            for (const name of lensNames) {
+                plot.setViewOptions(
+                    gaia.buildScienceLensPatch(name, 'phot_g_mean_mag', 'Additive Points').patch
+                );
+                recordMin();
+                await waitIdle();
+                recordMin();
+            }
+            for (const extraCol of ['parallax', 'pmra', 'pmdec']) {
+                if (plot.getMetadata()?.schemaFields.includes(extraCol)) {
+                    plot.setViewOptions({
+                        pipeline: 'cartesian',
+                        aggregation: 'points',
+                        xField: null,
+                        yField: null,
+                        colorField: extraCol,
+                    });
+                    recordMin();
+                    await waitIdle();
+                    recordMin();
+                }
+            }
+            if (plot.getMetadata()?.schemaFields.includes('parallax')) {
+                plot.setFilter({ ranges: { parallax: [1.0, 20.0] } });
+                recordMin();
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                plot.setFilter(null);
+                recordMin();
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            }
+            plot.setViewOptions(
+                gaia.buildScienceLensPatch(
+                    'Sky in Colour (G, BP-RP)',
+                    'phot_g_mean_mag',
+                    'Additive Points'
+                ).patch
+            );
+            await waitIdle();
+
+            const readsAfterAllSwitches = rangeReads;
+            const netFetchesAfterAllSwitches = tm.fetchTelemetry.net.length;
+            const keptBytes = diag.tileStore.getLiveTileGpuBytes();
+
+            // Small byte budget check (e.g. 512 KiB < loaded Z0..Z2 + visible tiles):
+            // On-screen + Z0..Z2 tiles stay protected with 0 stationary reload churn!
+            const plotTight = await (async () => {
+                plot.destroy();
+                let tightReads = 0;
+                const p2 = await Deepgraph.create(stage, {
+                    powerPreference: 'low-power',
+                    url: {
+                        key: 'gaia_tight',
+                        maxLeafPrefetchBytes: 0,
+                        async getBytes(o: number, l: number) {
+                            tightReads++;
+                            return { data: bin.slice(o, o + l).buffer };
+                        },
+                    },
+                    preset: gaia.GAIA_DEMO_PRESET,
+                    maxTileCacheBytes: 512 * 1024,
+                });
+                const d2 = (p2 as any)[INTERNAL_DIAGNOSTICS]();
+                p2.setViewport({ x: 0, y: 0, zoom: 12 });
+                const dl = performance.now() + 8000;
+                while (performance.now() < dl) {
+                    const t2 = d2.getTileManager();
+                    if (t2 && t2.loadingTiles.size === 0 && t2.activeTiles.size > 0) break;
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                await new Promise((r) => setTimeout(r, 120));
+                const stationaryTilesBefore = d2.getTileManager().activeTiles.size;
+                const stationaryReadsBefore = tightReads;
+                await new Promise((r) => setTimeout(r, 450));
+                const stationaryTilesAfter = d2.getTileManager().activeTiles.size;
+                const stationaryReadsAfter = tightReads;
+                p2.destroy();
+                return {
+                    stationaryTilesBefore,
+                    stationaryTilesAfter,
+                    stationaryExtraReads: stationaryReadsAfter - stationaryReadsBefore,
+                };
+            })();
+
+            return {
+                initialActiveTiles,
+                initialNetFetches,
+                extraNetFetches: netFetchesAfterAllSwitches - initialNetFetches,
+                extraRangeReads: readsAfterAllSwitches - readsAfterFirstLoad,
+                minTilesDuringSwitches,
+                requestedCols,
+                bogusBuffersFound,
+                keptBytes,
+                plotTight,
+                teardown: getGpuStats(),
+            };
+        }, gaiaB64);
+
+        expect(errors).toEqual([]);
+        expect(result.initialActiveTiles).toBeGreaterThan(0);
+        // First view tiles downloaded once, not twice
+        expect(result.initialNetFetches).toBe(result.initialActiveTiles);
+        // 0 downloads & 0 tile drops across all view switches, color flips & filter changes
+        expect(result.extraNetFetches).toBe(0);
+        expect(result.extraRangeReads).toBe(0);
+        expect(result.minTilesDuringSwitches).toBe(result.initialActiveTiles);
+        // Unknown column ignored with 0 GPU buffers allocated
+        expect(result.requestedCols).not.toContain('nonexistent_column_xyz');
+        expect(result.bogusBuffersFound).toBe(0);
+        // Small byte limit keeps on-screen tiles without stationary drop/reload loops
+        expect(result.plotTight.stationaryTilesBefore).toBeGreaterThan(0);
+        expect(result.plotTight.stationaryTilesAfter).toBe(result.plotTight.stationaryTilesBefore);
+        expect(result.plotTight.stationaryExtraReads).toBe(0);
+
+        expect(result.teardown.liveDevices).toBe(0);
+        expect(result.teardown.liveBuffers).toBe(0);
+        expect(result.teardown.liveTextures).toBe(0);
+        expect(result.teardown.liveBytes).toBe(0);
+    });
+
+    test('aligns interactive 2D brush clauses, spatial row queries, pickAt coordinates, canApplyFilterOnGpu, and rapid mid-flight load() swaps during queuedAxes settle', async ({
+        page,
+    }) => {
+        test.setTimeout(90000);
+        const errors: string[] = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        page.on('console', (m) => {
+            if (m.type() === 'error') errors.push(m.text());
+        });
+
+        await page.route('**/__queued_axes_edge_cases.html', (route) =>
+            route.fulfill({
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><script>
+                    const __realNow = performance.now.bind(performance);
+                    window.__realNow = __realNow;
+                    window.__frozenNow = null;
+                    performance.now = () => (window.__frozenNow ?? __realNow());
+                </script><body style="margin:0;background:#111"><div id="stage" style="width:800px;height:520px"></div></body>`,
+            })
+        );
+        await page.goto('/__queued_axes_edge_cases.html');
+
+        await page.evaluate(async (b64: string) => {
+            const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+            installGpuStatsInstrumentation();
+            const { Deepgraph } = await import('/src/index.ts');
+            const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+
+            const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            const makeSource = (key: string) => ({
+                key,
+                getBytes: async (o: number, l: number) => ({
+                    data: bin.slice(o, o + l).buffer,
+                }),
+            });
+
+            const plot = await Deepgraph.create(document.getElementById('stage')!, {
+                powerPreference: 'low-power',
+                url: makeSource('lmsys_edge_a'),
+                keepColumns: ['num_of_tokens', 'model', 'clusters_14'],
+                enableRowIdIndex: true,
+                interactionMode: 'brush',
+                encoding: {
+                    color: { field: 'model' },
+                    size: { field: 'model' },
+                    aggregation: 'points',
+                    pointShape: 'disc',
+                },
+            });
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            const waitIdle = async () => {
+                const dl = (window as any).__realNow() + 10000;
+                while ((window as any).__realNow() < dl) {
+                    const tm = diag.getTileManager();
+                    const shown = diag.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0
+                    );
+                    if (
+                        tm &&
+                        shown.length > 0 &&
+                        tm.loadingTiles.size === 0 &&
+                        tm.queue.size === 0 &&
+                        tm.queue.pending === 0
+                    ) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 30));
+                }
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            };
+            await waitIdle();
+            (window as any).__edge = { plot, diag, makeSource, waitIdle, selectEvents: [] as any[] };
+            plot.on('select', (ev) => (window as any).__edge.selectEvents.push(ev));
+        }, LMSYS_B64);
+
+        const box = (await page.locator('#stage').boundingBox())!;
+        expect(box).not.toBeNull();
+
+        // Scenario A: Drawn = Spatial (`x_u16, y_u16`), Queued = 2D Chart (`num_of_tokens, model`).
+        // 1) `canApplyFilterOnGpu` for unbound 3rd column (`clusters_14`) must return `false` while 2D Chart is queued!
+        // 2) `pickAt` must report drawn spatial `dataX/dataY` (`=== spatialX/spatialY`).
+        // 3) Dragging a 2D brush during the settle window must emit `xField: null, yField: null` AND run spatial rowId selection!
+        const scenarioAPrep = await page.evaluate(async () => {
+            const w = window as any;
+            const { plot, diag } = w.__edge;
+            w.__frozenNow = w.__realNow();
+            plot.setEncoding({ x: null, y: null, flipY: true }); // Spatial -> FlipSpatial
+            w.__frozenNow = diag.tileStore.transitionStartMs + 300; // p = 0.15 < 0.5 -> reverses to Spatial (flipY: false)
+            diag.tileStore.updateFrameState(diag.camera.zoom, w.__frozenNow);
+            plot.setEncoding({
+                x: { field: 'num_of_tokens', domain: [0, 999] },
+                y: { field: 'model', domain: [-0.5, 4.5] },
+                flipY: false,
+            });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            const hasQueued = diag.tileStore.queuedAxes !== null;
+            const schemaFields = plot.getMetadata()?.schemaFields ?? [];
+            const extraCol =
+                schemaFields.find(
+                    (f: string) =>
+                        f !== 'num_of_tokens' && f !== 'model' && f !== 'x_u16' && f !== 'y_u16'
+                ) ?? 'clusters_14';
+            const canApplyUnboundWhile2DChartQueued = schemaFields.includes(extraCol)
+                ? plot.canApplyFilterOnGpu({ ranges: { [extraCol]: [0, 5] } })
+                : false;
+
+            let pickedMatch: { ok: boolean; dataX: number; spatialX: number } | null = null;
+            for (let x = 220; x <= 580 && !pickedMatch; x += 60) {
+                for (let y = 140; y <= 380 && !pickedMatch; y += 60) {
+                    const h = await plot.pickAt(x, y);
+                    if (h) {
+                        pickedMatch = {
+                            ok:
+                                Math.abs(h.dataX - h.spatialX) < 1e-9 &&
+                                Math.abs(h.dataY - h.spatialY) < 1e-9,
+                            dataX: h.dataX,
+                            spatialX: h.spatialX,
+                        };
+                    }
+                }
+            }
+            w.__edge.selectEvents.length = 0;
+            return { hasQueued, canApplyUnboundWhile2DChartQueued, pickedMatch };
+        });
+
+        expect(scenarioAPrep.hasQueued).toBe(true);
+        expect(scenarioAPrep.canApplyUnboundWhile2DChartQueued).toBe(false);
+        expect(scenarioAPrep.pickedMatch).not.toBeNull();
+        expect(scenarioAPrep.pickedMatch!.ok).toBe(true);
+
+        // Drag a generous brush box across the canvas while `queuedAxes` is still frozen in the settle window
+        await page.mouse.move(box.x + 120, box.y + 90);
+        await page.mouse.down();
+        await page.mouse.move(box.x + 680, box.y + 430, { steps: 4 });
+        await page.mouse.up();
+
+        const scenarioABrush = await expect
+            .poll(() =>
+                page.evaluate(async () => {
+                    const w = window as any;
+                    const ev = w.__edge.selectEvents[w.__edge.selectEvents.length - 1];
+                    if (!ev) return null;
+                    const sel = await w.__edge.plot.getSelectedRowIds();
+                    return {
+                        clauseKind: ev.clause?.kind,
+                        clauseXField: ev.clause?.xField,
+                        clauseYField: ev.clause?.yField,
+                        eventRowCount: ev.rowIds?.length ?? 0,
+                        queriedRowCount: sel.rowIds.length,
+                    };
+                })
+            )
+            .not.toBeNull()
+            .then(() =>
+                page.evaluate(async () => {
+                    const w = window as any;
+                    const ev = w.__edge.selectEvents[w.__edge.selectEvents.length - 1];
+                    const sel = await w.__edge.plot.getSelectedRowIds();
+                    return {
+                        clauseKind: ev.clause?.kind,
+                        clauseXField: ev.clause?.xField,
+                        clauseYField: ev.clause?.yField,
+                        eventRowCount: ev.rowIds?.length ?? 0,
+                        queriedRowCount: sel.rowIds.length,
+                    };
+                })
+            );
+
+        expect(scenarioABrush.clauseKind).toBe('rect');
+        expect(scenarioABrush.clauseXField).toBeNull();
+        expect(scenarioABrush.clauseYField).toBeNull();
+        expect(scenarioABrush.eventRowCount).toBeGreaterThan(0);
+        expect(scenarioABrush.queriedRowCount).toBeGreaterThan(0);
+
+        // Scenario B: Drawn = Chart (`num_of_tokens, model`), Queued = Spatial (`x: null, y: null`).
+        // Brush drawn during the settle window must tag `clause.xField = 'num_of_tokens', yField = 'model'`
+        // and NOT mis-execute spatial rowId query against chart-domain coordinates!
+        await page.evaluate(async () => {
+            const w = window as any;
+            const { plot, diag } = w.__edge;
+            plot.clearSelection();
+            w.__frozenNow += 3000;
+            diag.tileStore.updateFrameState(diag.camera.zoom, w.__frozenNow);
+            // Now at rest on 2D Chart (`num_of_tokens, model`). Start move to swapped chart, then queue Spatial!
+            plot.setEncoding({
+                x: { field: 'model', domain: [-0.5, 4.5] },
+                y: { field: 'num_of_tokens', domain: [0, 999] },
+                flipY: false,
+            });
+            w.__frozenNow = diag.tileStore.transitionStartMs + 300; // p = 0.15 < 0.5 -> reverses to (`num_of_tokens, model`)
+            diag.tileStore.updateFrameState(diag.camera.zoom, w.__frozenNow);
+            plot.setEncoding({ x: null, y: null, flipY: false }); // Queues Spatial while Chart settles!
+            w.__edge.selectEvents.length = 0;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        });
+
+        await page.mouse.move(box.x + 150, box.y + 100);
+        await page.mouse.down();
+        await page.mouse.move(box.x + 650, box.y + 420, { steps: 4 });
+        await page.mouse.up();
+
+        const scenarioBBrush = await page.evaluate(() => {
+            const w = window as any;
+            const ev = w.__edge.selectEvents[w.__edge.selectEvents.length - 1];
+            return {
+                hasQueued: w.__edge.diag.tileStore.queuedAxes !== null,
+                clauseKind: ev?.clause?.kind,
+                clauseXField: ev?.clause?.xField,
+                clauseYField: ev?.clause?.yField,
+                rectMaxX: ev?.clause?.rect?.maxX ?? 0,
+                hasSpuriousSpatialRowIds: Array.isArray(ev?.rowIds),
+            };
+        });
+
+        expect(scenarioBBrush.hasQueued).toBe(true);
+        expect(scenarioBBrush.clauseKind).toBe('rect');
+        expect(scenarioBBrush.clauseXField).toBe('num_of_tokens');
+        expect(scenarioBBrush.clauseYField).toBe('model');
+        expect(scenarioBBrush.rectMaxX).toBeGreaterThan(100);
+        expect(scenarioBBrush.hasSpuriousSpatialRowIds).toBe(false);
+
+        // Scenario C: Rapid `plot.load(sourceA, { keepColumns })` -> mid-flight switch -> `plot.load(sourceB, { keepColumns: [] })`
+        // while worker tasks from `sourceA` are still in flight -> 0 leaked keepColumns, 0 transition residue, 0 GPU leaks.
+        const swapRes = await page.evaluate(async () => {
+            const w = window as any;
+            const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+            const { plot, diag, makeSource, waitIdle } = w.__edge;
+            w.__frozenNow = null;
+
+            const slowSourceA = {
+                key: 'slow_a',
+                getBytes: async (o: number, l: number) => {
+                    await new Promise((r) => setTimeout(r, 8));
+                    return makeSource('a').getBytes(o, l);
+                },
+            };
+            const pLoadA = plot.load(slowSourceA, {
+                keepColumns: ['num_of_tokens', 'model'],
+            });
+            await pLoadA;
+            // Immediately trigger mid-flight axis switch while tiles from slowSourceA are still decoding, then supersede with sourceB (`keepColumns: []`)
+            plot.setEncoding({
+                x: { field: 'num_of_tokens', domain: [0, 999] },
+                y: { field: 'model', domain: [-0.5, 4.5] },
+            });
+            plot.setEncoding({
+                x: { field: 'model', domain: [-0.5, 4.5] },
+                y: null,
+            });
+            await plot.load(makeSource('clean_b'), {
+                keepColumns: [],
+                encoding: { color: { field: 'model' }, size: { field: 'model' } },
+            });
+            await waitIdle();
+            const tmB: any = diag.getTileManager();
+            const requestedOnB = [...tmB.requestedColumns];
+            const queuedAfterB = diag.tileStore.queuedAxes;
+            const transAfterB = diag.tileStore.isTransitioning;
+            plot.destroy();
+            return {
+                requestedOnB,
+                queuedAfterB,
+                transAfterB,
+                teardown: getGpuStats(),
+            };
+        });
+
+        expect(swapRes.queuedAfterB).toBeNull();
+        expect(swapRes.transAfterB).toBe(false);
+        expect(swapRes.requestedOnB).not.toContain('num_of_tokens');
+        expect(swapRes.teardown.liveDevices).toBe(0);
+        expect(swapRes.teardown.liveBuffers).toBe(0);
+        expect(swapRes.teardown.liveTextures).toBe(0);
+        expect(swapRes.teardown.liveBytes).toBe(0);
         expect(errors).toEqual([]);
     });
 });

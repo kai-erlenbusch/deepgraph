@@ -769,6 +769,7 @@ def _(
         y="y",
         row_id="row_id",
         columns=["community", "degree", "collab_strength", "x_atlas", "y_atlas"],
+        keep_columns=["community", "degree", "collab_strength", "x_atlas", "y_atlas"],
         categorical_columns=["community"],
         sort_col="neg_degree",
         max_capacity=25_000,

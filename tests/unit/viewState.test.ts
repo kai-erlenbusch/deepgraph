@@ -550,4 +550,119 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             }
         }
     });
+
+    it('enforces keepColumns in TileGpuStore and maxTileCacheBytes LRU eviction in PMTilesClient while protecting on-screen and Z0..Z2 tiles', async () => {
+        const prevUsage = (globalThis as any).GPUBufferUsage;
+        if (!prevUsage) {
+            (globalThis as any).GPUBufferUsage = { STORAGE: 128, COPY_DST: 8, COPY_SRC: 4 };
+        }
+        const prevWorker = (globalThis as any).Worker;
+        (globalThis as any).Worker = class MockWorker {
+            public onmessage: ((e: any) => void) | null = null;
+            postMessage() {}
+            terminate() {}
+        };
+        try {
+            const { TileGpuStore } = await import('../../src/core/TileGpuStore.ts');
+            const {
+                PMTilesClient,
+                DEFAULT_MAX_TILE_CACHE_BYTES,
+                normalizeMaxTileCacheBytes,
+            } = await import('../../src/PMTilesClient.ts');
+
+            assert.equal(DEFAULT_MAX_TILE_CACHE_BYTES, 512 * 1024 * 1024);
+            assert.equal(normalizeMaxTileCacheBytes(undefined), 512 * 1024 * 1024);
+            assert.equal(normalizeMaxTileCacheBytes(null), Infinity);
+            assert.equal(normalizeMaxTileCacheBytes(0), Infinity);
+            assert.equal(normalizeMaxTileCacheBytes(-50), Infinity);
+            assert.equal(normalizeMaxTileCacheBytes(100 * 1024 * 1024), 100 * 1024 * 1024);
+
+            const fakeDevice: any = {
+                createBuffer: ({ size }: { size: number }) => ({ size, destroy() {} }),
+                queue: { writeBuffer() {} },
+            };
+            const store = new TileGpuStore(fakeDevice, { minX: -1, maxX: 1, minY: -1, maxY: 1 }, 8);
+            store.setKeepColumns(['parallax', 'pmra', 'pmdec']);
+            const cols = store.getActiveColumns();
+            assert.ok(cols.includes('parallax'));
+            assert.ok(cols.includes('pmra'));
+            assert.ok(cols.includes('pmdec'));
+
+            // Dataset swap (`clearDictionaries`) resets kept columns cleanly
+            store.clearDictionaries();
+            const colsAfterClear = store.getActiveColumns();
+            assert.equal(colsAfterClear.includes('parallax'), false);
+            store.dispose();
+
+            // PMTilesClient byte-budget eviction test
+            const perTileBytes = new Map<string, number>([
+                ['0/0/0', 30], // Z0 foundation (protected)
+                ['2/1/1', 30], // Z2 foundation (protected)
+                ['4/2/2', 40], // Z4 on-screen (protected)
+                ['4/0/0', 25], // Z4 off-screen oldest (t=100) -> evicted 1st
+                ['4/0/1', 25], // Z4 off-screen middle (t=200) -> evicted 2nd
+                ['4/0/2', 25], // Z4 off-screen newest (t=300) -> kept once <= 125 B
+            ]);
+            let liveBytes = Array.from(perTileBytes.values()).reduce((a, b) => a + b, 0); // 175 B
+            const unloaded: string[] = [];
+
+            const client = new PMTilesClient(
+                { key: 'mock', getBytes: async () => ({ data: new ArrayBuffer(0) }) },
+                [],
+                { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                250,
+                null,
+                14,
+                125, // 125-byte GPU budget (well below 250-tile count limit)
+                () => liveBytes
+            );
+            client.onTileUnloaded = (k) => {
+                unloaded.push(k);
+                liveBytes -= perTileBytes.get(k) ?? 0;
+            };
+            const cAny = client as any;
+            const timestamps: Record<string, number> = {
+                '0/0/0': 10,
+                '2/1/1': 20,
+                '4/2/2': 400,
+                '4/0/0': 100,
+                '4/0/1': 200,
+                '4/0/2': 300,
+            };
+            for (const [k, ts] of Object.entries(timestamps)) {
+                cAny.activeTiles.set(k, { key: k, columns: {}, numRows: 10, uploadedToGpu: true });
+                cAny.lastSeenTimestamp.set(k, ts);
+            }
+            cAny.currentlyVisibleIds = new Set(['0/0/0', '4/2/2']);
+
+            const evictedCount = client.enforceCacheLimits();
+            assert.equal(evictedCount, 2);
+            assert.deepEqual(unloaded, ['4/0/0', '4/0/1']);
+            assert.equal(liveBytes, 125);
+            assert.equal(cAny.activeTiles.has('4/0/2'), true);
+
+            // Setting an even tighter cap (50 B) where protected tiles alone (`0/0/0` + `2/1/1` + `4/2/2` = 100 B)
+            // exceed the cap evicts only the last off-screen Z4 tile (`4/0/2`) and terminates without dropping protected tiles!
+            cAny.maxCacheBytes = 50;
+            const evictedTight = client.enforceCacheLimits();
+            assert.equal(evictedTight, 1);
+            assert.deepEqual(unloaded, ['4/0/0', '4/0/1', '4/0/2']);
+            assert.equal(liveBytes, 100);
+            assert.deepEqual(Array.from(cAny.activeTiles.keys()).sort(), ['0/0/0', '2/1/1', '4/2/2']);
+            assert.equal(client.enforceCacheLimits(), 0);
+
+            client.destroy();
+        } finally {
+            if (prevWorker === undefined) {
+                delete (globalThis as any).Worker;
+            } else {
+                (globalThis as any).Worker = prevWorker;
+            }
+            if (prevUsage === undefined) {
+                delete (globalThis as any).GPUBufferUsage;
+            } else {
+                (globalThis as any).GPUBufferUsage = prevUsage;
+            }
+        }
+    });
 });

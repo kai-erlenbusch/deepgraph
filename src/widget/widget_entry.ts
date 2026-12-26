@@ -719,6 +719,17 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
     const initLabels = (model.get('labels') as LabelSpec[] | undefined) || undefined;
     const initLabelStyle =
         (model.get('label_style') as LabelStyleOptions | undefined) || undefined;
+    const rawKeepCols = model.get('keep_columns');
+    const initKeepColumns = Array.isArray(rawKeepCols)
+        ? rawKeepCols.filter((c): c is string => typeof c === 'string' && c.length > 0)
+        : [];
+    const rawTileCacheBytes = model.get('max_tile_cache_bytes');
+    const maxTileCacheBytes: number | null | undefined =
+        rawTileCacheBytes === null
+            ? null
+            : typeof rawTileCacheBytes === 'number' && Number.isFinite(rawTileCacheBytes)
+              ? rawTileCacheBytes
+              : undefined;
     const powerPref: 'high-performance' | 'low-power' =
         model.get('power_preference') === 'low-power' ? 'low-power' : 'high-performance';
 
@@ -732,6 +743,8 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
         plot = await Deepgraph.create(stage, {
             ...(initialSource ? { url: initialSource } : {}),
             powerPreference: powerPref,
+            ...(maxTileCacheBytes !== undefined ? { maxTileCacheBytes } : {}),
+            ...(initKeepColumns.length > 0 ? { keepColumns: initKeepColumns } : {}),
             enableRowIdIndex: maxSelectedRowIds > 0,
             maxSelectedRowIds,
             interactionMode: initMode,
@@ -1003,7 +1016,14 @@ export async function render({ model, el }: RenderContext): Promise<() => void> 
             if (disposed || !plot || !source || mySeq !== archiveChangeSeq) return;
             rootWrap.dataset.dgTransport = transport;
             const enc = (model.get('encoding') as DeepgraphEncoding | undefined) || undefined;
-            await plot.load(source, enc && Object.keys(enc).length > 0 ? { encoding: enc } : {});
+            const curKeepRaw = model.get('keep_columns');
+            const curKeep = Array.isArray(curKeepRaw)
+                ? curKeepRaw.filter((c): c is string => typeof c === 'string' && c.length > 0)
+                : [];
+            await plot.load(source, {
+                ...(enc && Object.keys(enc).length > 0 ? { encoding: enc } : {}),
+                keepColumns: curKeep,
+            });
             if (disposed || !plot || mySeq !== archiveChangeSeq) return;
             const vo = model.get('view_options') as ViewOptionsPatch | undefined;
             if (vo && Object.keys(vo).length > 0) {

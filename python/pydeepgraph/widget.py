@@ -834,6 +834,10 @@ class DeepgraphWidget(anywidget.AnyWidget):
     y_column = traitlets.Unicode("y")
     row_id_column = traitlets.Unicode("row_id")
     max_selected_row_ids = traitlets.Int(10_000).tag(sync=True)
+    keep_columns = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
+    max_tile_cache_bytes = traitlets.Int(
+        allow_none=True, default_value=512 * 1024 * 1024
+    ).tag(sync=True)
 
     encoding = traitlets.Dict(default_value={}).tag(sync=True)
     view_options = traitlets.Dict(default_value={}).tag(sync=True)
@@ -873,6 +877,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
         size: str | dict[str, Any] | None = None,
         row_id: str = "row_id",
         columns: list[str] | None = None,
+        keep_columns: list[str] | tuple[str, ...] | None = None,
+        max_tile_cache_bytes: Any = _UNSET,
         categorical_columns: list[str] | None = None,
         sort_col: str | None = None,
         max_capacity: int = 25_000,
@@ -974,6 +980,17 @@ class DeepgraphWidget(anywidget.AnyWidget):
         if background_color is not None and "backgroundColor" not in merged_enc:
             merged_enc["backgroundColor"] = background_color
 
+        norm_keep_cols = (
+            [str(c) for c in keep_columns if isinstance(c, str) and len(c) > 0]
+            if keep_columns is not None
+            else []
+        )
+        tile_cache_bytes_kw: dict[str, Any] = {}
+        if max_tile_cache_bytes is not _UNSET:
+            tile_cache_bytes_kw["max_tile_cache_bytes"] = (
+                None if max_tile_cache_bytes is None else int(max_tile_cache_bytes)
+            )
+
         super().__init__(
             width=width,
             height=height,
@@ -992,6 +1009,8 @@ class DeepgraphWidget(anywidget.AnyWidget):
             label_style=dict(label_style or {}),
             resolve_edges_on_hover=resolve_edges_on_hover,
             max_selected_row_ids=max(0, int(max_selected_row_ids)),
+            keep_columns=norm_keep_cols,
+            **tile_cache_bytes_kw,
             **kwargs,
         )
 

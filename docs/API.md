@@ -87,6 +87,10 @@ interface DeepgraphOptions {
   detailOffset?: number;
   /** Maximum decoded tiles retained in the client LRU cache (default: `250`, clamped to `>= 32`). */
   maxTileCache?: number;
+  /** Maximum live tile-slot GPU buffer bytes retained in VRAM (default: `512 * 1024 * 1024` = `512 MiB`; whichever of `maxTileCache` or `maxTileCacheBytes` is reached first evicts oldest off-screen `Z >= 3` tiles while always protecting on-screen and `Z = 0..2` foundation tiles; `null` disables the byte cap). */
+  maxTileCacheBytes?: number | null;
+  /** Optional payload columns to decode and retain in GPU tile buffers across view switches (merged with `preset.keepColumns` and filtered against archive `schemaFields`). */
+  keepColumns?: ReadonlyArray<string>;
   /** WebGPU adapter power preference (`'high-performance'` default, or `'low-power'` to prefer integrated GPUs). */
   powerPreference?: 'high-performance' | 'low-power';
   /** Initial canvas left-drag mode (`'pan'` default, `'brush'` 2D box/spotlight lens, or `'lasso'` freehand polygon). */
@@ -346,6 +350,15 @@ const skySurveyPreset: DeepgraphPreset = {
   name: 'sky-survey',
   fallbackRootBounds: { minX: -2.0, maxX: 2.0, minY: -1.0, maxY: 1.0 },
   renderPipeline: 'optical',
+  keepColumns: [
+    'phot_g_mean_mag',
+    'bp_rp',
+    'parallax',
+    'pmra',
+    'pmdec',
+    'radial_velocity',
+    'teff_gspphot',
+  ],
   defaultEncoding: {
     flipY: false,
     color: {
@@ -384,7 +397,7 @@ const skySurveyPreset: DeepgraphPreset = {
 | `npm run verify:types` | Runs external consumer `tsc --noEmit` under both `"moduleResolution": "bundler"` and `"moduleResolution": "nodenext"` (`allowImportingTsExtensions` disabled, `skipLibCheck: false`, `types: []`, testing `"."`, `"./standalone"`, and `"./mosaic"` without requiring `@uwdata/mosaic-*` installed) **plus** a real `vite build` consumer application. |
 | `npm run test:unit` | Runs fast Node.js (`node:test`) unit tests covering `@uwdata/flechette` worker IPC codecs (`Utf8View`, `Decimal128`, `Timestamp`, `Date32`, `Float16`, `Dictionary`, `BigInt > 2^53-1`, `1D RTO` `colOrigins`, Zstd bomb rejection), `ViewState`, Ramer–Douglas–Peucker lasso simplification, `32 KiB` `u32`/`u64` bitmask slicing, and `DeepgraphMosaicClient` Path A/Path B + division-free DuckDB SQL. |
 | `npm run build:demo` | Builds the standalone interactive `lil-gui` demo application into `dist-demo/` (`copyPublicDir: false`). |
-| `npm run test:e2e` | Runs the 9 fast Playwright WebGPU specs (`library-embed`, `phase8b-hdr-density`, `picking-layer`, `brush-mosaic`, `ego-edges`, `network-aesthetics`, `marimo-anywidget`, `idle-redraw`, `reference-images`) on Intel iGPU against `< 5 MiB` sample archives in sibling `../arrowtiles/samples/`. |
+| `npm run test:e2e` | Runs the 10 fast Playwright WebGPU specs (`library-embed`, `phase8b-hdr-density`, `picking-layer`, `brush-mosaic`, `ego-edges`, `network-aesthetics`, `view-transitions`, `marimo-anywidget`, `idle-redraw`, `reference-images`) on Intel iGPU against `< 5 MiB` sample archives in sibling `../arrowtiles/samples/`. |
 | `npm run test:e2e:heavy` | Runs the 5-gate VRAM & LRU lifecycle stress suite (`gpu-vram-lifecycle.spec.ts`) against local `public/gaia_full.arrowtiles` (or `DEEPGRAPH_GAIA_FILE`) and `../arrowtiles/samples/lmsys_d7_proportional_25k.arrowtiles`. |
 
 ### Bundled vs. Externalized Dependencies & Zero-Config Worker / WASM Loading

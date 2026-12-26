@@ -1769,5 +1769,16 @@ def test_set_labels_folds_flat_table_columns_and_syncs_focus_neighbors(tmp_path:
             w.set_ego_focus_mode("isolate")
             w.set_ego_focus_mode("arcs")
             assert observed_click_limits == [("isolate", 2048), ("arcs", 24)]
+
+        with plot(
+            sample,
+            keep_columns=["clusters_14", "num_of_tokens", "nonexistent_col"],
+            max_tile_cache_bytes=256 * 1024 * 1024,
+            transport="comm",
+        ) as w_kept:
+            assert w_kept.keep_columns == ["clusters_14", "num_of_tokens", "nonexistent_col"]
+            assert w_kept.max_tile_cache_bytes == 256 * 1024 * 1024
+            w_kept.keep_columns = []
+            assert w_kept.keep_columns == []
     finally:
         con.close()

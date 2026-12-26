@@ -30,6 +30,7 @@ export default defineConfig({
             '--disable-renderer-backgrounding',
             '--disable-backgrounding-occluded-windows',
             '--disable-features=CalculateNativeWinOcclusion',
+            '--window-position=-2400,-2400',
           ],
         },
       },

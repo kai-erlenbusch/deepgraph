@@ -399,6 +399,12 @@ export interface DeepgraphPreset {
     defaultEncoding?: DeepgraphEncoding;
     /** Regex matching discrete small-integer (`0..255`) columns to auto-register as categorical. */
     discreteCategoryPattern?: RegExp;
+    /**
+     * Optional payload columns to decode and retain in GPU tile buffers from the initial tile fetch
+     * (filtered against archive `schemaFields` so absent column names allocate `0` buffers), enabling
+     * instant `0`-download view switches and layout morphs.
+     */
+    keepColumns?: ReadonlyArray<string>;
 }
 
 export type DeepgraphPresetResolver = (
@@ -581,6 +587,14 @@ export interface DeepgraphOptions {
     detailOffset?: number;
     /** Maximum decoded tiles retained in the client LRU cache (default `250`, minimum `32`). */
     maxTileCache?: number;
+    /**
+     * Maximum live tile-slot GPU buffer bytes retained in VRAM (`512 * 1024 * 1024` = `512 MiB` default;
+     * whichever of `maxTileCache` or `maxTileCacheBytes` is reached first evicts oldest off-screen `Z >= 3`
+     * tiles while always protecting on-screen and `Z = 0..2` foundation tiles; `null` disables the byte cap).
+     */
+    maxTileCacheBytes?: number | null;
+    /** Optional payload columns to retain in GPU tile buffers across view switches (merged with `preset.keepColumns` and filtered against `schemaFields`). */
+    keepColumns?: ReadonlyArray<string>;
     /** Optional WebGPU adapter power preference (`'high-performance'` default, or `'low-power'` to prefer integrated GPUs). */
     powerPreference?: 'high-performance' | 'low-power';
     /** Initial pointer drag mode (`'pan'` default). */
@@ -630,6 +644,7 @@ export interface DeepgraphOptions {
 export interface LoadDatasetOptions {
     preset?: DeepgraphPresetInput;
     encoding?: DeepgraphEncoding;
+    keepColumns?: ReadonlyArray<string>;
 }
 
 /** Viewport state expressed in **data coordinates** (`dataBounds` when spatial, active axis `domain` on chart axes). */

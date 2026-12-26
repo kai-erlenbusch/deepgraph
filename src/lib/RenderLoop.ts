@@ -327,6 +327,7 @@ export class RenderLoop {
                     this.hasPendingUpdates = this.tileStore.updateVisibleTiles(
                         this.activeVisibleTiles
                     );
+                    session.enforceCacheLimits?.();
                     this.lastCamHash = camHash;
                     this.currentZDisplay = session.currentMaxZ;
                     session.cacheChanged = false;
@@ -444,6 +445,7 @@ export class RenderLoop {
                 this.hasPendingUpdates = this.tileStore.updateVisibleTiles(
                     this.activeVisibleTiles
                 );
+                this.getSession()?.enforceCacheLimits?.();
                 this.overlayDirty = true;
             }
         }, 16);

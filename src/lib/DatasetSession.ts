@@ -62,18 +62,21 @@ export class DatasetSession {
     public readonly embeddedView: EmbeddedViewConfig;
     public readonly preset?: DeepgraphPreset;
     public readonly colOrigins: Record<string, number>;
+    public readonly keepColumns: readonly string[];
 
     private constructor(
         tileClient: PMTilesClient,
         summary: DatasetMetadataSummary,
         embeddedView: EmbeddedViewConfig,
         colOrigins: Record<string, number>,
+        keepColumns: readonly string[],
         preset?: DeepgraphPreset
     ) {
         this.tileClient = tileClient;
         this.summary = summary;
         this.embeddedView = embeddedView;
         this.colOrigins = colOrigins;
+        this.keepColumns = keepColumns;
         this.preset = preset;
     }
 
@@ -82,6 +85,9 @@ export class DatasetSession {
         options: {
             preset?: DeepgraphPresetInput;
             maxTileCache?: number;
+            maxTileCacheBytes?: number | null;
+            keepColumns?: ReadonlyArray<string>;
+            getLiveTileGpuBytes?: () => number;
             signal?: AbortSignal;
             onDictionariesLoaded?: (dicts: Record<string, string[]>) => void;
             onTileUnloaded?: (tileId: string) => void;
@@ -90,6 +96,9 @@ export class DatasetSession {
         const {
             preset: presetInput,
             maxTileCache = 250,
+            maxTileCacheBytes,
+            keepColumns: explicitKeepColumns,
+            getLiveTileGpuBytes,
             signal,
             onDictionariesLoaded,
             onTileUnloaded,
@@ -106,7 +115,9 @@ export class DatasetSession {
             initialBounds,
             maxTileCache,
             null,
-            14
+            14,
+            maxTileCacheBytes,
+            getLiveTileGpuBytes
         );
 
         let onAbort: (() => void) | null = null;
@@ -421,6 +432,18 @@ export class DatasetSession {
             }
             tileClient.setColOrigins(colOrigins);
 
+            const validSchemaSet = new Set(schemaFields);
+            const resolvedKeepSet = new Set<string>();
+            for (const list of [preset?.keepColumns, explicitKeepColumns]) {
+                if (!Array.isArray(list)) continue;
+                for (const col of list) {
+                    if (typeof col === 'string' && validSchemaSet.has(col)) {
+                        resolvedKeepSet.add(col);
+                    }
+                }
+            }
+            const resolvedKeepColumns = Array.from(resolvedKeepSet);
+
             const summary: DatasetMetadataSummary = {
                 format: String(rawMeta.format ?? 'arrowtiles'),
                 version: isLegacyV00 ? '0.0' : String(rawMeta.version ?? '0.1'),
@@ -443,7 +466,14 @@ export class DatasetSession {
                 rawMetadata: rawMeta,
             };
 
-            return new DatasetSession(tileClient, summary, embeddedView, colOrigins, preset);
+            return new DatasetSession(
+                tileClient,
+                summary,
+                embeddedView,
+                colOrigins,
+                resolvedKeepColumns,
+                preset
+            );
         };
 
         try {
@@ -570,6 +600,10 @@ export class DatasetSession {
             isSpatialX,
             isSpatialY
         );
+    }
+
+    public enforceCacheLimits(): number {
+        return this.tileClient.enforceCacheLimits();
     }
 
     public getFetchTelemetry(): {

@@ -535,6 +535,7 @@ export class TileGpuStore {
 
     public categoricalDictionaries: Record<string, string[]> = {};
     public colOrigins: Record<string, number> = {};
+    private keepColumns: string[] = [];
     public categoricalPalette: readonly number[] = DEFAULT_CATEGORICAL_PALETTE;
     public customColorStops: number[] = [];
     public paletteDirty = true;
@@ -604,6 +605,11 @@ export class TileGpuStore {
     public clearDictionaries(): void {
         this.categoricalDictionaries = {};
         this.colOrigins = {};
+        this.keepColumns = [];
+    }
+
+    public setKeepColumns(cols: ReadonlyArray<string>): void {
+        this.keepColumns = [...cols];
     }
 
     public setDictionaries(dictionaries: Record<string, string[]>): void {
@@ -636,6 +642,9 @@ export class TileGpuStore {
         if (this.queuedAxes) {
             addIfColumn(this.queuedAxes.x.field);
             addIfColumn(this.queuedAxes.y.field);
+        }
+        for (let i = 0; i < this.keepColumns.length; i++) {
+            addIfColumn(this.keepColumns[i]);
         }
 
         return Array.from(cols);

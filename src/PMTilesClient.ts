@@ -12,13 +12,21 @@ import { decompressSync } from 'fflate';
 import type { BoundingBox, CustomRangeSource, TileSource } from './lib/types.ts';
 import type { WorkerSpatialQuerySpec } from './workerCodec.ts';
 
-const MAX_COL_POOL_PER_COLUMN = 16;
-const MAX_RAW_PAYLOAD_POOL = 16;
+const MAX_COL_POOL_PER_COLUMN = 8;
+const MAX_COL_POOL_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB total cap across recycled column ArrayBuffers
 const MAX_RAW_PICK_CACHE_ENTRIES = 8;
 const MAX_RAW_PICK_CACHE_BYTES = 24 * 1024 * 1024; // 24 MiB hard cap for compressed pick tile LRU
 const MAX_TILE_FAILURE_ATTEMPTS = 4;
 const BASE_RETRY_DELAY_MS = 500;
 const MIN_TILE_CACHE_SIZE = 32; // >= 21 pinned Z=0..2 overview tiles + working budget
+export const DEFAULT_MAX_TILE_CACHE_BYTES = 512 * 1024 * 1024; // 512 MiB default live tile GPU byte cap
+
+export function normalizeMaxTileCacheBytes(raw: number | null | undefined): number {
+    if (raw === null) return Infinity;
+    if (raw === undefined) return DEFAULT_MAX_TILE_CACHE_BYTES;
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return Infinity;
+    return Math.max(1, Math.trunc(raw));
+}
 
 function isCustomRangeSource(src: TileSource): src is CustomRangeSource {
     return (
@@ -157,6 +165,8 @@ export class PMTilesClient {
     private permanentlyFailedTiles = new Set<string>();
     private retryTimers = new Set<ReturnType<typeof setTimeout>>();
     private maxCacheSize: number;
+    private maxCacheBytes: number;
+    private getTileGpuBytes?: () => number;
     private queue = new PQueue({ concurrency: 6 });
     private allWorkers: Worker[] = [];
     private idleWorkers: Worker[] = [];
@@ -243,10 +253,14 @@ export class PMTilesClient {
         rootBounds: BoundingBox,
         maxCacheSize = 250,
         schemaBuffer: Uint8Array | null = null,
-        archiveMaxZoom = 14
+        archiveMaxZoom = 14,
+        maxCacheBytes: number | null | undefined = DEFAULT_MAX_TILE_CACHE_BYTES,
+        getTileGpuBytes?: () => number
     ) {
         this.rootBounds = rootBounds;
         this.maxCacheSize = Math.max(MIN_TILE_CACHE_SIZE, maxCacheSize);
+        this.maxCacheBytes = normalizeMaxTileCacheBytes(maxCacheBytes);
+        this.getTileGpuBytes = getTileGpuBytes;
         this.schemaBuffer = schemaBuffer;
         this.archiveMaxZoom = Math.max(0, Math.min(20, archiveMaxZoom));
 
@@ -1076,17 +1090,24 @@ export class PMTilesClient {
 
     private recycleColumnMap(columns: Record<string, ArrayBuffer> | undefined): void {
         if (!columns) return;
+        let currentPoolBytes = 0;
+        for (const arr of this.bufferPool.columns.values()) {
+            for (const b of arr) currentPoolBytes += b.byteLength;
+        }
+        const perColCap = Math.min(MAX_COL_POOL_PER_COLUMN, Math.max(2, this.allWorkers.length + 2));
         for (const colName of Object.keys(columns)) {
             const buf = columns[colName];
             if (!buf || buf.byteLength === 0) continue;
             if (!this.requestedColumns.includes(colName)) continue;
+            if (currentPoolBytes + buf.byteLength > MAX_COL_POOL_TOTAL_BYTES) continue;
             let colPool = this.bufferPool.columns.get(colName);
             if (!colPool) {
                 colPool = [];
                 this.bufferPool.columns.set(colName, colPool);
             }
-            if (colPool.length < MAX_COL_POOL_PER_COLUMN) {
+            if (colPool.length < perColCap) {
                 colPool.push(buf);
+                currentPoolBytes += buf.byteLength;
             }
         }
     }
@@ -1175,13 +1196,6 @@ export class PMTilesClient {
     }
 
     private recycleAbortedPayload(payload: any) {
-        if (payload?.buffers) {
-            for (const rawBuf of payload.buffers) {
-                if (rawBuf && this.bufferPool.rawPayload.length < MAX_RAW_PAYLOAD_POOL) {
-                    this.bufferPool.rawPayload.push(rawBuf);
-                }
-            }
-        }
         if (payload?.pooledColumns) {
             this.recycleColumnMap(payload.pooledColumns);
         }
@@ -1722,14 +1736,6 @@ export class PMTilesClient {
                 };
                 req.resolve(tileData);
 
-                if (data.rawPayloads) {
-                    for (const rawBuf of data.rawPayloads) {
-                        if (rawBuf && this.bufferPool.rawPayload.length < MAX_RAW_PAYLOAD_POOL) {
-                            this.bufferPool.rawPayload.push(rawBuf);
-                        }
-                    }
-                }
-
                 const tWorkerEnd = performance.now();
                 const netMs = Math.max(0, req.tNetEnd - req.t0);
                 // Prefer pure synchronous worker decode time (`data.decodeMs`) to exclude main-thread queue & cold WASM compile
@@ -1782,13 +1788,6 @@ export class PMTilesClient {
                 this.notifyWorkersDropTile(data.key);
             }
             this.recycleColumnMap(data.columns);
-            if (data.rawPayloads) {
-                for (const rawBuf of data.rawPayloads) {
-                    if (rawBuf && this.bufferPool.rawPayload.length < MAX_RAW_PAYLOAD_POOL) {
-                        this.bufferPool.rawPayload.push(rawBuf);
-                    }
-                }
-            }
         }
         this.checkPendingTasks(worker);
     }
@@ -1900,8 +1899,22 @@ export class PMTilesClient {
             }
         }
 
-        // Release any tile that finished worker decoding after the camera moved off-screen
-        // before it was ever uploaded to a GPU slot (`0 B` duplicate/orphaned CPU column retention).
+        this.enforceCacheLimits();
+
+        this.visibleTilesBuf.length = 0;
+        for (const key of this.currentlyVisibleIds) {
+            const tile = this.activeTiles.get(key);
+            if (tile) this.visibleTilesBuf.push(tile);
+        }
+        return this.visibleTilesBuf;
+    }
+
+    /**
+     * Releases orphaned off-screen unuploaded CPU tile payloads and evicts oldest off-screen
+     * `Z >= 3` tiles whenever `maxCacheSize` or `maxCacheBytes` is exceeded, while strictly
+     * preserving on-screen (`currentlyVisibleIds`) and `Z = 0..2` foundation tiles.
+     */
+    public enforceCacheLimits(): number {
         for (const [key, tile] of Array.from(this.activeTiles.entries())) {
             if (!this.currentlyVisibleIds.has(key) && !tile.uploadedToGpu) {
                 this.notifyWorkersDropTile(key);
@@ -1912,9 +1925,13 @@ export class PMTilesClient {
             }
         }
 
-        // Evict LRU off-screen tiles if we exceed maxCacheSize (pin Z=0..2 overview foundation)
+        let evicted = 0;
         let totalTiles = this.activeTiles.size + this.loadingTiles.size;
-        while (totalTiles > this.maxCacheSize) {
+        const hasByteCap = Number.isFinite(this.maxCacheBytes) && Boolean(this.getTileGpuBytes);
+        while (
+            totalTiles > this.maxCacheSize ||
+            (hasByteCap && this.getTileGpuBytes!() > this.maxCacheBytes)
+        ) {
             let oldestKey: string | null = null;
             let oldestTime = Infinity;
 
@@ -1944,17 +1961,12 @@ export class PMTilesClient {
                 this.lastSeenTimestamp.delete(oldestKey);
                 if (this.onTileUnloaded) this.onTileUnloaded(oldestKey);
                 totalTiles--;
+                evicted++;
             } else {
                 break;
             }
         }
-
-        this.visibleTilesBuf.length = 0;
-        for (const key of this.currentlyVisibleIds) {
-            const tile = this.activeTiles.get(key);
-            if (tile) this.visibleTilesBuf.push(tile);
-        }
-        return this.visibleTilesBuf;
+        return evicted;
     }
 
     private parseArrowInWorker(
@@ -2079,9 +2091,12 @@ export class PMTilesClient {
             const netResult = await this.queue.add(
                 async () => {
                     if (this.destroyed || abortController.signal.aborted) return null;
+                    const hasByteCap =
+                        Number.isFinite(this.maxCacheBytes) && Boolean(this.getTileGpuBytes);
                     if (
                         !this.currentlyVisibleIds.has(key) &&
-                        this.activeTiles.size + this.loadingTiles.size >= this.maxCacheSize
+                        (this.activeTiles.size + this.loadingTiles.size >= this.maxCacheSize ||
+                            (hasByteCap && this.getTileGpuBytes!() >= this.maxCacheBytes))
                     ) {
                         return null;
                     }

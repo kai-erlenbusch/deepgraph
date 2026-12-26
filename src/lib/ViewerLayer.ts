@@ -120,6 +120,8 @@ export class ViewerLayer implements DeepgraphPlot {
     private renderLoop: RenderLoop;
     private session: DatasetSession | null = null;
     private maxTileCache: number;
+    private maxTileCacheBytes?: number | null;
+    private defaultKeepColumns?: ReadonlyArray<string>;
     private defaultPreset?: DeepgraphOptions['preset'];
     private resolveRowAttributes?: RowAttributeResolver;
     private resolveRowAttributesOnHover: boolean;
@@ -197,6 +199,8 @@ export class ViewerLayer implements DeepgraphPlot {
         this.labelOverlay = labelOverlay;
         this.device = device;
         this.maxTileCache = options.maxTileCache ?? 250;
+        this.maxTileCacheBytes = options.maxTileCacheBytes;
+        this.defaultKeepColumns = options.keepColumns;
         this.defaultPreset = options.preset;
         this.resolveRowAttributes = options.resolveRowAttributes;
         this.resolveRowAttributesOnHover = Boolean(options.resolveRowAttributesOnHover);
@@ -479,6 +483,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 await viewer.load(options.url, {
                     preset: options.preset,
                     encoding: options.encoding,
+                    keepColumns: options.keepColumns,
                 });
             } catch (err) {
                 viewer.destroy();
@@ -1520,6 +1525,9 @@ export class ViewerLayer implements DeepgraphPlot {
             session = await DatasetSession.open(source, {
                 preset: activePreset,
                 maxTileCache: this.maxTileCache,
+                maxTileCacheBytes: this.maxTileCacheBytes,
+                keepColumns: options.keepColumns ?? this.defaultKeepColumns,
+                getLiveTileGpuBytes: () => this.tileStore.getLiveTileGpuBytes(),
                 signal: loadController.signal,
                 onDictionariesLoaded: (dicts) => {
                     if (this.destroyed || this.session !== session) return;
@@ -1565,6 +1573,7 @@ export class ViewerLayer implements DeepgraphPlot {
             session.setRetainRowIds(true);
         }
         this.tileStore.resetTransition();
+        this.tileStore.setKeepColumns(session.keepColumns);
         this.tileStore.setRootBounds(session.summary.rootBounds);
         this.tileStore.colOrigins = { ...session.colOrigins };
         if (Object.keys(session.summary.categories).length > 0) {

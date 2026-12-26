@@ -83,6 +83,15 @@ export const GAIA_DEMO_PRESET: DeepgraphPreset = {
     fallbackRootBounds: { minX: -2.0, maxX: 2.0, minY: -1.0, maxY: 1.0 },
     fallbackStats: GAIA_FALLBACK_STATS,
     renderPipeline: 'optical',
+    keepColumns: [
+        'phot_g_mean_mag',
+        'bp_rp',
+        'parallax',
+        'pmra',
+        'pmdec',
+        'radial_velocity',
+        'teff_gspphot',
+    ],
     defaultEncoding: {
         pipeline: 'optical',
         flipY: false,

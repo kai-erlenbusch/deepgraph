@@ -601,4 +601,509 @@ test.describe('Phase 6 — Real-GPU WebGPU VRAM, GPUDevice & CPU Buffer Lifecycl
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('Gate 6: Real gaia_full keepColumns 0-download view/filter switching, 8-landmark 512 MiB & 100 MiB GPU byte caps, picture parity & mid-flight Gaia continuity', async ({
+    page,
+  }) => {
+    test.setTimeout(240000);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+    page.on('console', (m) => {
+      if (m.type() === 'error') consoleErrors.push(m.text());
+    });
+
+    let gaiaHttpRequests = 0;
+    page.on('request', (req) => {
+      if (req.url().includes('gaia_full.arrowtiles')) {
+        gaiaHttpRequests++;
+      }
+    });
+
+    await page.route('**/__gate6_gaia.html', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: `<!doctype html><html><script>
+          const __realNow = performance.now.bind(performance);
+          window.__realNow = __realNow;
+          window.__frozenNow = null;
+          performance.now = () => (window.__frozenNow ?? __realNow());
+        </script><body style="margin:0;background:#111"><div id="stage" style="width:960px;height:540px"></div></body></html>`,
+      });
+    });
+
+    await page.goto('/__gate6_gaia.html', { waitUntil: 'domcontentloaded' });
+
+    // Galactic (l_deg, b_deg) -> normalized astronomical Hammer-Aitoff ([-2, 2] x [-1, 1])
+    const galacticToHammer = (lDeg: number, bDeg: number): [number, number] => {
+      const wrappedL = ((((lDeg + 180) % 360) + 360) % 360) - 180;
+      const lRad = (wrappedL * Math.PI) / 180;
+      const bRad = (bDeg * Math.PI) / 180;
+      const z = Math.sqrt(Math.max(1e-12, (1 + Math.cos(bRad) * Math.cos(lRad * 0.5)) * 0.5));
+      return [(-2 * Math.cos(bRad) * Math.sin(lRad * 0.5)) / z, Math.sin(bRad) / z];
+    };
+
+    const eightPlaces: { name: string; x: number; y: number; zoom: number }[] = [
+      { name: 'Galactic Centre', ...(() => { const [x, y] = galacticToHammer(0, 0); return { x, y }; })(), zoom: 1.61 * 16 },
+      { name: 'LMC', ...(() => { const [x, y] = galacticToHammer(280.47, -32.89); return { x, y }; })(), zoom: 1.61 * 32 },
+      { name: 'SMC', ...(() => { const [x, y] = galacticToHammer(302.81, -44.33); return { x, y }; })(), zoom: 1.61 * 32 },
+      { name: 'Andromeda', ...(() => { const [x, y] = galacticToHammer(121.17, -21.57); return { x, y }; })(), zoom: 1.61 * 32 },
+      { name: 'Triangulum', ...(() => { const [x, y] = galacticToHammer(133.61, -31.33); return { x, y }; })(), zoom: 1.61 * 32 },
+      { name: 'Omega Centauri', ...(() => { const [x, y] = galacticToHammer(309.10, 14.97); return { x, y }; })(), zoom: 1.61 * 32 },
+      { name: 'Cygnus', ...(() => { const [x, y] = galacticToHammer(80.0, 1.0); return { x, y }; })(), zoom: 1.61 * 32 },
+      { name: 'Pleiades', ...(() => { const [x, y] = galacticToHammer(166.57, -23.52); return { x, y }; })(), zoom: 1.61 * 32 },
+    ];
+
+    // 1. Mount Gaia with default GAIA_DEMO_PRESET (all 7 keepColumns + 512 MiB default budget)
+    const openStats = await page.evaluate(
+      async ({ gaiaFile, powerPref }) => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+        const { Deepgraph } = await import('/src/index.ts');
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const gaia = await import('/apps/gaia/gaiaPreset.ts');
+
+        const stage = document.getElementById('stage')!;
+        const plot = await Deepgraph.create(stage, {
+          url: gaiaFile,
+          preset: gaia.resolveDemoPreset,
+          powerPreference: powerPref,
+        });
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const waitSettled = async (timeoutMs = 15000) => {
+          (window as any).__frozenNow = null;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const dl = (window as any).__realNow() + timeoutMs;
+          while ((window as any).__realNow() < dl) {
+            const tm = diag.getTileManager();
+            const shown = diag.tileStore.slots.filter((s: any) => s?.visible && s.activeRows > 0);
+            if (
+              tm &&
+              !tm.cacheChanged &&
+              !diag.tileStore.isTransitioning &&
+              !diag.tileStore.queuedAxes &&
+              shown.length > 0 &&
+              shown.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+              tm.loadingTiles.size === 0 &&
+              tm.queue.size === 0 &&
+              tm.queue.pending === 0 &&
+              diag.getCpuMemoryStats().retainedTileCpuBytes === 0
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 45));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        };
+
+        await waitSettled(20000);
+        (window as any).__g6 = { plot, diag, gaia, waitSettled };
+        const tm = diag.getTileManager();
+        return {
+          initialActiveTiles: tm.activeTiles.size,
+          initialTileDownloads: tm.fetchTelemetry.net.length,
+          initialTileMB: Number((diag.tileStore.getLiveTileGpuBytes() / (1024 * 1024)).toFixed(2)),
+        };
+      },
+      { gaiaFile: GAIA_FILE, powerPref: POWER_PREF }
+    );
+
+    const httpAfterOpen = gaiaHttpRequests;
+    const captureShot = async () =>
+      (await page.locator('#stage canvas').first().screenshot({ type: 'png' })).toString('base64');
+    const compareShots = async (a: string, b: string) =>
+      page.evaluate(
+        async ({ sA, sB }) => {
+          const dec = async (s: string) => {
+            const r = await fetch(`data:image/png;base64,${s}`);
+            const bmp = await createImageBitmap(await r.blob());
+            const c = new OffscreenCanvas(bmp.width, bmp.height);
+            const g = c.getContext('2d')!;
+            g.drawImage(bmp, 0, 0);
+            return g.getImageData(0, 0, bmp.width, bmp.height).data;
+          };
+          const dA = await dec(sA);
+          const dB = await dec(sB);
+          let diffPixels = 0;
+          let over8 = 0;
+          for (let i = 0; i < dA.length; i += 4) {
+            const m = Math.max(
+              Math.abs(dA[i] - dB[i]),
+              Math.abs(dA[i + 1] - dB[i + 1]),
+              Math.abs(dA[i + 2] - dB[i + 2])
+            );
+            if (m > 0) diffPixels++;
+            if (m > 8) over8++;
+          }
+          return { diffPixels, over8 };
+        },
+        { sA: a, sB: b }
+      );
+
+    // 2. Switch through all 4 Gaia views + parallax/pmra/pmdec + parallax filter add/remove -> 0 HTTP requests!
+    const keptViewShots: Record<string, string> = {};
+    const lensNames = [
+      'Sky in Colour (G, BP-RP)',
+      'Effective Temperature (GSP-Phot Teff)',
+      'Radial Velocities (Mean km/s)',
+      'Apparent Color-Magnitude Diagram (BP-RP vs G)',
+    ];
+    let minLoadedTiles = openStats.initialActiveTiles;
+    for (const name of lensNames) {
+      const curCount = await page.evaluate(async (lens) => {
+        const { plot, diag, gaia, waitSettled } = (window as any).__g6;
+        plot.setViewOptions(
+          gaia.buildScienceLensPatch(lens, 'phot_g_mean_mag', 'Additive Points').patch
+        );
+        const mid = diag.getTileManager().activeTiles.size;
+        await waitSettled();
+        return Math.min(mid, diag.getTileManager().activeTiles.size);
+      }, name);
+      minLoadedTiles = Math.min(minLoadedTiles, curCount);
+      keptViewShots[name] = await captureShot();
+    }
+
+    const extraSwitchStats = await page.evaluate(async () => {
+      const { plot, diag, gaia, waitSettled } = (window as any).__g6;
+      let minTiles = diag.getTileManager().activeTiles.size;
+      for (const col of ['parallax', 'pmra', 'pmdec']) {
+        plot.setViewOptions({
+          pipeline: 'cartesian',
+          aggregation: 'mean_field',
+          xField: null,
+          yField: null,
+          flipY: false,
+          colorField: col,
+          colorScale: 'viridis',
+        });
+        minTiles = Math.min(minTiles, diag.getTileManager().activeTiles.size);
+        await waitSettled();
+        minTiles = Math.min(minTiles, diag.getTileManager().activeTiles.size);
+      }
+      plot.setViewOptions(
+        gaia.buildScienceLensPatch('Sky in Colour (G, BP-RP)', 'phot_g_mean_mag', 'Additive Points')
+          .patch
+      );
+      await waitSettled();
+      plot.setFilter({ ranges: { parallax: [2.0, 20.0] } });
+      minTiles = Math.min(minTiles, diag.getTileManager().activeTiles.size);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      plot.setFilter(null);
+      minTiles = Math.min(minTiles, diag.getTileManager().activeTiles.size);
+      await waitSettled();
+      return {
+        minTiles,
+        tileDownloadsAfterAll: diag.getTileManager().fetchTelemetry.net.length,
+      };
+    });
+    minLoadedTiles = Math.min(minLoadedTiles, extraSwitchStats.minTiles);
+    const httpAfterSwitches = gaiaHttpRequests;
+
+    // 3. Mid-flight Gaia interruption (`Sky -> CMD` @ 900ms reversed to `Sky` AND redirected to `Third`)
+    const gaiaMidFlightDiffs: Record<string, { diffPixels: number; over8: number }> = {};
+    for (const mode of ['back', 'third'] as const) {
+      await page.evaluate(async () => {
+        const w = window as any;
+        const { plot, diag, gaia } = w.__g6;
+        const cmd = gaia.buildScienceLensPatch(
+          'Apparent Color-Magnitude Diagram (BP-RP vs G)',
+          'phot_g_mean_mag',
+          'Additive Points'
+        ).patch;
+        w.__frozenNow = w.__realNow();
+        plot.setViewOptions({ xField: cmd.xField, yField: cmd.yField, flipY: cmd.flipY });
+        w.__frozenNow = diag.tileStore.transitionStartMs + 900;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+      const beforeShot = await captureShot();
+      await page.evaluate(async (m) => {
+        const { plot } = (window as any).__g6;
+        if (m === 'back') {
+          plot.setViewOptions({ xField: null, yField: null, flipY: false });
+        } else {
+          plot.setViewOptions({ xField: 'phot_g_mean_mag', yField: 'bp_rp', flipY: false });
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }, mode);
+      const afterShot = await captureShot();
+      gaiaMidFlightDiffs[mode] = await compareShots(beforeShot, afterShot);
+      await page.evaluate(async () => {
+        const { plot, waitSettled } = (window as any).__g6;
+        await waitSettled();
+        plot.setViewOptions({ xField: null, yField: null, flipY: false });
+        await waitSettled();
+      });
+    }
+
+    // 4. Visit all 8 deep-sky places under 512 MiB default GPU byte cap
+    const keptPlaceShots: Record<string, string> = {};
+    const tour512: {
+      name: string;
+      activeTiles: number;
+      visibleTiles: number;
+      missingVisibleTiles: number;
+      tileBytes: number;
+      tileMB: number;
+    }[] = [];
+    for (const place of eightPlaces) {
+      const snap = await page.evaluate(async (p) => {
+        const { plot, diag, waitSettled } = (window as any).__g6;
+        plot.setViewport({ x: p.x, y: p.y, zoom: p.zoom });
+        await waitSettled(20000);
+        const tm: any = diag.getTileManager();
+        let missingVisible = 0;
+        for (const visKey of tm.currentlyVisibleIds) {
+          if (!tm.activeTiles.has(visKey) && !tm.knownEmptyTiles.has(visKey)) {
+            missingVisible++;
+          }
+        }
+        const tileBytes = diag.tileStore.getLiveTileGpuBytes();
+        return {
+          name: p.name,
+          activeTiles: tm.activeTiles.size,
+          visibleTiles: tm.currentlyVisibleIds.size,
+          missingVisibleTiles: missingVisible,
+          tileBytes,
+          tileMB: Number((tileBytes / (1024 * 1024)).toFixed(2)),
+        };
+      }, place);
+      tour512.push(snap);
+      keptPlaceShots[place.name] = await captureShot();
+    }
+
+    // 5. Compare resting pictures against a baseline plot WITHOUT keepColumns (`keepColumns: []`)
+    await page.evaluate(
+      async ({ gaiaFile, powerPref }) => {
+        const w = window as any;
+        w.__g6.plot.destroy();
+        const { Deepgraph } = await import('/src/index.ts');
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const gaia = await import('/apps/gaia/gaiaPreset.ts');
+        const stage = document.getElementById('stage')!;
+        const noKeepPreset = { ...gaia.GAIA_DEMO_PRESET, keepColumns: [] };
+        const plot = await Deepgraph.create(stage, {
+          url: gaiaFile,
+          preset: noKeepPreset,
+          powerPreference: powerPref,
+        });
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const waitSettled = async (timeoutMs = 20000) => {
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const dl = w.__realNow() + timeoutMs;
+          while (w.__realNow() < dl) {
+            const tm = diag.getTileManager();
+            const shown = diag.tileStore.slots.filter((s: any) => s?.visible && s.activeRows > 0);
+            if (
+              tm &&
+              !tm.cacheChanged &&
+              !diag.tileStore.isTransitioning &&
+              !diag.tileStore.queuedAxes &&
+              shown.length > 0 &&
+              shown.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.4) &&
+              tm.loadingTiles.size === 0 &&
+              tm.queue.size === 0 &&
+              tm.queue.pending === 0 &&
+              diag.getCpuMemoryStats().retainedTileCpuBytes === 0
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 45));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        };
+        await waitSettled();
+        w.__g6 = { plot, diag, gaia, waitSettled };
+      },
+      { gaiaFile: GAIA_FILE, powerPref: POWER_PREF }
+    );
+
+    const viewParityDiffs: Record<string, number> = {};
+    for (const name of lensNames) {
+      await page.evaluate(async (lens) => {
+        const { plot, gaia, waitSettled } = (window as any).__g6;
+        plot.setViewOptions(
+          gaia.buildScienceLensPatch(lens, 'phot_g_mean_mag', 'Additive Points').patch
+        );
+        await waitSettled();
+      }, name);
+      const diff = await compareShots(keptViewShots[name], await captureShot());
+      viewParityDiffs[name] = diff.diffPixels;
+    }
+
+    await page.evaluate(async () => {
+      const { plot, gaia, waitSettled } = (window as any).__g6;
+      plot.setViewOptions(
+        gaia.buildScienceLensPatch('Sky in Colour (G, BP-RP)', 'phot_g_mean_mag', 'Additive Points')
+          .patch
+      );
+      await waitSettled();
+    });
+
+    const placeParityDiffs: Record<string, number> = {};
+    for (const place of eightPlaces) {
+      await page.evaluate(async (p) => {
+        const { plot, waitSettled } = (window as any).__g6;
+        plot.setViewport({ x: p.x, y: p.y, zoom: p.zoom });
+        await waitSettled(20000);
+      }, place);
+      const diff = await compareShots(keptPlaceShots[place.name], await captureShot());
+      placeParityDiffs[place.name] = diff.diffPixels;
+    }
+
+    // 6. Small 100 MiB (`100 * 1024 * 1024` B) GPU byte limit across the 8 places:
+    //    On-screen + Z0..Z2 stay protected, off-screen Z3+ evict when over 100 MiB, and 0 stationary reloads!
+    const smallLimitReport = await page.evaluate(
+      async ({ gaiaFile, powerPref, places }) => {
+        const w = window as any;
+        w.__g6.plot.destroy();
+        const { Deepgraph } = await import('/src/index.ts');
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        const gaia = await import('/apps/gaia/gaiaPreset.ts');
+        const stage = document.getElementById('stage')!;
+        const limitBytes = 100 * 1024 * 1024;
+
+        const plot = await Deepgraph.create(stage, {
+          url: gaiaFile,
+          preset: gaia.resolveDemoPreset,
+          powerPreference: powerPref,
+          maxTileCacheBytes: limitBytes,
+        });
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const waitSettled = async () => {
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const dl = w.__realNow() + 20000;
+          while (w.__realNow() < dl) {
+            const tm = diag.getTileManager();
+            if (
+              tm &&
+              !tm.cacheChanged &&
+              tm.loadingTiles.size === 0 &&
+              tm.queue.size === 0 &&
+              tm.queue.pending === 0 &&
+              diag.getCpuMemoryStats().retainedTileCpuBytes === 0
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 45));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        };
+        await waitSettled();
+
+        const stops: {
+          name: string;
+          activeTiles: number;
+          evictableOffscreenZ3Plus: number;
+          missingVisibleTiles: number;
+          tileBytes: number;
+          tileMB: number;
+        }[] = [];
+
+        for (const p of places) {
+          plot.setViewport({ x: p.x, y: p.y, zoom: p.zoom });
+          await waitSettled();
+          const tm: any = diag.getTileManager();
+          let missingVisible = 0;
+          for (const visKey of tm.currentlyVisibleIds) {
+            if (!tm.activeTiles.has(visKey) && !tm.knownEmptyTiles.has(visKey)) {
+              missingVisible++;
+            }
+          }
+          let evictableOffscreenZ3Plus = 0;
+          for (const k of tm.activeTiles.keys()) {
+            if (
+              !tm.currentlyVisibleIds.has(k) &&
+              !k.startsWith('0/') &&
+              !k.startsWith('1/') &&
+              !k.startsWith('2/')
+            ) {
+              evictableOffscreenZ3Plus++;
+            }
+          }
+          const tileBytes = diag.tileStore.getLiveTileGpuBytes();
+          stops.push({
+            name: p.name,
+            activeTiles: tm.activeTiles.size,
+            evictableOffscreenZ3Plus,
+            missingVisibleTiles: missingVisible,
+            tileBytes,
+            tileMB: Number((tileBytes / (1024 * 1024)).toFixed(2)),
+          });
+        }
+
+        const tm: any = diag.getTileManager();
+        const downloadsBeforeStill = tm.fetchTelemetry.net.length;
+        const tilesBeforeStill = tm.activeTiles.size;
+        await new Promise((r) => setTimeout(r, 500));
+        const downloadsAfterStill = tm.fetchTelemetry.net.length;
+        const tilesAfterStill = tm.activeTiles.size;
+
+        plot.destroy();
+        return {
+          limitBytes,
+          stops,
+          stationaryDownloads: downloadsAfterStill - downloadsBeforeStill,
+          tilesBeforeStill,
+          tilesAfterStill,
+          afterDestroyGs: getGpuStats(),
+        };
+      },
+      { gaiaFile: GAIA_FILE, powerPref: POWER_PREF, places: eightPlaces }
+    );
+
+    console.log(
+      '[Gate 6 Gaia keepColumns + 512/100 MiB Budget + Mid-Flight Parity]',
+      JSON.stringify({
+        openStats,
+        httpRequestsDuringSwitches: httpAfterSwitches - httpAfterOpen,
+        extraTileDownloads: extraSwitchStats.tileDownloadsAfterAll - openStats.initialTileDownloads,
+        minLoadedTiles,
+        gaiaMidFlightDiffs,
+        tour512,
+        viewParityDiffs,
+        placeParityDiffs,
+        smallLimitStops: smallLimitReport.stops,
+        stationaryDownloads: smallLimitReport.stationaryDownloads,
+      })
+    );
+
+    // Assertions matching every check in 2026-12-25_05_PLAN & 2026-12-25_11_PLAN
+    expect(openStats.initialActiveTiles).toBe(21);
+    expect(openStats.initialTileDownloads).toBe(21);
+    expect(extraSwitchStats.tileDownloadsAfterAll).toBe(21);
+    expect(httpAfterSwitches - httpAfterOpen).toBe(0);
+    expect(minLoadedTiles).toBe(21);
+
+    expect(gaiaMidFlightDiffs.back.diffPixels).toBeLessThanOrEqual(150);
+    expect(gaiaMidFlightDiffs.back.over8).toBeLessThanOrEqual(4);
+    expect(gaiaMidFlightDiffs.third.diffPixels).toBeLessThanOrEqual(150);
+    expect(gaiaMidFlightDiffs.third.over8).toBeLessThanOrEqual(4);
+
+    for (const s of tour512) {
+      expect(s.tileBytes).toBeLessThanOrEqual(512 * 1024 * 1024);
+      expect(s.missingVisibleTiles).toBe(0);
+    }
+    for (const [viewName, diffPx] of Object.entries(viewParityDiffs)) {
+      expect(diffPx, `view parity ${viewName}`).toBe(0);
+    }
+    for (const [placeName, diffPx] of Object.entries(placeParityDiffs)) {
+      expect(diffPx, `landmark parity ${placeName}`).toBe(0);
+    }
+    for (const s of smallLimitReport.stops) {
+      expect(s.missingVisibleTiles).toBe(0);
+      if (s.tileBytes > smallLimitReport.limitBytes) {
+        // Only allowed over 100 MiB if 0 evictable off-screen Z3+ tiles remain!
+        expect(s.evictableOffscreenZ3Plus).toBe(0);
+      }
+    }
+    expect(smallLimitReport.stationaryDownloads).toBe(0);
+    expect(smallLimitReport.tilesAfterStill).toBe(smallLimitReport.tilesBeforeStill);
+    expect(smallLimitReport.afterDestroyGs.liveDevices).toBe(0);
+    expect(smallLimitReport.afterDestroyGs.liveBuffers).toBe(0);
+    expect(smallLimitReport.afterDestroyGs.liveBytes).toBe(0);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });
