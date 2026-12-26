@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import hashlib
 import json
 import subprocess
 import tarfile
@@ -782,19 +783,36 @@ def test_goldfish_hugeint_hash_untrusted_bounds_and_signed_rowids(tmp_path: Path
 
 
 def test_built_wheel_and_sdist_contain_widget_js_license_and_notice() -> None:
+    assert dg.__version__ == "0.2.0"
     wheels = sorted((REPO_ROOT / "python" / "dist").glob("pydeepgraph-*.whl"))
     sdists = sorted((REPO_ROOT / "python" / "dist").glob("pydeepgraph-*.tar.gz"))
     if not wheels or not sdists:
         pytest.skip("Wheel/sdist not built yet")
+    assert [w.name for w in wheels] == [f"pydeepgraph-{dg.__version__}-py3-none-any.whl"]
+    assert [s.name for s in sdists] == [f"pydeepgraph-{dg.__version__}.tar.gz"]
+
+    src_widget = (REPO_ROOT / "python" / "pydeepgraph" / "_static" / "widget.js").read_bytes()
+    src_sha256 = hashlib.sha256(src_widget).hexdigest()
+
     with zipfile.ZipFile(wheels[-1]) as zf:
         names = set(zf.namelist())
-        assert any(n.endswith("pydeepgraph/_static/widget.js") for n in names)
+        whl_widget_names = [n for n in names if n.endswith("pydeepgraph/_static/widget.js")]
+        assert len(whl_widget_names) == 1
+        whl_widget = zf.read(whl_widget_names[0])
+        assert len(whl_widget) == len(src_widget)
+        assert hashlib.sha256(whl_widget).hexdigest() == src_sha256
         assert any(n.endswith("pydeepgraph/py.typed") for n in names)
         assert any("LICENSE" in n for n in names)
         assert any("NOTICE" in n for n in names)
     with tarfile.open(sdists[-1], "r:gz") as tf:
         tnames = set(tf.getnames())
-        assert any(n.endswith("pydeepgraph/_static/widget.js") for n in tnames)
+        sdist_widget_names = [n for n in tnames if n.endswith("pydeepgraph/_static/widget.js")]
+        assert len(sdist_widget_names) == 1
+        extracted = tf.extractfile(sdist_widget_names[0])
+        assert extracted is not None
+        sdist_widget = extracted.read()
+        assert len(sdist_widget) == len(src_widget)
+        assert hashlib.sha256(sdist_widget).hexdigest() == src_sha256
         assert any(n.endswith("pydeepgraph/py.typed") for n in tnames)
         assert any(n.endswith("/LICENSE") for n in tnames)
         assert any(n.endswith("/NOTICE") for n in tnames)

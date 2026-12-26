@@ -879,7 +879,7 @@ fn vs_main(in: VSIn) -> VSOut {
             if (unselAlpha <= 0.001) {
                 return cull_vertex();
             }
-            filterAlphaMul = unselAlpha;
+            filterAlphaMul = min(filterAlphaMul, unselAlpha);
         }
     }
 

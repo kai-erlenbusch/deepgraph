@@ -378,7 +378,11 @@ export function cullScreenSpaceLabels(params: ScreenSpaceLabelCullParams): Culle
         if (overlaps) continue;
 
         const idPart =
-            spec.id !== undefined ? String(spec.id) : `${cand.tier}:${cand.orderIndex}:${displayStr}`;
+            spec.id !== undefined
+                ? spec.kind === 'cluster'
+                    ? `cluster:${String(spec.id)}`
+                    : String(spec.id)
+                : `${cand.tier}:${cand.orderIndex}:${displayStr}`;
         accepted.push({
             key: idPart,
             text: displayStr,
@@ -476,7 +480,7 @@ export class LabelOverlay {
         const out: bigint[] = [];
         const seen = new Set<bigint>();
         const pushSpec = (spec: LabelSpec | null | undefined) => {
-            if (!spec || spec.id === undefined) return;
+            if (!spec || spec.kind === 'cluster' || spec.id === undefined) return;
             const id64 = parseOptionalRowId64(spec.id);
             if (id64 !== null && !seen.has(id64)) {
                 seen.add(id64);
@@ -614,7 +618,7 @@ export class LabelOverlay {
                     : {}),
             };
             cleaned.push(copy);
-            if (copy.id !== undefined) {
+            if (copy.kind !== 'cluster' && copy.id !== undefined) {
                 const id64 = parseOptionalRowId64(copy.id);
                 if (id64 !== null && !byId.has(id64)) {
                     byId.set(id64, copy);
@@ -897,18 +901,78 @@ export class LabelOverlay {
             hasActiveUserFilter && (filterCtx?.userUnselectedOpacity ?? 0.0) <= 0.001;
         const dicts = tileStore.categoricalDictionaries;
 
+        const pruneClusterFilter = (
+            filter: DeepgraphFilter,
+            attrs: Record<string, unknown> | undefined
+        ): DeepgraphFilter => {
+            const hasAttr = (col: string): boolean =>
+                col === 'x_u16' ||
+                col === 'y_u16' ||
+                (attrs !== undefined &&
+                    Object.prototype.hasOwnProperty.call(attrs, col) &&
+                    attrs[col] !== undefined &&
+                    attrs[col] !== null);
+
+            let nextRanges = filter.ranges;
+            if (filter.ranges) {
+                let keptRanges: Record<string, readonly [number, number]> | undefined;
+                let omittedAny = false;
+                for (const [col, bounds] of Object.entries(filter.ranges)) {
+                    if (hasAttr(col)) {
+                        if (!keptRanges) keptRanges = {};
+                        keptRanges[col] = bounds;
+                    } else {
+                        omittedAny = true;
+                    }
+                }
+                if (omittedAny) {
+                    nextRanges = keptRanges;
+                }
+            }
+
+            let nextCategories = filter.categories;
+            if (filter.categories) {
+                let keptCats: Record<string, ReadonlyArray<string | number>> | undefined;
+                let omittedAny = false;
+                for (const [col, allowed] of Object.entries(filter.categories)) {
+                    if (hasAttr(col)) {
+                        if (!keptCats) keptCats = {};
+                        keptCats[col] = allowed;
+                    } else {
+                        omittedAny = true;
+                    }
+                }
+                if (omittedAny) {
+                    nextCategories = keptCats;
+                }
+            }
+
+            if (nextRanges === filter.ranges && nextCategories === filter.categories) {
+                return filter;
+            }
+            return {
+                ...filter,
+                ranges: nextRanges,
+                categories: nextCategories,
+            };
+        };
+
         const matchesUserFilter = (spec: LabelSpec, id64: bigint | null): boolean => {
             if (!hasActiveUserFilter) return true;
             if (activeFilter !== null) {
                 const dataX = resolveLabelAxisCoord(spec, projCtx.xAxis.field, dicts);
                 const dataY = resolveLabelAxisCoord(spec, projCtx.yAxis.field, dicts);
                 if (dataX === null || dataY === null) return false;
+                const effFilter =
+                    spec.kind === 'cluster'
+                        ? pruneClusterFilter(activeFilter, spec.attributes)
+                        : activeFilter;
                 if (
                     !evaluatePointMatchesFilterCpu(
                         dataX,
                         dataY,
                         spec.attributes ?? {},
-                        activeFilter,
+                        effFilter,
                         dicts,
                         null,
                         undefined,
@@ -970,7 +1034,7 @@ export class LabelOverlay {
 
         for (let i = 0; i < this.userSpecs.length; i++) {
             const rawU = this.userSpecs[i];
-            const uId = parseOptionalRowId64(rawU.id);
+            const uId = rawU.kind !== 'cluster' ? parseOptionalRowId64(rawU.id) : null;
             if (uId !== null && emittedFocusIds.has(uId)) {
                 continue;
             }

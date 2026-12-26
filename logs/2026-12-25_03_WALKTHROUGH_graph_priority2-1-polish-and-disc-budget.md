@@ -45,4 +45,4 @@ Executed the 8-commit Priority 2.1 stabilization and visual-performance polish p
   - `npm run test:e2e`: **20 / 20 PASS** across all 9 fast specs (`0` Gaia/LMSys reference pixel diffs).
   - `npm run test:e2e:heavy`: **2 / 2 PASS** (`liveDevices === 0, liveBuffers === 0, liveTextures === 0, liveBytes === 0`).
   - `23 / 23` Gaia DR3 views (`full sky`, `Andromeda`, `Triangulum`, `LMC`, `SMC`, `Omega Centauri`, `bulge` across 3 sky modes + 2 CMD views) byte-for-byte SHA-256 identical vs. `0efddc7`.
-  - Crowded Fix 4 visual review screenshots archived locally at `logs/assets/2026-12-25_fix4_crowded_disc_before.png` and `logs/assets/2026-12-25_fix4_crowded_disc_after.png`.
+  - Crowded Fix 4 visual review screenshots (`25k`-capacity full LMSys pyramid `lmsys_d7_proportional_25k.arrowtiles` @ `1x` DPR, `1200 × 800`) archived locally at `logs/assets/2026-12-25_fix4_crowded_disc_before.png` and `logs/assets/2026-12-25_fix4_crowded_disc_after.png`.

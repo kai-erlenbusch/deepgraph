@@ -370,6 +370,22 @@ describe('FilterGpuResources — RDP Lasso, Float64 Projection, Idle-Slot Planne
         assert.ok(Math.abs(f32[12] - 0.10) < 1e-6);
         assert.ok(Math.abs(f32[13] - 0.10) < 1e-6);
 
+        const mildFadeUserPlusEgo = packGlobalFilterUniforms(buf, {
+            filter: { categories: { cat_a: ['cat_0'] }, unselectedOpacity: 0.45 },
+            hasSlotBitmask: false,
+            hasEgoSlotBitmask: true,
+            camLeft: 0.0,
+            camTop: 1.0,
+            projCtx,
+            boundChannelCols: ['cat_a', '', '', ''],
+            categories: { cat_a: ['cat_0', 'cat_1'] },
+            fallbackUnselectedOpacity: 0.0,
+            egoFocusUnselectedOpacity: 0.12,
+        });
+        assert.ok(Math.abs(mildFadeUserPlusEgo.unselectedOpacity - 0.12) < 1e-6);
+        assert.ok(Math.abs(f32[12] - 0.12) < 1e-6);
+        assert.ok(Math.abs(f32[13] - 0.45) < 1e-6);
+
         const egoOnly = packGlobalFilterUniforms(buf, {
             filter: null,
             hasSlotBitmask: false,

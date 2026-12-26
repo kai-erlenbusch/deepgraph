@@ -74,6 +74,7 @@ test.describe('Step 3A — Curved Quadratic Bézier Graph & Ego-Network Arcs (In
             });
         });
         await page.goto('/__step3a_ego_edges.html', { waitUntil: 'domcontentloaded' });
+        await page.mouse.move(0, 0);
 
         // =========================================================================
         // 0. STRICT GPU COEXISTENCE PRE-CHECK (0 B ON DISCRETE NVIDIA RTX 5090!)

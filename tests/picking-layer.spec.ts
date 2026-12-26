@@ -237,15 +237,25 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
     for (const expectedRow of lmsysTargets) {
       await page.evaluate(async (t) => {
         const { plot, diag } = (window as any).__p7;
+        const rl: any = (plot as any).renderLoop;
         (window as any).__p7.clicks.length = 0;
         plot.setViewport({ x: t.x_decoded, y: t.y_decoded, zoom: 128 });
         const deadline = performance.now() + 8000;
         while (performance.now() < deadline) {
           await new Promise((r) => setTimeout(r, 50));
           const tm: any = diag.getTileManager();
-          if (tm && tm.loadingTiles.size === 0) break;
+          if (
+            tm &&
+            !rl.overlayDirty &&
+            !rl.hasPendingUpdates &&
+            diag.tileStore.getActivePointsCount() > 0 &&
+            tm.loadingTiles.size === 0 &&
+            tm.queue.size === 0 &&
+            tm.queue.pending === 0
+          ) {
+            break;
+          }
         }
-        await new Promise((r) => setTimeout(r, 80));
       }, expectedRow);
 
       // Click directly on canvas center (< 4 CSS px travel = 0 px!)
@@ -338,6 +348,7 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
 
     const gaiaSpatialHit = await page.evaluate(async (t) => {
       const { plot, diag } = (window as any).__p7;
+      const rl: any = (plot as any).renderLoop;
       const { resolveDemoPreset } = await import('/apps/gaia/gaiaPreset.ts');
       await plot.load('/samples/gaia_sample.arrowtiles', { preset: resolveDemoPreset });
       plot.setViewport({ x: t.x_decoded, y: t.y_decoded, zoom: 128 });
@@ -347,6 +358,9 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
         const tm: any = diag.getTileManager();
         if (
           tm &&
+          !rl.overlayDirty &&
+          !rl.hasPendingUpdates &&
+          diag.tileStore.getActivePointsCount() > 0 &&
           tm.activeTiles.size >= 1 &&
           tm.loadingTiles.size === 0 &&
           tm.queue.size === 0 &&
@@ -355,7 +369,6 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
           break;
         }
       }
-      await new Promise((r) => setTimeout(r, 100));
       return await plot.pickAt(480, 300);
     }, gaiaSkyTarget);
 
@@ -412,7 +425,23 @@ test.describe('Phase 7 — GPU PickingLayer, ArrowTilesReader Parity, Zero-Shimm
         }
       }
       plot.setViewport({ x: t.bp_rp, y: t.phot_g_mean_mag, zoom: 128 });
-      await new Promise((r) => setTimeout(r, 120));
+      const rl: any = (plot as any).renderLoop;
+      const vpDeadline = performance.now() + 8000;
+      while (performance.now() < vpDeadline) {
+        await new Promise((r) => setTimeout(r, 50));
+        const tm: any = diag.getTileManager();
+        if (
+          tm &&
+          !rl.overlayDirty &&
+          !rl.hasPendingUpdates &&
+          diag.tileStore.getActivePointsCount() > 0 &&
+          tm.loadingTiles.size === 0 &&
+          tm.queue.size === 0 &&
+          tm.queue.pending === 0
+        ) {
+          break;
+        }
+      }
       return await plot.pickAt(480, 300);
     }, gaiaHrTarget);
 

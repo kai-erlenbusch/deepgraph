@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import type { AxisProjectionContext } from '../../src/core/FilterGpuResources.ts';
 import {
     cullScreenSpaceLabels,
+    LabelOverlay,
     type LabelCandidateInput,
 } from '../../src/core/LabelOverlay.ts';
 
@@ -318,6 +319,64 @@ describe('cullScreenSpaceLabels (pure headless collision culler)', () => {
         assert.deepEqual(
             accepted.map((p) => ({ text: p.text, dimmed: p.dimmed })),
             [{ text: 'Active Matched Node', dimmed: false }]
+        );
+    });
+
+    it('never parses kind: "cluster" integer IDs as dataset point row_ids or hijacks them on node focus', () => {
+        const fakeRenderer = {
+            canvas: { parentElement: null },
+            getContainerSize: () => ({ width: 640, height: 480 }),
+        } as any;
+        const overlay = new LabelOverlay(
+            fakeRenderer,
+            [
+                { id: 10, kind: 'cluster', text: 'Cluster 10', x: 0, y: 0, colorHex: 0xff0000 },
+                { id: 25, kind: 'node', text: 'Node 25', x: 1, y: 1, colorHex: 0x00ff00 },
+            ],
+            { autoFocusLabels: true }
+        );
+        assert.deepEqual(overlay.collectProbedRowIds(), [25n]);
+
+        // Focusing point `row_id = 10` without `labelField` must NOT hijack `'Cluster 10'`!
+        overlay.setFocusedNeighborhood(
+            {
+                rowId: 10,
+                rowIdBigInt: 10n,
+                screenX: 100,
+                screenY: 100,
+                dataX: 0,
+                dataY: 0,
+                spatialX: 0,
+                spatialY: 0,
+                attributes: {},
+            },
+            []
+        );
+        assert.equal((overlay as any).focusHubSpec, null);
+
+        // When node `10` IS focused alongside overview cluster `10`, `cullScreenSpaceLabels` emits distinct pill keys
+        const dualPills = cullScreenSpaceLabels({
+            candidates: [
+                {
+                    spec: { id: 10, kind: 'node', text: 'Author Ten', x: -6, y: 0 },
+                    tier: 2,
+                    orderIndex: 0,
+                },
+                {
+                    spec: { id: 10, kind: 'cluster', text: 'Cluster 10', x: 6, y: 0 },
+                    tier: 0,
+                    orderIndex: 1,
+                },
+            ],
+            cssWidth: 640,
+            cssHeight: 480,
+            camera: makeCamera(1.61),
+            baseZoom: 1.0,
+            projCtx: makeSpatialProjCtx(),
+        });
+        assert.deepEqual(
+            dualPills.map((p) => p.key),
+            ['10', 'cluster:10']
         );
     });
 });

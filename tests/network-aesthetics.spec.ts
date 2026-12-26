@@ -1878,14 +1878,33 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
                 const setEgo = (): Promise<void> => (plot as any).applyEgoFocusIsolation(ego3);
                 const clearEgo = (): Promise<void> => (plot as any).applyEgoFocusIsolation(null);
 
+                const waitPostUpdateRender = async () => {
+                    const dev: GPUDevice = (plot as any).device;
+                    const rl: any = (plot as any).renderLoop;
+                    rl.markDirty();
+                    await dev.queue.onSubmittedWorkDone();
+                    const dl = performance.now() + 3000;
+                    while (
+                        performance.now() < dl &&
+                        (rl.overlayDirty || rl.hasPendingUpdates || rl.framesInFlight > 0)
+                    ) {
+                        await new Promise((r) => requestAnimationFrame(r));
+                        if (rl.framesInFlight > 0) {
+                            await dev.queue.onSubmittedWorkDone();
+                        }
+                    }
+                    await new Promise((r) => requestAnimationFrame(r));
+                    await dev.queue.onSubmittedWorkDone();
+                };
+
                 const resetClean = async (initUser: boolean, initEgo: boolean) => {
                     await plot.setFilteredRowIds(initUser ? user500 : null);
                     await (plot as any).applyEgoFocusIsolation(initEgo ? ego3 : null);
-                    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                    await waitPostUpdateRender();
                 };
 
                 const inspectState = async (name: string) => {
-                    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                    await waitPostUpdateRender();
                     const slotIdx = diag.tileStore.tileKeyToSlot.get('0/0/0')!;
                     let fgSelected = 0;
                     let userSelected = 0;
@@ -2123,7 +2142,8 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
     test('Commit 4: smooth painted-pixel budget keeps crowded LMSys zoom-6 discs < 40 ms/frame on Intel iGPU with matching ring & picking', async ({
         browser,
         page,
-    }) => {
+        baseURL,
+    }, testInfo) => {
         test.setTimeout(150000);
         const pageErrors: string[] = [];
         const consoleErrors: string[] = [];
@@ -2157,7 +2177,7 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
         // Use an exact 1200x800, deviceScaleFactor=1 context so painted pixel counts & 1200x800 screenshots are DPR-invariant across machines,
         // and ALSO verify `< 40 ms/frame` on the default High-DPI `page`!
         const ctx1x = await browser.newContext({
-            baseURL: 'http://127.0.0.1:5179',
+            baseURL: baseURL ?? 'http://127.0.0.1:5179',
             viewport: { width: 1200, height: 800 },
             deviceScaleFactor: 1,
         });
@@ -2291,13 +2311,11 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
                 { pref: expectedPowerPref, url: lmsysUrl }
             );
 
-            const assetsDir = path.resolve(repoRoot, 'logs', 'assets');
-            fs.mkdirSync(assetsDir, { recursive: true });
             await page1x
                 .locator('#stage canvas')
                 .first()
                 .screenshot({
-                    path: path.join(assetsDir, '2026-12-25_fix4_crowded_disc_before.png'),
+                    path: testInfo.outputPath('fix4_crowded_disc_before.png'),
                 });
 
             // Enable 12M budget and capture AFTER screenshot + GPU frame time!
@@ -2337,7 +2355,7 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
                 .locator('#stage canvas')
                 .first()
                 .screenshot({
-                    path: path.join(assetsDir, '2026-12-25_fix4_crowded_disc_after.png'),
+                    path: testInfo.outputPath('fix4_crowded_disc_after.png'),
                 });
 
             const behaviorChecks = await page1x.evaluate(
@@ -4476,5 +4494,480 @@ test.describe('Priority 2 — Network & Scatterplot Visual Aesthetics (`deepgrap
         } finally {
             await ctx.close();
         }
+    });
+
+    test('Priority 2.1.1 Commit 2: cluster labels stay visible under filters on other columns, integer cluster IDs never collide with point row_ids, and mild-fade unselectedOpacity (0.45) clamps to focusUnselectedOpacity (0.12)', async ({
+        page,
+    }) => {
+        const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+
+        await page.setViewportSize({ width: 960, height: 640 });
+        await page.route('**/__p211_commit2.html', (route) =>
+            route.fulfill({
+                status: 200,
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><html><body style="margin:0;background:#000000">
+                    <div id="stage" style="width:960px;height:640px;"></div>
+                </body></html>`,
+            })
+        );
+        await page.goto('/__p211_commit2.html');
+
+        // Build 9 author-network communities (`g0..g8`) with high-degree (`deg >= 5`) and low-degree (`deg = 2`) authors,
+        // where point `row_id = 10` belongs to `'g0'` (`Author 10`) while cluster `2` carries integer `id: 10` (`text: 'Group 2'`, `attributes: { group_cat: 'g2' }`)!
+        const rows: SyntheticFixtureRow[] = [];
+        for (let g = 0; g < 9; g++) {
+            const gx = -72 + (g % 3) * 72;
+            const gy = 55 - Math.floor(g / 3) * 55;
+            const hiRowId = g === 0 ? 10n : BigInt(100 + g);
+            const loRowId = BigInt(200 + g);
+            rows.push({
+                id: hiRowId,
+                x: gx - 8,
+                y: gy,
+                catIdx: g,
+                deg: 20 + g * 5,
+                epochVal: g + 1,
+                name: g === 0 ? 'Author Ten' : `Lead ${g}`,
+            });
+            rows.push({
+                id: loRowId,
+                x: gx + 8,
+                y: gy,
+                catIdx: g,
+                deg: 2,
+                epochVal: g + 1,
+                name: `Junior ${g}`,
+            });
+        }
+        // Extra sentinel nodes for mild-fade (`0.45`) vs focus (`0.12`) pixel proof on `#000000` background:
+        // - `row_id = 500` (`g0`, matches category filter, NOT connected to hub `10`) at `(-65, -88)` -> connected to `501` (`g0`) at `(-15, -88)`
+        // - `row_id = 600` (`g2`, REJECTED by `g0` category filter, NOT connected to hub `10`) at `(15, -88)` -> connected to `601` (`g2`) at `(65, -88)`
+        rows.push(
+            { id: 500n, x: -65, y: -88, catIdx: 0, deg: 80, epochVal: 1, name: 'PassBgA' },
+            { id: 501n, x: -15, y: -88, catIdx: 0, deg: 80, epochVal: 1, name: 'PassBgB' },
+            { id: 600n, x: 15, y: -88, catIdx: 2, deg: 80, epochVal: 3, name: 'RejectBgA' },
+            { id: 601n, x: 65, y: -88, catIdx: 2, deg: 80, epochVal: 3, name: 'RejectBgB' }
+        );
+        const catNames = ['g0', 'g1', 'g2', 'g3', 'g4', 'g5', 'g6', 'g7', 'g8'];
+        const b64 = buildSingleTileArchiveB64(rows, catNames);
+
+        const res = await page.evaluate(
+            async ({ pref, b64Data }) => {
+                const { installGpuStatsInstrumentation, getGpuStats } = await import(
+                    '/tests/helpers/gpuStats.ts'
+                );
+                installGpuStatsInstrumentation();
+                const { Deepgraph } = await import('/src/index.ts');
+                const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+                const { projectDataToWorld64 } = await import('/src/core/FilterGpuResources.ts');
+
+                const bin = atob(b64Data);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const source = {
+                    key: 'p211-commit2',
+                    async getBytes(offset: number, length: number) {
+                        const s = Math.max(0, Math.min(bytes.byteLength, offset));
+                        const e = Math.max(s, Math.min(bytes.byteLength, s + length));
+                        return { data: bytes.slice(s, e).buffer };
+                    },
+                };
+
+                // 9 cluster pills (`kind: 'cluster'`, carrying ONLY `group_cat` and integer `id`s including `id: 10` on `Group 2`!)
+                // + 2 node pills (`Lead 1` with `deg: 25`, `Junior 1` with `deg: 2`)
+                const labels = [];
+                for (let g = 0; g < 9; g++) {
+                    const gx = -72 + (g % 3) * 72;
+                    const gy = 55 - Math.floor(g / 3) * 55;
+                    labels.push({
+                        // Group 2 intentionally uses integer `id: 10`, colliding numerically with point `row_id = 10` in `g0`!
+                        id: g === 2 ? 10 : g,
+                        text: `Group ${g}`,
+                        x: gx,
+                        y: gy + 14,
+                        priority: 1000 - g,
+                        kind: 'cluster' as const,
+                        attributes: { group_cat: `g${g}` },
+                    });
+                }
+                labels.push(
+                    {
+                        id: 101,
+                        text: 'Node HighDeg',
+                        x: 0,
+                        y: 37,
+                        priority: 500,
+                        kind: 'node' as const,
+                        attributes: { group_cat: 'g1', deg: 25 },
+                    },
+                    {
+                        id: 201,
+                        text: 'Node LowDeg',
+                        x: 16,
+                        y: 37,
+                        priority: 499,
+                        kind: 'node' as const,
+                        attributes: { group_cat: 'g1', deg: 2 },
+                    }
+                );
+
+                const stage = document.getElementById('stage')!;
+                const plot = await Deepgraph.create(stage, {
+                    url: source,
+                    powerPreference: pref,
+                    egoFocusMode: 'isolate',
+                    focusUnselectedOpacity: 0.12,
+                    labels,
+                    labelStyle: {
+                        maxVisible: 28,
+                        collisionPaddingPx: 2,
+                        // Omit `labelField` (`autoFocusLabels: true`) on part 2 check below to prove `userSpecsById64` never hijacks `id: 10`!
+                        autoFocusLabels: true,
+                    },
+                    encoding: {
+                        color: { field: 'deg', domain: [0, 100], scale: [0xffffff, 0xffffff] },
+                        size: { field: 'deg', domain: [0, 100], range: [8.0, 14.0] },
+                        aggregation: 'points',
+                        pointShape: 'disc',
+                        backgroundColor: '#000000',
+                    },
+                    edges: [
+                        {
+                            sourceRowId: 10,
+                            targetRowId: 200,
+                            source: { x: -80, y: 55 },
+                            target: { x: -64, y: 55 },
+                            sourceAttributes: { group_cat: 'g0' },
+                            targetAttributes: { group_cat: 'g0' },
+                            curvature: 0,
+                        },
+                        {
+                            sourceRowId: 500,
+                            targetRowId: 501,
+                            source: { x: -65, y: -88 },
+                            target: { x: -15, y: -88 },
+                            sourceAttributes: { group_cat: 'g0' },
+                            targetAttributes: { group_cat: 'g0' },
+                            curvature: 0,
+                        },
+                        {
+                            sourceRowId: 600,
+                            targetRowId: 601,
+                            source: { x: 15, y: -88 },
+                            target: { x: 65, y: -88 },
+                            sourceAttributes: { group_cat: 'g2' },
+                            targetAttributes: { group_cat: 'g2' },
+                            curvature: 0,
+                        },
+                    ],
+                    edgeStyle: {
+                        width: 4.5,
+                        curvature: 0,
+                        opacity: 0.9,
+                        colorHex: 0xffffff,
+                        directed: false,
+                        filterMode: 'both',
+                    },
+                    resolveEdges: async (hit) => {
+                        if (hit.rowId === 10) {
+                            return [
+                                {
+                                    sourceRowId: 10,
+                                    targetRowId: 200,
+                                    source: { x: -80, y: 55 },
+                                    target: { x: -64, y: 55 },
+                                    curvature: 0,
+                                },
+                            ];
+                        }
+                        return [];
+                    },
+                });
+                const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+
+                const waitSettledFrame = async () => {
+                    const dev: GPUDevice = (plot as any).device;
+                    const rl: any = (plot as any).renderLoop;
+                    rl.markDirty();
+                    await dev.queue.onSubmittedWorkDone();
+                    const dl = performance.now() + 3000;
+                    while (
+                        performance.now() < dl &&
+                        (rl.overlayDirty || rl.hasPendingUpdates || rl.framesInFlight > 0)
+                    ) {
+                        await new Promise((r) => requestAnimationFrame(r));
+                        if (rl.framesInFlight > 0) {
+                            await dev.queue.onSubmittedWorkDone();
+                        }
+                    }
+                    await new Promise((r) => requestAnimationFrame(r));
+                    await dev.queue.onSubmittedWorkDone();
+                };
+
+                const dl = performance.now() + 5000;
+                while (performance.now() < dl) {
+                    const tm = diag.getTileManager();
+                    const shown = diag.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0
+                    );
+                    if (
+                        shown.length > 0 &&
+                        shown.every((s: any) => diag.tileStore.globalTimeSec - s.spawnTime >= 0.42) &&
+                        tm.loadingTiles.size === 0
+                    ) {
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitSettledFrame();
+
+                const readVisiblePillTexts = () =>
+                    Array.from(stage.querySelectorAll<HTMLDivElement>('.dg-label-pill'))
+                        .filter((el) => el.style.display !== 'none')
+                        .map((el) => el.textContent?.trim() ?? '');
+
+                const countGroupPills = (texts: string[]) =>
+                    texts.filter((t) => t.startsWith('Group ')).length;
+
+                // -----------------------------------------------------------------
+                // 1. Author-network group (`kind: 'cluster'`) filter visibility matrix:
+                //    none -> 9, ranges: { deg: [5, 500] } -> 9, same people via setFilteredRowIds -> 9,
+                //    categories: { group_cat: ['g3'] } -> 1, spatial rect -> spatial subset!
+                // -----------------------------------------------------------------
+                const pillsNone = readVisiblePillTexts();
+                const groupCountNone = countGroupPills(pillsNone);
+
+                plot.setFilter({ ranges: { deg: [5, 500] } });
+                await waitSettledFrame();
+                const pillsRangeDeg = readVisiblePillTexts();
+                const groupCountRangeDeg = countGroupPills(pillsRangeDeg);
+                const nodeHighVisibleOnRange = pillsRangeDeg.includes('Node HighDeg');
+                const nodeLowVisibleOnRange = pillsRangeDeg.includes('Node LowDeg');
+
+                plot.setFilter(null);
+                const degGe5RowIds = [10, 101, 102, 103, 104, 105, 106, 107, 108, 500, 501, 600, 601];
+                await plot.setFilteredRowIds(degGe5RowIds);
+                await waitSettledFrame();
+                const pillsRowList = readVisiblePillTexts();
+                const groupCountRowList = countGroupPills(pillsRowList);
+
+                await plot.setFilteredRowIds(null);
+                plot.setFilter({ categories: { group_cat: ['g3'] } });
+                await waitSettledFrame();
+                const pillsOneGroup = readVisiblePillTexts();
+                const groupCountOneGroup = countGroupPills(pillsOneGroup);
+
+                // Spatial `rect` combined with `ranges: { deg: [5, 500] }` still spatially filters cluster pills!
+                plot.setFilter({
+                    rect: { minX: -95, maxX: -40, minY: 40, maxY: 85 },
+                    ranges: { deg: [5, 500] },
+                });
+                await waitSettledFrame();
+                const pillsSpatialAndRange = readVisiblePillTexts();
+
+                // -----------------------------------------------------------------
+                // 2. Integer `id: 10` on `Group 2` (`kind: 'cluster'`) vs dataset point `row_id = 10` (`g0`):
+                //    - `collectProbedRowIds()` ONLY probes `kind !== 'cluster'` IDs (`101n`, `201n`), NEVER `0..8` or `10n`!
+                //    - `setFilteredRowIds([10])` (point 10 is in `g0`) shows `Group 0` and HIDES `Group 2` (`id: 10, group_cat: 'g2'`)!
+                //    - `setFilteredRowIds([102])` (point 102 is in `g2`, point 10 excluded) SHOWS `Group 2`!
+                //    - Clicking point `row_id = 10` NEVER hijacks `'Group 2'` as node 10's hub callout!
+                // -----------------------------------------------------------------
+                plot.setFilter(null);
+                const probedIds = (diag.labelOverlay.collectProbedRowIds() as bigint[]).map((b) =>
+                    Number(b)
+                );
+
+                await plot.setFilteredRowIds([10]);
+                await waitSettledFrame();
+                const pillsWhenOnlyRow10Selected = readVisiblePillTexts();
+
+                await plot.setFilteredRowIds([102]);
+                await waitSettledFrame();
+                const pillsWhenOnlyRow102Selected = readVisiblePillTexts();
+
+                await plot.setFilteredRowIds(null);
+                await waitSettledFrame();
+
+                const canvas = stage.querySelector('canvas')!;
+                const { current: proj } = (plot as any).buildProjectionContexts((plot as any).session);
+                const cam = (plot as any).rendererWrapper.camera;
+                const cl = cam.position.x + cam.left / cam.zoom;
+                const cr = cam.position.x + cam.right / cam.zoom;
+                const cb = cam.position.y + cam.bottom / cam.zoom;
+                const ct = cam.position.y + cam.top / cam.zoom;
+                const rect = canvas.getBoundingClientRect();
+                const toCss = (dx: number, dy: number) => {
+                    const w = projectDataToWorld64(dx, dy, proj);
+                    return {
+                        x: ((w.worldX - cl) / (cr - cl)) * rect.width,
+                        y: ((ct - w.worldY) / (ct - cb)) * rect.height,
+                    };
+                };
+
+                const hub10Css = toCss(-80, 55);
+                // First click without `labelField` (`labelField: null`, `autoFocusLabels: true`): `focusHubSpec` must stay `null` (not hijacked to `'Group 2'`!)
+                await (plot as any).handleCanvasClick(hub10Css.x, hub10Css.y);
+                await new Promise((r) => setTimeout(r, 60));
+                await waitSettledFrame();
+                const focusHubWithoutLabelField =
+                    (diag.labelOverlay as any).focusHubSpec?.text ?? null;
+                const group2StillPresentDuringFocus10 =
+                    readVisiblePillTexts().includes('Group 2');
+
+                // Now set `labelField: 'name'` -> hub callout resolves `'Author Ten'` while `'Group 2'` (`id: 10`) stays separate!
+                plot.setLabelStyle({ labelField: 'name', autoFocusLabels: true });
+                await waitSettledFrame();
+                const focusHubWithLabelField =
+                    (diag.labelOverlay as any).focusHubSpec?.text ?? null;
+                const group2StillPresentWithLabelField =
+                    readVisiblePillTexts().includes('Group 2');
+
+                plot.clearSelection();
+                await waitSettledFrame();
+
+                // -----------------------------------------------------------------
+                // 3. Mild-fade opacity clamp (`filter.unselectedOpacity = 0.45 > focusUnselectedOpacity = 0.12`):
+                //    Click hub `10` (`g0`) while `categories: { group_cat: ['g0'] }, unselectedOpacity: 0.45` is active:
+                //    - Before click: `PassBgA` (`500`, `g0`) & its edge `500-501` are bright; `RejectBgA` (`600`, `g2`) & its edge `600-601` are mild-faded (~45%).
+                //    - After click: BOTH `PassBgA`/edge AND `RejectBgA`/edge clamp down to `~12%` (`RejectBg` never stays 3.7x brighter at 45%!).
+                // -----------------------------------------------------------------
+                const readPeakLuma = async (ptCss: { x: number; y: number }, rPx = 2) => {
+                    const resp = await fetch(canvas.toDataURL('image/png'));
+                    const bmp = await createImageBitmap(await resp.blob());
+                    const oc = new OffscreenCanvas(bmp.width, bmp.height);
+                    const ctx2d = oc.getContext('2d')!;
+                    ctx2d.drawImage(bmp, 0, 0);
+                    bmp.close();
+                    const img = ctx2d.getImageData(0, 0, oc.width, oc.height);
+                    const cx = Math.round((ptCss.x / rect.width) * img.width);
+                    const cy = Math.round((ptCss.y / rect.height) * img.height);
+                    let best = 0;
+                    for (let dy = -rPx; dy <= rPx; dy++) {
+                        for (let dx = -rPx; dx <= rPx; dx++) {
+                            const x = Math.max(0, Math.min(img.width - 1, cx + dx));
+                            const y = Math.max(0, Math.min(img.height - 1, cy + dy));
+                            const off = (y * img.width + x) * 4;
+                            const m = Math.max(
+                                img.data[off],
+                                img.data[off + 1],
+                                img.data[off + 2]
+                            );
+                            if (m > best) best = m;
+                        }
+                    }
+                    return best;
+                };
+
+                const passNodeCss = toCss(-65, -88);
+                const passEdgeMidCss = toCss(-40, -88);
+                const rejectNodeCss = toCss(15, -88);
+                const rejectEdgeMidCss = toCss(40, -88);
+
+                plot.setFilter({
+                    categories: { group_cat: ['g0'] },
+                    unselectedOpacity: 0.45,
+                });
+                // Wait for `filterExtraField1 = 'group_cat'` lazy GPU column stream to finish uploading
+                const extraColDl = performance.now() + 3000;
+                while (performance.now() < extraColDl) {
+                    const tm = diag.getTileManager();
+                    const shown = diag.tileStore.slots.filter(
+                        (s: any) => s?.visible && s.activeRows > 0 && s.buffers.has('group_cat')
+                    );
+                    if (shown.length > 0 && tm.loadingTiles.size === 0) break;
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitSettledFrame();
+                const preClick = {
+                    passNode: await readPeakLuma(passNodeCss),
+                    passEdge: await readPeakLuma(passEdgeMidCss),
+                    rejectNode: await readPeakLuma(rejectNodeCss),
+                    rejectEdge: await readPeakLuma(rejectEdgeMidCss),
+                };
+
+                await (plot as any).handleCanvasClick(hub10Css.x, hub10Css.y);
+                const isoDl = performance.now() + 3000;
+                while (performance.now() < isoDl && !(plot as any).hasActiveEgoIsolation) {
+                    await new Promise((r) => setTimeout(r, 20));
+                }
+                await waitSettledFrame();
+                const postClick = {
+                    hub10Node: await readPeakLuma(hub10Css),
+                    passNode: await readPeakLuma(passNodeCss),
+                    passEdge: await readPeakLuma(passEdgeMidCss),
+                    rejectNode: await readPeakLuma(rejectNodeCss),
+                    rejectEdge: await readPeakLuma(rejectEdgeMidCss),
+                };
+
+                plot.destroy();
+                return {
+                    groupCountNone,
+                    groupCountRangeDeg,
+                    nodeHighVisibleOnRange,
+                    nodeLowVisibleOnRange,
+                    groupCountRowList,
+                    groupCountOneGroup,
+                    pillsOneGroup,
+                    pillsSpatialAndRange,
+                    probedIds,
+                    pillsWhenOnlyRow10Selected,
+                    pillsWhenOnlyRow102Selected,
+                    focusHubWithoutLabelField,
+                    group2StillPresentDuringFocus10,
+                    focusHubWithLabelField,
+                    group2StillPresentWithLabelField,
+                    preClick,
+                    postClick,
+                    gpuStats: getGpuStats(),
+                };
+            },
+            { pref: expectedPowerPref, b64Data: b64 }
+        );
+
+        console.log('[Priority 2.1.1 Commit 2 Summary]', JSON.stringify(res));
+
+        // 1. Author-network group filter visibility: 9 -> 9 -> 9 -> 1
+        expect(res.groupCountNone).toBe(9);
+        expect(res.groupCountRangeDeg).toBe(9);
+        expect(res.nodeHighVisibleOnRange).toBe(true);
+        expect(res.nodeLowVisibleOnRange).toBe(false);
+        expect(res.groupCountRowList).toBe(9);
+        expect(res.groupCountOneGroup).toBe(1);
+        expect(res.pillsOneGroup).toEqual(['Group 3']);
+        expect(res.pillsSpatialAndRange).toEqual(['Group 0']);
+
+        // 2. Integer cluster IDs (`id: 10` on `Group 2`) never alias point `row_id = 10` (`g0`)
+        expect(res.probedIds.sort((a, b) => a - b)).toEqual([101, 201]);
+        expect(res.pillsWhenOnlyRow10Selected).toEqual(['Group 0']);
+        expect(res.pillsWhenOnlyRow102Selected).toEqual(['Group 2']);
+        expect(res.focusHubWithoutLabelField).toBeNull();
+        expect(res.group2StillPresentDuringFocus10).toBe(true);
+        expect(res.focusHubWithLabelField).toBe('Author Ten');
+        expect(res.group2StillPresentWithLabelField).toBe(true);
+
+        // 3. Mild-fade (`0.45`) clamps down to `focusUnselectedOpacity` (`0.12`) on click for BOTH points and static edges!
+        expect(res.preClick.passNode).toBeGreaterThan(200);
+        expect(res.preClick.passEdge).toBeGreaterThan(200);
+        expect(res.preClick.rejectNode).toBeGreaterThan(75);
+        expect(res.preClick.rejectEdge).toBeGreaterThan(85);
+        expect(res.postClick.hub10Node).toBeGreaterThan(200);
+        expect(res.postClick.passNode).toBeLessThan(res.preClick.rejectNode * 0.6);
+        expect(res.postClick.rejectNode).toBeLessThan(res.preClick.rejectNode * 0.6);
+        expect(Math.abs(res.postClick.rejectNode - res.postClick.passNode)).toBeLessThanOrEqual(6);
+        expect(res.postClick.passEdge).toBeLessThan(res.preClick.rejectEdge * 0.5);
+        expect(res.postClick.rejectEdge).toBeLessThan(res.preClick.rejectEdge * 0.5);
+        expect(Math.abs(res.postClick.rejectEdge - res.postClick.passEdge)).toBeLessThanOrEqual(6);
+
+        expect(res.gpuStats.liveDevices).toBe(0);
+        expect(res.gpuStats.liveBuffers).toBe(0);
+        expect(res.gpuStats.liveBytes).toBe(0);
+        expect(pageErrors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
     });
 });

@@ -771,7 +771,7 @@ export function packGlobalFilterUniforms(
     const unselectedOpacity =
         egoOp !== null
             ? hasAnyUserFilter && userUnselectedOpacity > 1e-4
-                ? userUnselectedOpacity
+                ? Math.min(userUnselectedOpacity, egoOp)
                 : egoOp
             : userUnselectedOpacity;
 
