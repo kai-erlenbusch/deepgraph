@@ -583,7 +583,7 @@ export class ViewState {
         tileStore: TileGpuStore,
         session: DatasetSession,
         animateAxes = true,
-        resetExhaustedFailures = false
+        resetExhaustedFailures: ReadonlyArray<string> | boolean = false
     ): void {
         const isOptical = this.pipeline === 'optical';
         const isColorCategorical = Boolean(

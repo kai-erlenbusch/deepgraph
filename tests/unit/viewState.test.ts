@@ -1012,6 +1012,31 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             assert.deepEqual(failedCalls, [['ax3', 'c3']]);
             assert.deepEqual(reqHistory[reqHistory.length - 1], ['ax3', 'c2', 'xy_u16']);
 
+            // Initial-load 0-tile column failure (when `pendingLanes === null` because `updateEncoding` ran before
+            // the first slot existed, and initial tiles uploaded only `xy_u16` after 4 failed column attempts):
+            const coldStore = new TileGpuStore(mockDevice, { minX: -1, maxX: 1, minY: -1, maxY: 1 }, 64);
+            coldStore.setArchiveMode(true, ['c1', 'c2']);
+            const coldFailed: string[][] = [];
+            coldStore.onPendingLanesFailed = (cols) => coldFailed.push([...cols].sort());
+            coldStore.updateEncoding(
+                { ...coldStore.currentConfig, color: { field: 'c1', range: 'viridis', domain: [0, 1] } },
+                false
+            );
+            assert.equal(coldStore.hasPendingLanesState, false);
+            const xyOnlyTile: any = {
+                key: '0/0/0',
+                numRows: 4,
+                needsUpdate: true,
+                columns: { xy_u16: new Uint32Array([1, 2, 3, 4]).buffer },
+            };
+            coldStore.updateVisibleTiles([xyOnlyTile], false); // retries still pending -> no error yet
+            assert.equal(coldFailed.length, 0);
+            coldStore.updateVisibleTiles([xyOnlyTile], true); // retries exhausted -> fires error once!
+            assert.deepEqual(coldFailed, [['c1', 'xy_u16']]);
+            coldStore.updateVisibleTiles([xyOnlyTile], true); // idempotent at rest!
+            assert.equal(coldFailed.length, 1);
+            coldStore.dispose();
+
             store.dispose();
         } finally {
             if (prevUsage === undefined) delete (globalThis as any).GPUBufferUsage;

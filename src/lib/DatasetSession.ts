@@ -271,7 +271,10 @@ export class DatasetSession {
         this.tileClient.cacheChanged = val;
     }
 
-    public setRequestedColumns(cols: string[], resetExhaustedFailures = false): void {
+    public setRequestedColumns(
+        cols: string[],
+        resetExhaustedFailures: ReadonlyArray<string> | boolean = false
+    ): void {
         this.tileClient.setRequestedColumns(cols, resetExhaustedFailures);
     }
 

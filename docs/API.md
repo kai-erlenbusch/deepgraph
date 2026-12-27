@@ -279,7 +279,7 @@ interface LabelStyleOptions {
 
 | Method | Signature | Description |
 | :--- | :--- | :--- |
-| **`load`** | `load(source: TileSource, opts?: LoadDatasetOptions): Promise<DatasetMetadataSummary>` | Disposes previous dataset GPU buffers, validates the `.arrowtiles` (`v0.1` or legacy `v0.0`) archive using a single `PMTiles` instance and monotonic load-generation token (rejecting superseded in-flight loads with `DOMException(..., 'AbortError')`), resolves `opts.preset`, and streams active columns lazily. |
+| **`load`** | `load(source: TileSource, opts?: LoadDatasetOptions): Promise<DatasetMetadataSummary>` | Disposes previous dataset GPU buffers, validates the `.arrowtiles` (`v0.1`, `v0.2`, or legacy `v0.0`) archive using a single `PMTiles` instance and monotonic load-generation token (rejecting superseded in-flight loads with `DOMException(..., 'AbortError')`), resolves `opts.preset`, and streams active columns lazily. |
 | **`setEncoding`** | `setEncoding(encoding: DeepgraphEncoding): void` | Updates visual channel mappings, axis/color/size domains, `flipY`, or aggregation mode. Axis changes animate smoothly over 2 seconds in WGSL; domain/scale tweaks apply in `0 ms` via GPU uniforms. |
 | **`getEncoding`** | `getEncoding(): DeepgraphEncoding` | Returns a copy of the active declarative encoding. |
 | **`setViewOptions`** | `setViewOptions(patch: ViewOptionsPatch): void` | Low-level pipeline (`'cartesian' \| 'optical'`), channel/domain, multiscale (`pointSize`, `zoomBalance`, `pointOpacity`, `exposure`), and `detailOffset` controls. |

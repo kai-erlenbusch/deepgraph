@@ -1623,9 +1623,19 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
             assert.equal(v02Sel3.totalMatched, expectedZ1Rows, 'v0.2 subsequent selection must remain exact');
             assert.equal(new Set(v02Sel1.rowIds).size, expectedZ1Rows);
 
-            // Zoom to Z=3 to load remaining tiles, then apply row filter -> must upgrade Z=0..1 tiles to include cat_group!
+            // Zoom to Z=3 to load remaining tiles, then run `queryLoadedSpatialSelection` AND `setRowIdFilter`
+            // CONCURRENTLY to prove single-owner `tileIndexWorker` upgrade never double-counts across workers!
             await waitLoaded(v02Later, 3);
-            const v02FiltLater = await v02Later.setRowIdFilter(filterIds);
+            const [v02SelDuringUpgrade, v02FiltLater] = await Promise.all([
+                v02Later.queryLoadedSpatialSelection({ rect: fullRect, effectiveFlipY: false }),
+                v02Later.setRowIdFilter(filterIds),
+            ]);
+            assert.equal(
+                v02SelDuringUpgrade.totalMatched,
+                240,
+                'concurrent selection during category-index upgrade must never double-count across workers'
+            );
+            assert.equal(new Set(v02SelDuringUpgrade.rowIds).size, 240);
             assert.deepEqual(
                 collectActiveCatCodes(v02FiltLater.catBitsets),
                 expectedCats,
@@ -1785,24 +1795,57 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                     assert.equal((client as any).tileCols.get(t.key)?.has('val_f32'), true);
                 }
             }
-            // Extra getVisibleTiles polls after exhaustion issue ZERO more requests!
+            // Extra getVisibleTiles polls AND unrelated/pending column requests (`resetExhaustedFailures` scoped
+            // strictly to newly picked columns) issue ZERO extra retries on exhausted ('0/0/0', 'val_f32')!
             client.getVisibleTiles(box, 1, false, true, true);
-            await new Promise((r) => setTimeout(r, 100));
-            assert.equal(badAttemptTimes.length, 4);
-
-            // 2. Switch to another column (`val_i16`): tile `0/0/0` is STILL alive and loads `val_i16`!
-            assert.ok(laneValI16 >= 0);
-            client.setRequestedColumns(['xy_u16', 'val_i16']);
-            const dl2 = Date.now() + 3000;
-            while (client.hasPendingColumnAppends && Date.now() < dl2) {
+            client.setRequestedColumns(['xy_u16', 'val_f32'], []);
+            client.setRequestedColumns(['xy_u16', 'val_f32', 'val_i16'], ['val_i16']);
+            const dlPendingI16 = Date.now() + 3000;
+            while (client.hasPendingColumnAppends && Date.now() < dlPendingI16) {
                 await new Promise((r) => setTimeout(r, 15));
             }
+            await new Promise((r) => setTimeout(r, 80));
+            assert.equal(
+                badAttemptTimes.length,
+                4,
+                'unrelated view/column changes must NOT re-trigger exhausted (0/0/0, val_f32) retries'
+            );
+
+            // 2. Switch cleanly to `val_i16` (pruning `val_f32`), then verify HTTP 500 & 404 retry caps too!
+            assert.ok(laneValI16 >= 0);
+            client.setRequestedColumns(['xy_u16', 'val_i16']);
             assert.equal((client as any).tileCols.get('0/0/0')?.has('val_i16'), true);
+
+            for (const httpFault of ['500', '404'] as const) {
+                faultMode = httpFault;
+                warnings.length = 0;
+                badAttemptTimes.length = 0;
+                client.setRequestedColumns(['xy_u16', 'val_f32'], ['val_f32']);
+                const dlHttp = Date.now() + 6000;
+                while (client.hasPendingColumnAppends && Date.now() < dlHttp) {
+                    if (client.cacheChanged) {
+                        client.cacheChanged = false;
+                        client.getVisibleTiles(box, 1, false, true, true);
+                    }
+                    await new Promise((r) => setTimeout(r, 30));
+                }
+                assert.equal(
+                    badAttemptTimes.length,
+                    4,
+                    `HTTP ${httpFault} on (0/0/0, val_f32) must stop at 4 tries`
+                );
+                assert.equal((client as any).deadTiles.size, 0);
+                assert.equal(
+                    warnings.some((w) => w.includes('0/0/0') && w.includes('val_f32')),
+                    true
+                );
+                client.setRequestedColumns(['xy_u16', 'val_i16'], ['val_i16']);
+            }
 
             // 3. Clear fault and pick `val_f32` again later -> `0/0/0` tries `val_f32` again and succeeds!
             faultMode = 'none';
             badAttemptTimes.length = 0;
-            client.setRequestedColumns(['xy_u16', 'val_f32']);
+            client.setRequestedColumns(['xy_u16', 'val_f32'], ['val_f32']);
             const dl3 = Date.now() + 3000;
             while (client.hasPendingColumnAppends && Date.now() < dl3) {
                 await new Promise((r) => setTimeout(r, 15));

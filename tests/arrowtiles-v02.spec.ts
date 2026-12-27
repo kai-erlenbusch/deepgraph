@@ -1692,14 +1692,20 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
       expect(hitTarget).not.toBeNull();
       expect(hitTarget!.clickKeys.length).toBe(5); // all 5 user columns on full pickAt/click
 
-      // Reset back to spatial axes and test Item 8 (`hoverFields`) on live GPU canvas hover
-      // BEFORE any full `pickAt` warms `allColLanes` on `__item5Plot`'s workers!
-      await page.evaluate(async () => {
+      // Reset back to spatial axes (first verifying `canApplyFilterOnGpu` returns `true` immediately
+      // on `Chart -> Spatial + new unloaded size 'val_f32'` while `pendingLanes` is in flight, matching `v0.1`!)
+      // and test Item 8 (`hoverFields`) on live GPU canvas hover BEFORE any full `pickAt` warms `allColLanes`!
+      const duringReturnToSpatialCanTwoExtra = await page.evaluate(async () => {
         const plot = (window as any).__item5Plot;
         const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
         const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
         const tm = diag.getTileManager();
         const store = diag.tileStore;
+        // Wait for the chart axes `val_i16` / `val_f64` to promote into `currentConfig` first
+        let dl = performance.now() + 10_000;
+        while (performance.now() < dl && store.hasPendingLanesState) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
         plot.setEncoding({
           x: null,
           y: null,
@@ -1709,7 +1715,10 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
           pointShape: 'disc',
           pointSize: 4.0,
         });
-        const dl = performance.now() + 10_000;
+        const canDuringReturnToSpatial = plot.canApplyFilterOnGpu({
+          ranges: { cat_group: [0, 2], sort_val: [-100, 100] },
+        });
+        dl = performance.now() + 10_000;
         while (performance.now() < dl) {
           if (
             tm.loadingTiles.size === 0 &&
@@ -1723,7 +1732,9 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
           await new Promise((r) => setTimeout(r, 20));
         }
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return canDuringReturnToSpatial;
       });
+      expect(duringReturnToSpatialCanTwoExtra).toBe(true);
 
       const stageBox = await page.locator('#stage').boundingBox();
       expect(stageBox).not.toBeNull();
@@ -1989,6 +2000,17 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
       expect(resDamaged.deadTiles).toBe(0);
       expect(consoleWarnings.some((w) => w.includes('0/0/0') && w.includes('val_f64'))).toBe(true);
 
+      // While faultInjector is STILL active on `(0/0/0, val_f64)`, verify that unrelated `setViewOptions`,
+      // `setFilter`, and switching AWAY to `sort_val` do NOT trigger a 5th retry on `(0/0/0, val_f64)`!
+      await page.evaluate(async () => {
+        const plot = (window as any).__failPlot;
+        plot.setViewOptions({ pointSize: 2.5 });
+        plot.setFilter({ rect: { minX: -10, maxX: 10, minY: -10, maxY: 10 } });
+        plot.setFilter(null);
+        await new Promise((r) => setTimeout(r, 120));
+      });
+      expect(damagedRootTimestamps.length).toBe(4);
+
       // Switch to `sort_val` -> tile `0/0/0` still appears (`240` rows)!
       // Then clear faultInjector and pick `val_f64` again later -> `val_f64` is tried again and all `240` rows appear!
       rangeSrv.setFaultInjector(null);
@@ -2052,6 +2074,63 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
       expect(resRecover.pointsInSortVal).toBe(240);
       expect(resRecover.pointsInRecoveredValF64).toBe(240);
       expect(resRecover.pointsInRecoveredValF32).toBe(240);
+
+      // 2D: Initial-load 0-tile column failure (`Deepgraph.create` opened directly on HTTP 500 `val_f32`
+      // when `pendingLanes === null`) must emit `'error'`, keep `deadTiles.size === 0`, and render all
+      // `240` rows as soon as the user switches to `sort_val`!
+      rangeSrv.setFaultInjector((req) => (findFirstOverlap([req], valF32Pieces) ? { status: 500 } : null));
+      const resInitialFail = await page.evaluate(
+        async ({ u, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const errs: string[] = [];
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u,
+            powerPreference: pref,
+            detailOffset: 3,
+            encoding: {
+              color: { field: 'val_f32', scale: 'plasma' },
+              size: { field: 'x_u16', range: [2.0, 4.0] },
+              aggregation: 'points',
+              pointShape: 'disc',
+            },
+          });
+          plot.on('error', (e) => errs.push(e.message));
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          let dl = performance.now() + 15_000;
+          while (performance.now() < dl) {
+            if (tm.loadingTiles.size === 0 && !tm.hasPendingColumnAppends && errs.length > 0) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const deadAfterFail = tm.deadTiles.size;
+          const ptsDuringFail = store.getActivePointsCount();
+
+          // Switch to healthy `sort_val` -> all 240 rows appear!
+          plot.setEncoding({ color: { field: 'sort_val', scale: 'viridis' } });
+          dl = performance.now() + 10_000;
+          while (performance.now() < dl) {
+            if (!tm.hasPendingColumnAppends && !store.hasPendingLanesState && store.getActivePointsCount() === 240) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const ptsInSortVal = store.getActivePointsCount();
+          plot.destroy();
+          return { errs, deadAfterFail, ptsDuringFail, ptsInSortVal };
+        },
+        { u: urlV02, pref: expectedPowerPref }
+      );
+      rangeSrv.setFaultInjector(null);
+      expect(resInitialFail.errs.length).toBe(1);
+      expect(resInitialFail.errs[0]).toContain('val_f32');
+      expect(resInitialFail.deadAfterFail).toBe(0);
+      expect(resInitialFail.ptsDuringFail).toBe(0);
+      expect(resInitialFail.ptsInSortVal).toBe(240);
 
       // =====================================================================
       // ITEM 3 & ITEM 4:
@@ -2197,7 +2276,20 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
               }
             }
 
-            await plot.setFilteredRowIds(chosenIds);
+            const expectedPostZoomPts = store.getActivePointsCount();
+            plot.setFilter({
+              rect: {
+                minX: db.min_x - 1,
+                maxX: db.max_x + 1,
+                minY: db.min_y - 1,
+                maxY: db.max_y + 1,
+              },
+            });
+            const [selDuringUpgrade] = await Promise.all([
+              plot.getSelectedRowIds(),
+              plot.setFilteredRowIds(chosenIds),
+            ]);
+            plot.setFilter(null);
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
             const catCols = Object.keys(meta.categories).sort();
@@ -2215,9 +2307,25 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
               categoryLabelsByCol[col] = presentLabels;
             }
 
+            await plot.setFilteredRowIds(null);
+            plot.setFilter({
+              rect: {
+                minX: db.min_x - 1,
+                maxX: db.max_x + 1,
+                minY: db.min_y - 1,
+                maxY: db.max_y + 1,
+              },
+            });
+            const selPostUpgradeClear = await plot.getSelectedRowIds();
+            plot.setFilter(null);
+
             plot.destroy();
             return {
               expectedLoadedPts,
+              expectedPostZoomPts,
+              selDuringUpgradeLen: selDuringUpgrade.rowIds.length,
+              selDuringUpgradeUnique: new Set(selDuringUpgrade.rowIds).size,
+              selPostUpgradeClearTotal: selPostUpgradeClear.totalMatched,
               selATotal: selA.totalMatched,
               selBTotal: selB.totalMatched,
               selAfterTotal: selAfter.totalMatched,
@@ -2266,6 +2374,10 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
       expect(v02SwitchedLater.uniqueIdsA).toBe(v02SwitchedLater.expectedLoadedPts);
       expect(v02SwitchedLater.categoryCountsByCol).toEqual(v01StartOn.categoryCountsByCol);
       expect(v02SwitchedLater.categoryLabelsByCol).toEqual(v01StartOn.categoryLabelsByCol);
+      for (const r of [v01StartOn, v01SwitchedLater, v02StartOn, v02SwitchedLater]) {
+        expect(r.selDuringUpgradeUnique).toBe(r.selDuringUpgradeLen);
+        expect(r.selPostUpgradeClearTotal).toBe(r.expectedPostZoomPts);
+      }
       console.log(
         '[Item 3 & 4 — 0.1 vs 0.2 Category Counts & Concurrent Selection Parity]',
         JSON.stringify({

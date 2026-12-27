@@ -526,6 +526,7 @@ export class TileGpuStore {
         extraFilterField2: string;
         requiredColumns: string[];
     } | null = null;
+    private emittedZeroReadyErrorSig = '';
     public categoricalPalette: readonly number[] = DEFAULT_CATEGORICAL_PALETTE;
     public customColorStops: number[] = [];
     public paletteDirty = true;
@@ -603,6 +604,7 @@ export class TileGpuStore {
         this.isLanesMode = false;
         this.validSchemaColumns.clear();
         this.pendingLanes = null;
+        this.emittedZeroReadyErrorSig = '';
     }
 
     public setArchiveMode(isLanes: boolean, schemaFields: ReadonlyArray<string>): void {
@@ -719,6 +721,9 @@ export class TileGpuStore {
         if (!changed && !this.pendingLanes) {
             return { changed: false, cols: this.getRequestedColumns() };
         }
+        if (changed) {
+            this.emittedZeroReadyErrorSig = '';
+        }
         const targetConfig = this.pendingLanes?.targetConfig ?? this.currentConfig;
         const requiredColumns = this.collectRequiredColumns(
             targetConfig,
@@ -825,6 +830,15 @@ export class TileGpuStore {
         this.transitionT = p * p * (3.0 - 2.0 * p);
     }
 
+    private refreshPendingLanesRequiredColumns(): void {
+        if (!this.pendingLanes) return;
+        this.pendingLanes.requiredColumns = this.collectRequiredColumns(
+            this.pendingLanes.targetConfig ?? this.currentConfig,
+            this.pendingLanes.extraFilterField1,
+            this.pendingLanes.extraFilterField2
+        );
+    }
+
     private advanceCompletedTransitions(nowMs: number): void {
         while (this.isTransitioning && this.rawMoveProgress(nowMs) >= 1.0) {
             if (this.queuedAxes) {
@@ -839,12 +853,14 @@ export class TileGpuStore {
                 this.transitionT = nextP * nextP * (3.0 - 2.0 * nextP);
                 this.onQueuedAxesApplied?.();
                 this.hideSlotsMissingAxes();
+                this.refreshPendingLanesRequiredColumns();
                 this.onRequestedColumnsChanged?.(this.getRequestedColumns());
             } else {
                 this.isTransitioning = false;
                 this.transitionT = 1.0;
                 this.transitionDurationMs = AXIS_MOVE_MS;
                 this.previousConfig = this.currentConfig;
+                this.refreshPendingLanesRequiredColumns();
                 this.pruneUnusedColumnBuffers();
                 this.onRequestedColumnsChanged?.(this.getRequestedColumns());
                 break;
@@ -873,6 +889,9 @@ export class TileGpuStore {
         visualPatch?: Record<string, any>,
         skipPendingCheck = false
     ): string[] {
+        if (!skipPendingCheck) {
+            this.emittedZeroReadyErrorSig = '';
+        }
         if (!skipPendingCheck && this.isLanesMode) {
             const extra1 = this.pendingLanes
                 ? this.pendingLanes.extraFilterField1
@@ -1426,6 +1445,26 @@ export class TileGpuStore {
                     this.onRequestedColumnsChanged?.(this.getRequestedColumns());
                 }
             }
+        } else if (this.isLanesMode) {
+            let nonEmptyVisibleCount = 0;
+            let visibleReadyCount = 0;
+            for (const tile of visibleTiles) {
+                const slotIdx = this.tileKeyToSlot.get(tile.key);
+                const slot = slotIdx !== undefined ? this.slots[slotIdx] : null;
+                if (!slot || slot.activeRows <= 0 || !slot.buffers.has('xy_u16')) continue;
+                nonEmptyVisibleCount++;
+                if (slot.visible) visibleReadyCount++;
+            }
+            if (visibleReadyCount > 0) {
+                this.emittedZeroReadyErrorSig = '';
+            } else if (canForcePromotePending && !hasPendingUpdates && nonEmptyVisibleCount > 0) {
+                const activeCols = this.getActiveColumns();
+                const sig = activeCols.slice().sort().join('\0');
+                if (this.emittedZeroReadyErrorSig !== sig) {
+                    this.emittedZeroReadyErrorSig = sig;
+                    this.onPendingLanesFailed?.(activeCols);
+                }
+            }
         }
 
         return hasPendingUpdates;
@@ -1470,6 +1509,7 @@ export class TileGpuStore {
         }
         this.tileKeyToSlot.clear();
         this.resetTransition();
+        this.emittedZeroReadyErrorSig = '';
         this.tileClearGeneration = (this.tileClearGeneration + 1) >>> 0;
         this.currentDiscScaleFactor = 1.0;
         this.lastTargetDiscScaleFactor = 1.0;
