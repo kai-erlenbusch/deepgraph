@@ -975,18 +975,305 @@ export function validateV02LaneCatalog(
     };
 }
 
+export interface ArchiveInspectOptions {
+    headerMaxZoom?: number;
+    presetName?: string;
+    fallbackStats?: Record<string, { min: number; max: number }>;
+    fallbackRootBounds?: { minX: number; maxX: number; minY: number; maxY: number };
+    discretePatternSource?: string;
+    discretePatternFlags?: string;
+    presetKeepColumns?: string[];
+    explicitKeepColumns?: string[];
+}
+
+export interface SynthesizedSessionMetadata {
+    archiveMaxZoom: number;
+    rootBounds: { minX: number; maxX: number; minY: number; maxY: number };
+    dataBounds?: { min_x: number; max_x: number; min_y: number; max_y: number };
+    schemaFields: string[];
+    stats: Record<string, any>;
+    categories: Record<string, string[]>;
+    colOrigins: Record<string, number>;
+    keepColumns: string[];
+    embeddedView: {
+        mode?: string;
+        colorField?: string;
+        colorMin?: number;
+        colorMax?: number;
+        sizeField?: string;
+        sizeMin?: number;
+        sizeMax?: number;
+        colorScale?: any;
+        preserveAspect: boolean;
+        xField?: string;
+        yField?: string;
+    };
+    pyramidSummary: string;
+    format: string;
+    version: string;
+    tiling: string;
+    totalRows?: number;
+    droppedRows?: number;
+    droppedColumns?: string[];
+    presetName?: string;
+}
+
 export interface InspectedArchiveMetadata {
     isLegacyV00: boolean;
     isV02: boolean;
     schemaBuffer: ArrayBuffer | null;
     parsedSchema: ParsedArrowSchemaField[];
     v02Catalog: ValidatedV02Catalog | null;
+    sessionData: SynthesizedSessionMetadata;
+}
+
+const DEFAULT_DISCRETE_CLUSTER_RE = /^(clusters?(_|$)|cat_|label|class)/i;
+
+function formatPyramidSummaryInCodec(
+    metadata: Record<string, any> | null | undefined,
+    isLegacyV00: boolean
+): string {
+    let priorityText = isLegacyV00 ? 'Priority: legacy v0.0' : 'Priority: unknown';
+    const prio = metadata?.priority;
+    if (prio && typeof prio === 'object') {
+        if (prio.kind === 'random') {
+            priorityText = `Priority: random (seed=${prio.seed ?? 42})`;
+        } else if (prio.kind === 'column') {
+            priorityText = `Priority: ${String(prio.column ?? '?')} ${String(prio.order ?? 'asc').toUpperCase()}`;
+        } else if (prio.kind) {
+            priorityText = `Priority: ${String(prio.kind)}`;
+        }
+    }
+    let samplingText = isLegacyV00 ? 'Sampling: legacy v0.0' : 'Sampling: unknown';
+    if (typeof metadata?.sampling === 'string' && metadata.sampling.length > 0) {
+        if (
+            metadata.sampling === 'even_coverage' &&
+            Number.isFinite(Number(metadata.grid_size))
+        ) {
+            samplingText = `Sampling: even_coverage (${Number(metadata.grid_size)}x${Number(metadata.grid_size)})`;
+        } else {
+            samplingText = `Sampling: ${metadata.sampling}`;
+        }
+    }
+    return `${priorityText} | ${samplingText}`;
+}
+
+function synthesizeSessionMetadata(
+    rawMeta: Record<string, any>,
+    parsedStatsRaw: Record<string, any> | undefined,
+    isLegacyV00: boolean,
+    parsedSchema: ParsedArrowSchemaField[],
+    opts?: ArchiveInspectOptions
+): SynthesizedSessionMetadata {
+    const archiveMaxZoom = isLegacyV00
+        ? opts?.headerMaxZoom !== undefined && opts.headerMaxZoom <= 20
+            ? opts.headerMaxZoom
+            : 14
+        : Math.max(0, Math.min(20, opts?.headerMaxZoom ?? 14));
+
+    const viewObj =
+        rawMeta && typeof rawMeta.view === 'object' && rawMeta.view !== null
+            ? rawMeta.view
+            : rawMeta;
+
+    const mergedStats: Record<string, any> = {};
+    if (opts?.fallbackStats) {
+        for (const [k, v] of Object.entries(opts.fallbackStats)) {
+            mergedStats[k] = { type: 'numeric', min: v.min, max: v.max };
+        }
+    }
+    const categories: Record<string, string[]> = {};
+    if (parsedStatsRaw && typeof parsedStatsRaw === 'object') {
+        for (const [colName, colStat] of Object.entries<any>(parsedStatsRaw)) {
+            if (!colStat || typeof colStat !== 'object') continue;
+            if (colStat.type === 'categorical' && Array.isArray(colStat.categories)) {
+                const labels = colStat.categories.map((c: any) => String(c));
+                categories[colName] = labels;
+                const validCounts =
+                    Array.isArray(colStat.counts) &&
+                    colStat.counts.length === labels.length &&
+                    colStat.counts.every(
+                        (c: unknown) => typeof c === 'number' && Number.isInteger(c) && c >= 0
+                    )
+                        ? colStat.counts.map((c: number) => Number(c))
+                        : undefined;
+                mergedStats[colName] = {
+                    type: 'categorical',
+                    categories: labels,
+                    ...(validCounts ? { counts: validCounts } : {}),
+                    null_count:
+                        typeof colStat.null_count === 'number' ? colStat.null_count : undefined,
+                };
+            } else if (Number.isFinite(colStat.min) && Number.isFinite(colStat.max)) {
+                mergedStats[colName] = {
+                    type: 'numeric',
+                    min: Number(colStat.min),
+                    max: Number(colStat.max),
+                    null_count:
+                        typeof colStat.null_count === 'number' ? colStat.null_count : undefined,
+                };
+            }
+        }
+    }
+
+    const parseOptNum = (val: unknown): number | undefined => {
+        if (val === undefined || val === null || val === '') return undefined;
+        const n = Number(val);
+        return Number.isFinite(n) ? n : undefined;
+    };
+
+    const embeddedView = {
+        mode: viewObj?.mode ?? rawMeta.mode,
+        colorField: viewObj?.colorField ?? rawMeta.colorField,
+        colorMin: parseOptNum(viewObj?.colorMin ?? rawMeta.colorMin),
+        colorMax: parseOptNum(viewObj?.colorMax ?? rawMeta.colorMax),
+        sizeField: viewObj?.sizeField ?? rawMeta.sizeField,
+        sizeMin: parseOptNum(viewObj?.sizeMin ?? rawMeta.sizeMin),
+        sizeMax: parseOptNum(viewObj?.sizeMax ?? rawMeta.sizeMax),
+        colorScale: viewObj?.colorScale ?? rawMeta.colorScale,
+        preserveAspect: viewObj?.preserveAspect ?? true,
+        xField: viewObj?.xField ?? rawMeta.xField,
+        yField: viewObj?.yField ?? rawMeta.yField,
+    };
+
+    const initialBounds = { minX: -1.0, maxX: 1.0, minY: -1.0, maxY: 1.0 };
+    let rootBounds = opts?.fallbackRootBounds ?? initialBounds;
+    let dataBounds: { min_x: number; max_x: number; min_y: number; max_y: number } | undefined;
+    const rawBounds = rawMeta.bounds;
+    if (
+        rawBounds &&
+        typeof rawBounds === 'object' &&
+        Number.isFinite(rawBounds.min_x) &&
+        Number.isFinite(rawBounds.max_x) &&
+        Number.isFinite(rawBounds.min_y) &&
+        Number.isFinite(rawBounds.max_y)
+    ) {
+        dataBounds = {
+            min_x: Number(rawBounds.min_x),
+            max_x: Number(rawBounds.max_x),
+            min_y: Number(rawBounds.min_y),
+            max_y: Number(rawBounds.max_y),
+        };
+        if (embeddedView.preserveAspect !== false) {
+            const spanX = Math.max(1e-9, dataBounds.max_x - dataBounds.min_x);
+            const spanY = Math.max(1e-9, dataBounds.max_y - dataBounds.min_y);
+            const dataAspect = spanX / spanY;
+            if (dataAspect > 2.0) {
+                const halfW = 2.0;
+                const halfH = Math.max(0.1, 2.0 / dataAspect);
+                rootBounds = { minX: -halfW, maxX: halfW, minY: -halfH, maxY: halfH };
+            } else {
+                const halfH = 1.0;
+                const halfW = Math.max(0.1, dataAspect);
+                rootBounds = { minX: -halfW, maxX: halfW, minY: -halfH, maxY: halfH };
+            }
+        }
+    }
+
+    const intFieldNames = new Set<string>();
+    for (const f of parsedSchema) {
+        if (/^(u?int(8|16|32|64))$/i.test(f.type)) intFieldNames.add(f.name);
+    }
+    const schemaFields = parsedSchema
+        .filter(
+            (f) =>
+                f.name !== 'x_u16' &&
+                f.name !== 'y_u16' &&
+                f.name !== 'z' &&
+                f.name !== 'row_id' &&
+                !/^(utf8|largeutf8|utf8view|binary|largebinary|binaryview|fixedsizebinary)$/i.test(
+                    f.type
+                )
+        )
+        .map((f) => f.name);
+
+    const discreteRe = opts?.discretePatternSource
+        ? new RegExp(opts.discretePatternSource, opts.discretePatternFlags ?? '')
+        : DEFAULT_DISCRETE_CLUSTER_RE;
+    for (const colName of schemaFields) {
+        if (categories[colName] || !intFieldNames.has(colName) || !discreteRe.test(colName)) {
+            continue;
+        }
+        const st = mergedStats[colName];
+        if (
+            st &&
+            st.type !== 'categorical' &&
+            Number.isFinite(st.min) &&
+            Number.isFinite(st.max) &&
+            st.min >= 0 &&
+            st.max >= st.min &&
+            st.max < 256 &&
+            Number.isInteger(st.min) &&
+            Number.isInteger(st.max)
+        ) {
+            const labels: string[] = [];
+            for (let k = 0; k <= st.max; k++) labels.push(String(k));
+            categories[colName] = labels;
+        }
+    }
+
+    const excludedRtoCols = new Set<string>(['x_u16', 'y_u16', 'z', 'row_id']);
+    const colOrigins: Record<string, number> = {};
+    for (const f of parsedSchema) {
+        if (excludedRtoCols.has(f.name) || categories[f.name]) continue;
+        const st = mergedStats[f.name];
+        if (
+            !st ||
+            st.type === 'categorical' ||
+            !Number.isFinite(st.min) ||
+            !Number.isFinite(st.max)
+        ) {
+            continue;
+        }
+        const isTemporal = /^(date(32|64)?|timestamp)$/i.test(f.type);
+        const maxAbs = Math.max(Math.abs(st.min), Math.abs(st.max));
+        const isNarrowHighOffset =
+            maxAbs > 1e5 && st.max >= st.min && st.max - st.min < maxAbs * 1e-3;
+        if ((isTemporal || isNarrowHighOffset) && st.min !== 0) {
+            colOrigins[f.name] = st.min;
+        }
+    }
+
+    const validSchemaSet = new Set(schemaFields);
+    const resolvedKeepSet = new Set<string>();
+    for (const list of [opts?.presetKeepColumns, opts?.explicitKeepColumns]) {
+        if (!Array.isArray(list)) continue;
+        for (const col of list) {
+            if (typeof col === 'string' && validSchemaSet.has(col)) resolvedKeepSet.add(col);
+        }
+    }
+
+    return {
+        archiveMaxZoom,
+        rootBounds,
+        dataBounds,
+        schemaFields,
+        stats: mergedStats,
+        categories,
+        colOrigins,
+        keepColumns: Array.from(resolvedKeepSet),
+        embeddedView,
+        pyramidSummary: formatPyramidSummaryInCodec(rawMeta, isLegacyV00),
+        format: String(rawMeta.format ?? 'arrowtiles'),
+        version: isLegacyV00 ? '0.0' : String(rawMeta.version ?? '0.1'),
+        tiling: String(rawMeta.tiling ?? 'quadtree-2d'),
+        totalRows: typeof rawMeta.total_rows === 'number' ? rawMeta.total_rows : undefined,
+        droppedRows: typeof rawMeta.dropped_rows === 'number' ? rawMeta.dropped_rows : undefined,
+        droppedColumns: Array.isArray(rawMeta.dropped_columns)
+            ? rawMeta.dropped_columns
+            : undefined,
+        presetName: opts?.presetName,
+    };
 }
 
 export function inspectArchiveMetadata(
     rawMeta: Record<string, any>,
-    parsedStatsRaw?: Record<string, any>
+    parsedStatsRaw?: Record<string, any>,
+    opts?: ArchiveInspectOptions
 ): InspectedArchiveMetadata {
+    const statsObj =
+        parsedStatsRaw ??
+        (typeof rawMeta?.stats === 'string' ? JSON.parse(rawMeta.stats) : rawMeta?.stats);
     const { isLegacyV00, isV02, rawLaneSpecs } = validateArchiveHeaderMetadata(rawMeta);
     if (isV02) {
         const parsedLaneFields = rawLaneSpecs.map((l) => parseArrowSchemaFields(l.schemaBytes));
@@ -994,7 +1281,7 @@ export function inspectArchiveMetadata(
             rawMeta,
             rawLaneSpecs,
             parsedLaneFields,
-            parsedStatsRaw ?? rawMeta.stats
+            statsObj
         );
         return {
             isLegacyV00: false,
@@ -1002,6 +1289,13 @@ export function inspectArchiveMetadata(
             schemaBuffer: null,
             parsedSchema: v02Catalog.columnFields,
             v02Catalog,
+            sessionData: synthesizeSessionMetadata(
+                rawMeta,
+                statsObj,
+                false,
+                v02Catalog.columnFields,
+                opts
+            ),
         };
     }
 
@@ -1038,6 +1332,7 @@ export function inspectArchiveMetadata(
         schemaBuffer: schemaBytes ? (schemaBytes.slice().buffer as ArrayBuffer) : null,
         parsedSchema,
         v02Catalog: null,
+        sessionData: synthesizeSessionMetadata(rawMeta, statsObj, isLegacyV00, parsedSchema, opts),
     };
 }
 

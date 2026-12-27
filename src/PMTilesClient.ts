@@ -1,25 +1,284 @@
 import {
     PMTiles,
     Compression,
+    EtagMismatch,
     FileSource,
     FetchSource,
     SharedPromiseCache,
+    findTile,
+    zxyToTileId,
     type Source,
     type RangeResponse,
 } from 'pmtiles';
 import PQueue from 'p-queue';
 import { decompressSync } from 'fflate';
 import type { BoundingBox, CustomRangeSource, TileSource } from './lib/types.ts';
-import type { InspectedArchiveMetadata, WorkerSpatialQuerySpec } from './workerCodec.ts';
+import type {
+    ArchiveInspectOptions,
+    InspectedArchiveMetadata,
+    WorkerSpatialQuerySpec,
+} from './workerCodec.ts';
 
 const MAX_COL_POOL_PER_COLUMN = 8;
 const MAX_COL_POOL_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB total cap across recycled column ArrayBuffers
-const MAX_RAW_PICK_CACHE_ENTRIES = 8;
-const MAX_RAW_PICK_CACHE_BYTES = 24 * 1024 * 1024; // 24 MiB hard cap for compressed pick tile LRU
+const MAX_RAW_PICK_CACHE_ENTRIES = 256;
+const MAX_RAW_PICK_CACHE_BYTES = 24 * 1024 * 1024; // 24 MiB hard cap for compressed pick piece LRU
 const MAX_TILE_FAILURE_ATTEMPTS = 4;
 const BASE_RETRY_DELAY_MS = 500;
 const MIN_TILE_CACHE_SIZE = 32; // >= 21 pinned Z=0..2 overview tiles + working budget
 export const DEFAULT_MAX_TILE_CACHE_BYTES = 512 * 1024 * 1024; // 512 MiB default live tile GPU byte cap
+export const V02_LANE_STEP = 2199023255552; // 2 ** 41
+export const MAX_COALESCE_GAP_BYTES = 16 * 1024; // 16 KiB
+export const MAX_COALESCE_SPAN_BYTES = 8 * 1024 * 1024; // 8 MiB
+const TIER0_PRIORITY_BOOST = 1_000_000;
+
+export interface CoalescedRangeSlice<T> {
+    offset: number;
+    length: number;
+    lane: number;
+    tags: T[];
+}
+
+export interface CoalescedRangePlan<T> {
+    offset: number;
+    length: number;
+    lane: number;
+    slices: CoalescedRangeSlice<T>[];
+}
+
+export function planCoalescedRanges<T>(
+    items: ReadonlyArray<{ offset: number; length: number; lane?: number; tag: T }>
+): CoalescedRangePlan<T>[] {
+    if (items.length === 0) return [];
+    const dedup = new Map<string, CoalescedRangeSlice<T>>();
+    for (const it of items) {
+        if (it.length <= 0) continue;
+        const k = `${it.offset}:${it.length}`;
+        const ex = dedup.get(k);
+        if (ex) ex.tags.push(it.tag);
+        else {
+            dedup.set(k, {
+                offset: it.offset,
+                length: it.length,
+                lane: it.lane ?? 0,
+                tags: [it.tag],
+            });
+        }
+    }
+    const sorted = Array.from(dedup.values()).sort(
+        (a, b) => a.lane - b.lane || a.offset - b.offset || a.length - b.length
+    );
+    if (sorted.length === 0) return [];
+
+    const plans: CoalescedRangePlan<T>[] = [];
+    let curLane = sorted[0].lane;
+    let curStart = sorted[0].offset;
+    let curEnd = sorted[0].offset + sorted[0].length;
+    let curSlices: CoalescedRangeSlice<T>[] = [sorted[0]];
+
+    for (let i = 1; i < sorted.length; i++) {
+        const s = sorted[i];
+        const sEnd = s.offset + s.length;
+        const nextEnd = Math.max(curEnd, sEnd);
+        if (
+            s.lane === curLane &&
+            s.offset - curEnd <= MAX_COALESCE_GAP_BYTES &&
+            nextEnd - curStart <= MAX_COALESCE_SPAN_BYTES
+        ) {
+            curEnd = nextEnd;
+            curSlices.push(s);
+        } else {
+            plans.push({
+                offset: curStart,
+                length: curEnd - curStart,
+                lane: curLane,
+                slices: curSlices,
+            });
+            curLane = s.lane;
+            curStart = s.offset;
+            curEnd = sEnd;
+            curSlices = [s];
+        }
+    }
+    plans.push({ offset: curStart, length: curEnd - curStart, lane: curLane, slices: curSlices });
+    return plans;
+}
+
+async function locatePieceInDir(
+    cache: SharedPromiseCache,
+    source: Source,
+    header: any,
+    pieceId: number,
+    enforceHeaderZoom: number | null,
+    signal?: AbortSignal
+): Promise<{ offset: number; length: number } | null> {
+    if (
+        enforceHeaderZoom !== null &&
+        (enforceHeaderZoom < header.minZoom || enforceHeaderZoom > header.maxZoom)
+    ) {
+        return null;
+    }
+    let dirOff = header.rootDirectoryOffset;
+    let dirLen = header.rootDirectoryLength;
+    for (let depth = 0; depth <= 3; depth++) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const dir = await cache.getDirectory(source, dirOff, dirLen, header, signal);
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const entry = findTile(dir, pieceId);
+        if (!entry) return null;
+        if (entry.runLength > 0) {
+            return { offset: header.tileDataOffset + entry.offset, length: entry.length };
+        }
+        dirOff = header.leafDirectoryOffset + entry.offset;
+        dirLen = entry.length;
+    }
+    throw new Error('Maximum PMTiles directory depth exceeded');
+}
+
+function makeRefSignal(
+    signals: AbortSignal[],
+    pool: Set<AbortController>
+): { controller: AbortController; cleanup: () => void } {
+    const controller = new AbortController();
+    pool.add(controller);
+    const live = signals.filter((s) => !s.aborted);
+    if (live.length === 0) {
+        controller.abort();
+        pool.delete(controller);
+        return { controller, cleanup: () => {} };
+    }
+    let rem = live.length;
+    const fns = live.map((sig) => {
+        const fn = () => {
+            if (--rem <= 0) controller.abort();
+        };
+        sig.addEventListener('abort', fn, { once: true });
+        return fn;
+    });
+    return {
+        controller,
+        cleanup: () => {
+            pool.delete(controller);
+            for (let i = 0; i < live.length; i++) {
+                live[i].removeEventListener('abort', fns[i]);
+            }
+        },
+    };
+}
+
+function toArrayBuffer(
+    d: ArrayBuffer | Uint8Array,
+    cloneBuffer: boolean
+): ArrayBuffer {
+    if (d instanceof ArrayBuffer) return cloneBuffer ? d.slice(0) : d;
+    if (!cloneBuffer && d.byteOffset === 0 && d.byteLength === d.buffer.byteLength) {
+        return d.buffer as ArrayBuffer;
+    }
+    const view = d instanceof Uint8Array ? d : new Uint8Array((d as any).buffer, (d as any).byteOffset, (d as any).byteLength);
+    return view.slice().buffer as ArrayBuffer;
+}
+
+function prepareSliceTransfers(
+    items: ReadonlyArray<ArrayBuffer | Uint8Array | null | undefined>,
+    cloneBuffers: boolean
+): { copies: (ArrayBuffer | null)[]; transfers: ArrayBuffer[] } {
+    const transfers: ArrayBuffer[] = [];
+    const copies = items.map((d) => {
+        if (!d || d.byteLength === 0) return null;
+        const buf = toArrayBuffer(d, cloneBuffers);
+        transfers.push(buf);
+        return buf;
+    });
+    return { copies, transfers };
+}
+
+function parseRowIdIterable(
+    ids: Iterable<number | bigint | string> | Uint32Array | BigUint64Array
+): { rawU32: Uint32Array | null; rawU64: BigUint64Array | null } {
+    if (ids instanceof Uint32Array) return { rawU32: ids, rawU64: null };
+    if (ids instanceof BigUint64Array) return { rawU32: null, rawU64: ids };
+    let needs64 = false;
+    const nums: number[] = [];
+    const bigs: bigint[] = [];
+    for (const item of ids) {
+        if (typeof item === 'bigint') {
+            bigs.push(BigInt.asUintN(64, item));
+            if (item < 0n || item > 0xffffffffn) needs64 = true;
+        } else if (typeof item === 'string') {
+            const s = item.trim();
+            if (!s) continue;
+            const b = BigInt.asUintN(64, BigInt(s));
+            bigs.push(b);
+            if (b > 0xffffffffn) needs64 = true;
+        } else if (typeof item === 'number' && Number.isFinite(item)) {
+            if (item >= 0 && item <= 0xffffffff && Number.isInteger(item)) nums.push(item >>> 0);
+            else {
+                bigs.push(BigInt.asUintN(64, BigInt(Math.trunc(item))));
+                needs64 = true;
+            }
+        }
+    }
+    if (!needs64 && bigs.length === 0) return { rawU32: new Uint32Array(nums), rawU64: null };
+    if (!needs64) {
+        const out = new Uint32Array(nums.length + bigs.length);
+        for (let i = 0; i < nums.length; i++) out[i] = nums[i];
+        for (let i = 0; i < bigs.length; i++) out[nums.length + i] = Number(bigs[i]);
+        return { rawU32: out, rawU64: null };
+    }
+    const out = new BigUint64Array(nums.length + bigs.length);
+    for (let i = 0; i < nums.length; i++) out[i] = BigInt(nums[i]);
+    for (let i = 0; i < bigs.length; i++) out[nums.length + i] = bigs[i];
+    return { rawU32: null, rawU64: out };
+}
+
+function mergeSpatialSelectionChunks(
+    results: ReadonlyArray<{ idsBuffer: ArrayBuffer; totalMatched: number }>,
+    cap: number
+): { rowIds: number[]; rowIdsBigInt: bigint[]; totalMatched: number; truncated: boolean } {
+    let totalMatched = 0;
+    let combinedLen = 0;
+    for (const r of results) {
+        totalMatched += r.totalMatched;
+        combinedLen += Math.floor(r.idsBuffer.byteLength / 8);
+    }
+    if (combinedLen === 0) {
+        return { rowIds: [], rowIdsBigInt: [], totalMatched: 0, truncated: false };
+    }
+    const merged = new BigUint64Array(combinedLen);
+    let offset = 0;
+    for (const r of results) {
+        const view = new BigUint64Array(r.idsBuffer);
+        merged.set(view, offset);
+        offset += view.length;
+    }
+    merged.sort();
+    let uniqueTotal = 0;
+    for (let i = 0; i < merged.length; i++) {
+        if (i === 0 || merged[i] !== merged[i - 1]) uniqueTotal++;
+    }
+    const reportedTotal = Math.max(uniqueTotal, totalMatched);
+    const outLen = Math.min(uniqueTotal, cap);
+    const rowIds = new Array<number>(outLen);
+    const rowIdsBigInt = new Array<bigint>(outLen);
+    let outIdx = 0;
+    for (let i = 0; i < merged.length && outIdx < outLen; i++) {
+        const v = merged[i];
+        if (i > 0 && v === merged[i - 1]) continue;
+        rowIdsBigInt[outIdx] = v;
+        rowIds[outIdx] = Number(v);
+        outIdx++;
+    }
+    return { rowIds, rowIdsBigInt, totalMatched: reportedTotal, truncated: reportedTotal > outLen };
+}
+
+interface PendingPieceReq {
+    pieceId: number;
+    zCheck: number | null;
+    priority: number;
+    signal: AbortSignal;
+    resolve: (buf: ArrayBuffer | null) => void;
+    reject: (err: any) => void;
+}
 
 export function normalizeMaxTileCacheBytes(raw: number | null | undefined): number {
     if (raw === null) return Infinity;
@@ -69,6 +328,13 @@ export class FastFetchSource implements Source {
 
     public abortPrefetch(): void {
         this.prefetchController.abort();
+    }
+
+    public invalidateLeafCache(): void {
+        this.leafOffset = -1;
+        this.leafLength = 0;
+        this.leafBuffer = null;
+        this.leafPromise = null;
     }
 
     public prefetchLeafDirectories(leafOffset: number, leafLength: number): void {
@@ -195,18 +461,13 @@ export class PMTilesClient {
             onAbort?: () => void;
         }
     >();
-    private decompressResolvers = new Map<string, { resolve: Function; reject: Function }>();
-    private schemaResolvers = new Map<
-        string,
-        { resolve: (fields: any) => void; reject: (err: Error) => void }
-    >();
     private rowDecodeResolvers = new Map<
         string,
-        { resolve: Function; reject: Function; onCacheMiss?: () => void }
-    >();
-    private workerRpcResolvers = new Map<
-        string,
-        { resolve: (data: any) => void; reject: (err: Error) => void }
+        {
+            resolve: (data: any) => void;
+            reject: (err: Error) => void;
+            onCacheMiss?: () => void;
+        }
     >();
     private retainRowIds = false;
     private hasActiveRowIdFilter = false;
@@ -217,28 +478,35 @@ export class PMTilesClient {
     private retainedFilterBufferBytes = 0;
     private indexedTileKeys = new Set<string>();
     private tileRowIndexBytes = new Map<string, number>();
-    private rawPickTileCache = new Map<string, { slices: (ArrayBuffer | null)[]; byteLength: number }>();
-    private rawPickTileCacheBytes = 0;
-    private workerCachedRowKey = new Map<Worker, string>();
-    private inFlightPickTileFetches = new Map<
+    private pickCache = new Map<string, { buffer: ArrayBuffer; byteLength: number }>();
+    private pickCacheBytes = 0;
+    private workerRowKey = new Map<Worker, string>();
+    private inflightPieces = new Map<
         string,
         {
-            promise: Promise<(ArrayBuffer | null)[] | null>;
+            promise: Promise<ArrayBuffer | null>;
             controller: AbortController;
             waiters: Set<object>;
         }
     >();
-    private schemaBuffer: Uint8Array | null = null;
+    private tier0Queue: PendingPieceReq[] = [];
+    private tier1Queue: PendingPieceReq[] = [];
+    private flushScheduled = false;
+    private rangeCtrls = new Set<AbortController>();
     private v02Lanes: ClientLaneDescriptor[] | null = null;
+    private colToLane = new Map<string, number>();
+    private placeLane = -1;
+    private rowIdLane = -1;
+    private allColLanes: number[] = [];
+    private catCols: string[] = [];
     private nextReqId = 0;
     private destroyed = false;
     private directoryWarm = false;
-    private fastFetchSource: FastFetchSource | null = null;
+    private fastFetch: FastFetchSource | null = null;
+    private coreSource!: Source;
+    private sharedCache!: SharedPromiseCache;
 
-    private bufferPool: {
-        columns: Map<string, ArrayBuffer[]>;
-        rawPayload: ArrayBuffer[];
-    } = { columns: new Map(), rawPayload: [] };
+    private colPool = new Map<string, ArrayBuffer[]>();
 
     private requestedColumns: string[] = ['xy_u16'];
     private colOrigins: Record<string, number> = {};
@@ -254,13 +522,12 @@ export class PMTilesClient {
     };
 
     private corePmtiles: PMTiles;
-    private layerPmtiles: PMTiles[] = [];
     public currentMaxZ = 0;
     public archiveMaxZoom = 14;
 
     constructor(
         coreSource: TileSource,
-        layerUrls: string[],
+        _layerUrls: string[],
         rootBounds: BoundingBox,
         maxCacheSize = 250,
         schemaBuffer: Uint8Array | null = null,
@@ -272,7 +539,6 @@ export class PMTilesClient {
         this.maxCacheSize = Math.max(MIN_TILE_CACHE_SIZE, maxCacheSize);
         this.maxCacheBytes = normalizeMaxTileCacheBytes(maxCacheBytes);
         this.getTileGpuBytes = getTileGpuBytes;
-        this.schemaBuffer = schemaBuffer;
         this.archiveMaxZoom = Math.max(0, Math.min(20, archiveMaxZoom));
 
         const hwCores = navigator.hardwareConcurrency || 8;
@@ -309,15 +575,8 @@ export class PMTilesClient {
             }
             if (compCode === 4) {
                 const copy = buf.slice(0);
-                return new Promise((resolve, reject) => {
-                    if (this.destroyed) {
-                        reject(new Error('PMTilesClient destroyed'));
-                        return;
-                    }
-                    const id = `decomp_${++this.nextReqId}`;
-                    this.decompressResolvers.set(id, { resolve, reject });
-                    this.dispatchToWorker({ action: 'decompress', id, buffer: copy }, [copy]);
-                });
+                const res = await this.sendRpc({ action: 'decompress', buffer: copy }, [copy]);
+                return res.buffer;
             }
             throw new Error(`Unsupported compression: ${compression}`);
         };
@@ -331,13 +590,14 @@ export class PMTilesClient {
             return customDecompress(buf, compression);
         };
 
-        const sharedCache = new SharedPromiseCache(1000, true, customDecompress);
+        const sharedCache = new SharedPromiseCache(2048, true, customDecompress);
+        this.sharedCache = sharedCache;
         const createPmtiles = (src: TileSource, isCore = false) => {
             let source: Source;
             let fastFetch: FastFetchSource | null = null;
             if (typeof src === 'string') {
                 fastFetch = new FastFetchSource(src, 16 * 1024 * 1024);
-                if (isCore) this.fastFetchSource = fastFetch;
+                if (isCore) this.fastFetch = fastFetch;
                 source = fastFetch;
             } else if (isCustomRangeSource(src)) {
                 const resolvedKey = src.key ?? src.getKey?.() ?? `custom_${this.clientSeq}`;
@@ -348,34 +608,41 @@ export class PMTilesClient {
                 };
                 const maxPrefetch = src.maxLeafPrefetchBytes ?? 1 * 1024 * 1024;
                 fastFetch = new FastFetchSource(adapted, maxPrefetch);
-                if (isCore) this.fastFetchSource = fastFetch;
+                if (isCore) this.fastFetch = fastFetch;
                 source = fastFetch;
             } else {
                 source = new FileSource(src);
             }
+            if (isCore) this.coreSource = source;
             return new PMTiles(source, sharedCache, tileDecompress);
         };
 
         this.corePmtiles = createPmtiles(coreSource, true);
-        for (const lUrl of layerUrls) {
-            this.layerPmtiles.push(createPmtiles(lUrl, false));
-        }
     }
 
-    /** Reads header and metadata from the single owned `PMTiles` instance (zero duplicate instances). */
+    /** Reads header and metadata from the single owned `PMTiles` instance (skipping upfront full leaf prefetch on `v0.2`). */
     public async getHeaderAndMetadata(): Promise<{ header: any; metadata: any }> {
         const header = await this.corePmtiles.getHeader();
-        if (this.fastFetchSource && header.leafDirectoryOffset && header.leafDirectoryLength) {
-            this.fastFetchSource.prefetchLeafDirectories(
+        const metadata: any = await this.corePmtiles.getMetadata();
+        const isV02Lanes =
+            metadata?.version === '0.2' ||
+            (Array.isArray(metadata?.required_features) &&
+                metadata.required_features.includes('lanes')) ||
+            Array.isArray(metadata?.lanes);
+        if (
+            !isV02Lanes &&
+            this.fastFetch &&
+            header.leafDirectoryOffset &&
+            header.leafDirectoryLength
+        ) {
+            this.fastFetch.prefetchLeafDirectories(
                 header.leafDirectoryOffset,
                 header.leafDirectoryLength
             );
         }
-        const metadata = await this.corePmtiles.getMetadata();
         return { header, metadata };
     }
 
-    /** Applies resolved archive schema, maxZoom, and rootBounds onto this single `PMTilesClient`. */
     public configureArchive(
         schemaBuffer: Uint8Array | null,
         archiveMaxZoom: number,
@@ -385,9 +652,12 @@ export class PMTilesClient {
         this.rootBounds = rootBounds;
         this.archiveMaxZoom = Math.max(0, Math.min(20, archiveMaxZoom));
         this.v02Lanes = null;
+        this.colToLane.clear();
+        this.placeLane = -1;
+        this.rowIdLane = -1;
+        this.allColLanes = [];
         this.clearRawPickTileCache(false);
         if (schemaBuffer || isLegacyV00) {
-            this.schemaBuffer = schemaBuffer;
             for (const worker of this.allWorkers) {
                 const schemaCopy = schemaBuffer ? schemaBuffer.slice() : null;
                 worker.postMessage(
@@ -402,26 +672,76 @@ export class PMTilesClient {
         }
     }
 
-    /** Validates `.arrowtiles` (`v0.0` / `v0.1` / `v0.2`) metadata & schemas inside a worker (`0 B` in `dist/index.js`). */
-    public async inspectMetadataInWorker(
-        rawMeta: Record<string, any>,
-        parsedStatsRaw?: Record<string, any>
-    ): Promise<InspectedArchiveMetadata> {
-        return new Promise<InspectedArchiveMetadata>((resolve, reject) => {
-            if (this.destroyed) {
-                reject(new Error('PMTilesClient destroyed'));
-                return;
-            }
-            const id = `meta_${++this.nextReqId}`;
-            this.schemaResolvers.set(id, { resolve, reject });
-            this.dispatchToWorker(
-                { action: 'inspect_archive_metadata', id, rawMeta, parsedStatsRaw },
-                []
-            );
+    private sendRpc(
+        payload: Record<string, any>,
+        transfers: Transferable[] = [],
+        target?: Worker,
+        signal?: AbortSignal,
+        onCacheMiss?: () => void
+    ): Promise<any> {
+        if (this.destroyed) return Promise.reject(new Error('PMTilesClient destroyed'));
+        if (signal?.aborted) {
+            return Promise.reject(new DOMException('Hover decode aborted', 'AbortError'));
+        }
+        return new Promise((resolve, reject) => {
+            const id = `r_${++this.nextReqId}`;
+            payload.id = id;
+            const onAbort = () => {
+                if (this.rowDecodeResolvers.delete(id)) {
+                    reject(new DOMException('Hover decode aborted', 'AbortError'));
+                }
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            this.rowDecodeResolvers.set(id, {
+                resolve: (d) => {
+                    signal?.removeEventListener('abort', onAbort);
+                    resolve(d);
+                },
+                reject: (e) => {
+                    signal?.removeEventListener('abort', onAbort);
+                    reject(e);
+                },
+                ...(onCacheMiss
+                    ? {
+                          onCacheMiss: () => {
+                              signal?.removeEventListener('abort', onAbort);
+                              onCacheMiss();
+                          },
+                      }
+                    : {}),
+            });
+            if (target) target.postMessage(payload, transfers);
+            else this.dispatchToWorker(payload, transfers, signal);
         });
     }
 
-    /** Registers validated `.arrowtiles v0.2` per-lane schemas & packing configs across all workers. */
+    private abortPendingWork(): void {
+        for (const ctrl of this.rangeCtrls) ctrl.abort();
+        this.rangeCtrls.clear();
+        for (const it of this.tier0Queue.splice(0)) {
+            it.reject(new DOMException('Aborted', 'AbortError'));
+        }
+        for (const it of this.tier1Queue.splice(0)) {
+            it.reject(new DOMException('Aborted', 'AbortError'));
+        }
+        for (const abort of this.abortControllers.values()) abort.abort();
+        this.abortControllers.clear();
+    }
+
+    public async inspectMetadataInWorker(
+        rawMeta: Record<string, any>,
+        parsedStatsRaw?: Record<string, any>,
+        opts?: ArchiveInspectOptions
+    ): Promise<InspectedArchiveMetadata> {
+        const res = await this.sendRpc({
+            action: 'inspect_archive_metadata',
+            rawMeta,
+            parsedStatsRaw,
+            opts,
+        });
+        return res.inspected;
+    }
+
     public configureV02Lanes(params: {
         lanes: ClientLaneDescriptor[];
         columnToLane: Record<string, number>;
@@ -433,8 +753,14 @@ export class PMTilesClient {
     }): void {
         this.rootBounds = params.rootBounds;
         this.archiveMaxZoom = Math.max(0, Math.min(20, params.archiveMaxZoom));
-        this.schemaBuffer = null;
         this.v02Lanes = params.lanes;
+        this.colToLane = new Map(Object.entries(params.columnToLane));
+        this.placeLane = params.placeLaneIndex;
+        this.rowIdLane = params.rowIdLaneIndex;
+        this.allColLanes = params.lanes
+            .filter((l) => l.kind === 'columns')
+            .map((l) => l.index)
+            .sort((a, b) => a - b);
         this.clearRawPickTileCache(false);
 
         for (const worker of this.allWorkers) {
@@ -458,75 +784,55 @@ export class PMTilesClient {
         return this.v02Lanes !== null;
     }
 
-    private cacheRawPickTile(
-        key: string,
-        rawItems: (ArrayBuffer | Uint8Array | null | undefined)[]
-    ): (ArrayBuffer | null)[] | null {
-        if (!rawItems || rawItems.length === 0 || !rawItems[0]) return null;
-        const existing = this.rawPickTileCache.get(key);
-        if (existing) {
-            this.rawPickTileCache.delete(key);
-            this.rawPickTileCache.set(key, existing);
-            return existing.slices;
-        }
-
-        let totalBytes = 0;
-        for (const item of rawItems) {
-            if (!item) continue;
-            totalBytes += item.byteLength;
-        }
-        if (totalBytes <= 0 || totalBytes > MAX_RAW_PICK_CACHE_BYTES) {
+    private cachePickPiece(
+        tileKey: string,
+        laneIndex: number,
+        rawItem: ArrayBuffer | Uint8Array | null | undefined
+    ): ArrayBuffer | null {
+        if (!rawItem || rawItem.byteLength === 0 || rawItem.byteLength > MAX_RAW_PICK_CACHE_BYTES) {
             return null;
         }
-
-        const slices: (ArrayBuffer | null)[] = rawItems.map((item) => {
-            if (!item || item.byteLength === 0) return null;
-            if (item instanceof ArrayBuffer) return item.slice(0);
-            const u8 =
-                item instanceof Uint8Array
-                    ? item
-                    : new Uint8Array(
-                          (item as any).buffer,
-                          (item as any).byteOffset,
-                          (item as any).byteLength
-                      );
-            return u8.slice().buffer as ArrayBuffer;
-        });
+        const pieceKey = `${tileKey}:${laneIndex}`;
+        const existing = this.pickCache.get(pieceKey);
+        if (existing) {
+            this.pickCache.delete(pieceKey);
+            this.pickCache.set(pieceKey, existing);
+            return existing.buffer;
+        }
+        const buf = toArrayBuffer(rawItem, true);
+        const byteLength = buf.byteLength;
 
         while (
-            this.rawPickTileCache.size >= MAX_RAW_PICK_CACHE_ENTRIES ||
-            (this.rawPickTileCache.size > 0 &&
-                this.rawPickTileCacheBytes + totalBytes > MAX_RAW_PICK_CACHE_BYTES)
+            this.pickCache.size >= MAX_RAW_PICK_CACHE_ENTRIES ||
+            (this.pickCache.size > 0 &&
+                this.pickCacheBytes + byteLength > MAX_RAW_PICK_CACHE_BYTES)
         ) {
-            const oldestKey = this.rawPickTileCache.keys().next().value;
+            const oldestKey = this.pickCache.keys().next().value;
             if (oldestKey === undefined) break;
-            const evicted = this.rawPickTileCache.get(oldestKey);
-            this.rawPickTileCache.delete(oldestKey);
+            const evicted = this.pickCache.get(oldestKey);
+            this.pickCache.delete(oldestKey);
             if (evicted) {
-                this.rawPickTileCacheBytes = Math.max(
-                    0,
-                    this.rawPickTileCacheBytes - evicted.byteLength
-                );
+                this.pickCacheBytes = Math.max(0, this.pickCacheBytes - evicted.byteLength);
             }
         }
-
-        this.rawPickTileCache.set(key, { slices, byteLength: totalBytes });
-        this.rawPickTileCacheBytes += totalBytes;
-        return slices;
+        this.pickCache.set(pieceKey, { buffer: buf, byteLength });
+        this.pickCacheBytes += byteLength;
+        return buf;
     }
 
-    private getRawPickTile(key: string): (ArrayBuffer | null)[] | null {
-        const entry = this.rawPickTileCache.get(key);
+    private getPickPiece(tileKey: string, laneIndex: number): ArrayBuffer | null {
+        const pieceKey = `${tileKey}:${laneIndex}`;
+        const entry = this.pickCache.get(pieceKey);
         if (!entry) return null;
-        this.rawPickTileCache.delete(key);
-        this.rawPickTileCache.set(key, entry);
-        return entry.slices;
+        this.pickCache.delete(pieceKey);
+        this.pickCache.set(pieceKey, entry);
+        return entry.buffer;
     }
 
-    private clearRawPickTileCache(notifyWorkers = true, clearRowIds = false): void {
-        this.rawPickTileCache.clear();
-        this.rawPickTileCacheBytes = 0;
-        this.workerCachedRowKey.clear();
+    public clearRawPickTileCache(notifyWorkers = true, clearRowIds = false): void {
+        this.pickCache.clear();
+        this.pickCacheBytes = 0;
+        this.workerRowKey.clear();
         if (clearRowIds) {
             this.userRowIdFilterGen++;
             this.egoRowIdFilterGen++;
@@ -536,10 +842,10 @@ export class PMTilesClient {
             this.hasActiveEgoRowIdFilter = false;
             this.retainedFilterBufferBytes = 0;
         }
-        for (const inflight of this.inFlightPickTileFetches.values()) {
+        for (const inflight of this.inflightPieces.values()) {
             inflight.controller.abort();
         }
-        this.inFlightPickTileFetches.clear();
+        this.inflightPieces.clear();
         if (notifyWorkers) {
             for (const worker of this.allWorkers) {
                 worker.postMessage({ action: 'clear_row_cache', clearRowIds });
@@ -576,9 +882,334 @@ export class PMTilesClient {
                 categoryDicts[colName] = dict;
             }
         }
+        this.catCols = Object.keys(categoryDicts);
         for (const worker of this.allWorkers) {
             worker.postMessage({ action: 'set_category_columns', categoryDicts });
         }
+    }
+
+    private scheduleFlush(): void {
+        if (this.flushScheduled || this.destroyed) return;
+        this.flushScheduled = true;
+        queueMicrotask(() => {
+            this.flushScheduled = false;
+            if (this.destroyed) return;
+            const t0 = this.tier0Queue.splice(0);
+            const t1 = this.tier1Queue.splice(0);
+            void (async () => {
+                if (t0.length > 0) await this.runTier(t0, true);
+                if (t1.length > 0 && !this.destroyed) await this.runTier(t1, false);
+            })();
+        });
+    }
+
+    private async runTier(items: PendingPieceReq[], isTier0: boolean): Promise<void> {
+        const live = items.filter((it) => {
+            if (this.destroyed || it.signal.aborted) {
+                it.reject(new DOMException('Aborted', 'AbortError'));
+                return false;
+            }
+            return true;
+        });
+        if (live.length === 0) return;
+
+        const runAttempt = async (attempt: 0 | 1): Promise<void> => {
+            const dirRef = makeRefSignal(
+                live.map((it) => it.signal),
+                this.rangeCtrls
+            );
+            let header: any;
+            let located: ({ offset: number; length: number } | null)[];
+            try {
+                header = await this.sharedCache.getHeader(this.coreSource);
+                located = await Promise.all(
+                    live.map((it) =>
+                        it.signal.aborted
+                            ? Promise.resolve(null)
+                            : locatePieceInDir(
+                                  this.sharedCache,
+                                  this.coreSource,
+                                  header,
+                                  it.pieceId,
+                                  it.zCheck,
+                                  dirRef.controller.signal
+                              )
+                    )
+                );
+            } catch (err) {
+                dirRef.cleanup();
+                if (err instanceof EtagMismatch && attempt === 0 && !this.destroyed) {
+                    this.sharedCache.invalidate(this.coreSource);
+                    this.fastFetch?.invalidateLeafCache();
+                    return runAttempt(1);
+                }
+                throw err;
+            }
+            dirRef.cleanup();
+            this.directoryWarm = true;
+
+            const toFetch: {
+                offset: number;
+                length: number;
+                lane: number;
+                tag: PendingPieceReq;
+            }[] = [];
+            for (let i = 0; i < live.length; i++) {
+                const it = live[i];
+                if (it.signal.aborted) {
+                    it.reject(new DOMException('Aborted', 'AbortError'));
+                    continue;
+                }
+                const loc = located[i];
+                if (!loc) it.resolve(null);
+                else {
+                    toFetch.push({
+                        offset: loc.offset,
+                        length: loc.length,
+                        lane: Math.floor(it.pieceId / V02_LANE_STEP),
+                        tag: it,
+                    });
+                }
+            }
+            if (toFetch.length === 0) return;
+
+            const isGzip = (header.tileCompression as number) === 2;
+            const plans = planCoalescedRanges(toFetch);
+            let sawEtag = false;
+            const retry: PendingPieceReq[] = [];
+
+            const tasks = plans.map((plan) => {
+                let maxPrio = 0;
+                const planTags: PendingPieceReq[] = [];
+                for (const s of plan.slices) {
+                    for (const t of s.tags) {
+                        planTags.push(t);
+                        if (t.priority > maxPrio) maxPrio = t.priority;
+                    }
+                }
+                return this.queue.add(
+                    async () => {
+                        const active = planTags.filter((t) => {
+                            if (this.destroyed || t.signal.aborted) {
+                                t.reject(new DOMException('Aborted', 'AbortError'));
+                                return false;
+                            }
+                            return true;
+                        });
+                        if (active.length === 0) return;
+
+                        const rRef = makeRefSignal(
+                            active.map((t) => t.signal),
+                            this.rangeCtrls
+                        );
+                        try {
+                            const resp = await this.coreSource.getBytes(
+                                plan.offset,
+                                plan.length,
+                                rRef.controller.signal,
+                                header.etag
+                            );
+                            for (const s of plan.slices) {
+                                const rel = s.offset - plan.offset;
+                                let outBuf: ArrayBuffer | null = null;
+                                for (const t of s.tags) {
+                                    if (t.signal.aborted || this.destroyed) {
+                                        t.reject(new DOMException('Aborted', 'AbortError'));
+                                    } else {
+                                        if (!outBuf) {
+                                            outBuf = isGzip
+                                                ? (decompressSync(
+                                                      new Uint8Array(resp.data, rel, s.length)
+                                                  ).slice().buffer as ArrayBuffer)
+                                                : resp.data.slice(rel, rel + s.length);
+                                        }
+                                        t.resolve(outBuf);
+                                    }
+                                }
+                            }
+                        } catch (err) {
+                            if (err instanceof EtagMismatch && attempt === 0 && !this.destroyed) {
+                                sawEtag = true;
+                                for (const t of active) {
+                                    if (!t.signal.aborted) retry.push(t);
+                                    else t.reject(new DOMException('Aborted', 'AbortError'));
+                                }
+                                return;
+                            }
+                            for (const t of active) {
+                                t.reject(
+                                    t.signal.aborted
+                                        ? new DOMException('Aborted', 'AbortError')
+                                        : err
+                                );
+                            }
+                        } finally {
+                            rRef.cleanup();
+                        }
+                    },
+                    { priority: (isTier0 ? TIER0_PRIORITY_BOOST : 0) + maxPrio }
+                );
+            });
+
+            void Promise.all(tasks).then(async () => {
+                if (sawEtag && retry.length > 0 && !this.destroyed) {
+                    this.sharedCache.invalidate(this.coreSource);
+                    this.fastFetch?.invalidateLeafCache();
+                    try {
+                        await this.runTier(retry, isTier0);
+                    } catch (e) {
+                        for (const t of retry) t.reject(e);
+                    }
+                }
+            });
+        };
+
+        try {
+            await runAttempt(0);
+        } catch (err) {
+            for (const it of live) {
+                it.reject(it.signal.aborted ? new DOMException('Aborted', 'AbortError') : err);
+            }
+        }
+    }
+
+    public fetchSingleV02Piece(
+        z: number,
+        tileId: number,
+        laneIndex: number,
+        tileKey: string | null,
+        priority: number,
+        signal: AbortSignal | undefined,
+        usePickCache: boolean,
+        seedPickCache: boolean
+    ): Promise<ArrayBuffer | null> {
+        if (this.destroyed) return Promise.resolve(null);
+        if (signal?.aborted) {
+            return Promise.reject(new DOMException('Aborted', 'AbortError'));
+        }
+        if (usePickCache && tileKey) {
+            const hit = this.getPickPiece(tileKey, laneIndex);
+            if (hit) return Promise.resolve(hit);
+        }
+
+        const inflightKey = `${tileId}:${laneIndex}`;
+        let inflight = this.inflightPieces.get(inflightKey);
+        if (!inflight) {
+            const controller = new AbortController();
+            const waiters = new Set<object>();
+            const pieceId = laneIndex * V02_LANE_STEP + tileId;
+            const zCheck = this.v02Lanes ? null : z;
+            const promise = new Promise<ArrayBuffer | null>((resolve, reject) => {
+                const entry: PendingPieceReq = {
+                    pieceId,
+                    zCheck,
+                    priority,
+                    signal: controller.signal,
+                    resolve: (buf) => {
+                        if (buf && seedPickCache && tileKey) {
+                            this.cachePickPiece(tileKey, laneIndex, buf);
+                        }
+                        resolve(buf);
+                    },
+                    reject,
+                };
+                if (z <= 2) this.tier0Queue.push(entry);
+                else this.tier1Queue.push(entry);
+                this.scheduleFlush();
+            }).finally(() => {
+                if (this.inflightPieces.get(inflightKey)?.controller === controller) {
+                    this.inflightPieces.delete(inflightKey);
+                }
+            });
+            inflight = { promise, controller, waiters };
+            this.inflightPieces.set(inflightKey, inflight);
+        }
+
+        const token = {};
+        inflight.waiters.add(token);
+        const captured = inflight;
+        const onAbort = () => {
+            captured.waiters.delete(token);
+            queueMicrotask(() => {
+                if (captured.waiters.size === 0) {
+                    captured.controller.abort();
+                    if (this.inflightPieces.get(inflightKey) === captured) {
+                        this.inflightPieces.delete(inflightKey);
+                    }
+                }
+            });
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        return inflight.promise
+            .then((buf) => {
+                if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+                if (buf && seedPickCache && tileKey) {
+                    this.cachePickPiece(tileKey, laneIndex, buf);
+                }
+                return buf;
+            })
+            .finally(() => {
+                signal?.removeEventListener('abort', onAbort);
+                captured.waiters.delete(token);
+            });
+    }
+
+    private requestPieces(
+        z: number,
+        tileId: number,
+        tileKey: string | null,
+        laneIndices: ReadonlyArray<number>,
+        priority: number,
+        signal: AbortSignal | undefined,
+        usePickCache: boolean,
+        seedPickCache: boolean
+    ): Promise<(ArrayBuffer | null)[]> {
+        return Promise.all(
+            laneIndices.map((lIdx) =>
+                this.fetchSingleV02Piece(
+                    z,
+                    tileId,
+                    lIdx,
+                    tileKey,
+                    priority,
+                    signal,
+                    usePickCache,
+                    seedPickCache
+                )
+            )
+        );
+    }
+
+    private indexLanes(): number[] {
+        const set = new Set<number>();
+        if (this.placeLane >= 0) set.add(this.placeLane);
+        if (this.rowIdLane >= 0) set.add(this.rowIdLane);
+        for (const col of this.catCols) {
+            const lIdx = this.colToLane.get(col);
+            if (lIdx !== undefined) set.add(lIdx);
+        }
+        return Array.from(set).sort((a, b) => a - b);
+    }
+
+    private loadLanes(): number[] {
+        const set = new Set<number>();
+        if (this.placeLane >= 0) set.add(this.placeLane);
+        for (const col of this.requestedColumns) {
+            if (col === 'xy_u16' || col === 'x_u16' || col === 'y_u16') continue;
+            const lIdx = this.colToLane.get(col);
+            if (lIdx !== undefined) set.add(lIdx);
+        }
+        if (this.retainRowIds || this.hasActiveRowIdFilter || this.hasActiveEgoRowIdFilter) {
+            if (this.rowIdLane >= 0) set.add(this.rowIdLane);
+            if (this.hasActiveRowIdFilter) {
+                for (const col of this.catCols) {
+                    const lIdx = this.colToLane.get(col);
+                    if (lIdx !== undefined) set.add(lIdx);
+                }
+            }
+        }
+        return Array.from(set).sort((a, b) => a - b);
     }
 
     private hasUnindexedActiveTiles(): boolean {
@@ -609,66 +1240,53 @@ export class PMTilesClient {
                     const z = parseInt(zStr, 10);
                     const x = parseInt(xStr, 10);
                     const y = parseInt(yStr, 10);
-                    const rawSlices = await this.fetchOrGetRawPickTile(z, x, y, key);
-                    if (!rawSlices || this.destroyed || !this.activeTiles.has(key)) continue;
+                    const laneIndices = this.v02Lanes ? this.indexLanes() : undefined;
+                    const rawSlices = await this.requestPieces(
+                        z,
+                        zxyToTileId(z, x, y),
+                        key,
+                        laneIndices ?? [0],
+                        z <= 2 ? 400 : 200,
+                        undefined,
+                        true,
+                        true
+                    );
+                    if (!rawSlices || rawSlices.every((s) => !s) || this.destroyed || !this.activeTiles.has(key)) {
+                        continue;
+                    }
 
-                    const transfers: ArrayBuffer[] = [];
-                    const copies = rawSlices.map((s) => {
-                        if (!s || s.byteLength === 0) return null;
-                        const c = s.slice(0);
-                        transfers.push(c);
-                        return c;
-                    });
-
-                    await new Promise<void>((resolve, reject) => {
-                        if (this.destroyed) {
-                            resolve();
-                            return;
+                    const { copies, transfers } = prepareSliceTransfers(rawSlices, true);
+                    const res = await this.sendRpc(
+                        { action: 'index_tile_rowids', key, buffers: copies, laneIndices },
+                        transfers
+                    );
+                    if (this.destroyed) break;
+                    if (this.activeTiles.has(key)) {
+                        this.indexedTileKeys.add(key);
+                        if (typeof res.rowIndexBytes === 'number' && res.rowIndexBytes > 0) {
+                            this.tileRowIndexBytes.set(key, res.rowIndexBytes);
                         }
-                        const id = `idx_${++this.nextReqId}`;
-                        this.workerRpcResolvers.set(id, {
-                            resolve: (res) => {
-                                if (this.activeTiles.has(key)) {
-                                    this.indexedTileKeys.add(key);
-                                    if (
-                                        typeof res.rowIndexBytes === 'number' &&
-                                        res.rowIndexBytes > 0
-                                    ) {
-                                        this.tileRowIndexBytes.set(key, res.rowIndexBytes);
-                                    }
-                                    if (
-                                        this.hasActiveRowIdFilter &&
-                                        Array.isArray(res.slices) &&
-                                        res.slices.length > 0
-                                    ) {
-                                        const t = this.activeTiles.get(key);
-                                        if (t) {
-                                            t.rowMaskSlices = res.slices;
-                                            if (res.catBitsets) {
-                                                t.rowMaskCatBitsets = res.catBitsets;
-                                            }
-                                        }
-                                    }
-                                    if (
-                                        this.hasActiveEgoRowIdFilter &&
-                                        Array.isArray(res.egoSlices) &&
-                                        res.egoSlices.length > 0
-                                    ) {
-                                        const t = this.activeTiles.get(key);
-                                        if (t) t.egoRowMaskSlices = res.egoSlices;
-                                    }
-                                } else {
-                                    this.notifyWorkersDropTile(key);
-                                }
-                                resolve();
-                            },
-                            reject,
-                        });
-                        this.dispatchToWorker(
-                            { action: 'index_tile_rowids', id, key, buffers: copies },
-                            transfers
-                        );
-                    });
+                        const t = this.activeTiles.get(key);
+                        if (t) {
+                            if (
+                                this.hasActiveRowIdFilter &&
+                                Array.isArray(res.slices) &&
+                                res.slices.length > 0
+                            ) {
+                                t.rowMaskSlices = res.slices;
+                                if (res.catBitsets) t.rowMaskCatBitsets = res.catBitsets;
+                            }
+                            if (
+                                this.hasActiveEgoRowIdFilter &&
+                                Array.isArray(res.egoSlices) &&
+                                res.egoSlices.length > 0
+                            ) {
+                                t.egoRowMaskSlices = res.egoSlices;
+                            }
+                        }
+                    } else {
+                        this.notifyWorkersDropTile(key);
+                    }
                 }
             })
         );
@@ -728,24 +1346,10 @@ export class PMTilesClient {
     private async broadcastWorkerFilterClear(
         action: 'set_rowid_filter' | 'set_ego_rowid_filter'
     ): Promise<boolean> {
-        let hasAnyActiveFilter = false;
-        await Promise.all(
-            this.allWorkers.map(
-                (worker) =>
-                    new Promise<void>((resolve, reject) => {
-                        const id = `filtclr_${++this.nextReqId}`;
-                        this.workerRpcResolvers.set(id, {
-                            resolve: (res) => {
-                                if (res?.hasAnyActiveFilter) hasAnyActiveFilter = true;
-                                resolve();
-                            },
-                            reject,
-                        });
-                        worker.postMessage({ action, id, hasFilter: false });
-                    })
-            )
+        const responses = await Promise.all(
+            this.allWorkers.map((w) => this.sendRpc({ action, hasFilter: false }, [], w))
         );
-        return hasAnyActiveFilter;
+        return responses.some((r) => Boolean(r?.hasAnyActiveFilter));
     }
 
     private async executeSetRowIdFilter(
@@ -784,55 +1388,7 @@ export class PMTilesClient {
             return emptyRes();
         }
 
-        // Fast-path typed arrays without main-thread O(N) loops or sorts (`AGENTS.md` §3.3)
-        let rawU32: Uint32Array | null = null;
-        let rawU64: BigUint64Array | null = null;
-
-        if (ids instanceof Uint32Array) {
-            rawU32 = ids;
-        } else if (ids instanceof BigUint64Array) {
-            rawU64 = ids;
-        } else {
-            let needs64 = false;
-            const tempNum: number[] = [];
-            const tempBig: bigint[] = [];
-            for (const item of ids) {
-                if (typeof item === 'bigint') {
-                    tempBig.push(BigInt.asUintN(64, item));
-                    if (item < 0n || item > 0xffffffffn) needs64 = true;
-                } else if (typeof item === 'string') {
-                    const trimmed = item.trim();
-                    if (!trimmed) continue;
-                    const b = BigInt.asUintN(64, BigInt(trimmed));
-                    tempBig.push(b);
-                    if (b > 0xffffffffn) needs64 = true;
-                } else if (typeof item === 'number' && Number.isFinite(item)) {
-                    if (item >= 0 && item <= 0xffffffff && Number.isInteger(item)) {
-                        tempNum.push(item >>> 0);
-                    } else {
-                        tempBig.push(BigInt.asUintN(64, BigInt(Math.trunc(item))));
-                        needs64 = true;
-                    }
-                }
-            }
-
-            if (!needs64 && tempBig.length === 0) {
-                rawU32 = new Uint32Array(tempNum);
-            } else if (!needs64) {
-                rawU32 = new Uint32Array(tempNum.length + tempBig.length);
-                for (let i = 0; i < tempNum.length; i++) rawU32[i] = tempNum[i];
-                for (let i = 0; i < tempBig.length; i++) {
-                    rawU32[tempNum.length + i] = Number(tempBig[i]);
-                }
-            } else {
-                rawU64 = new BigUint64Array(tempNum.length + tempBig.length);
-                for (let i = 0; i < tempNum.length; i++) rawU64[i] = BigInt(tempNum[i]);
-                for (let i = 0; i < tempBig.length; i++) {
-                    rawU64[tempNum.length + i] = tempBig[i];
-                }
-            }
-        }
-
+        const { rawU32, rawU64 } = parseRowIdIterable(ids);
         const inputRowCount = rawU32?.length ?? rawU64?.length ?? 0;
         this.setRetainRowIds(true);
         await this.ensureResidentTilesIndexed();
@@ -843,50 +1399,38 @@ export class PMTilesClient {
 
         let probeMatches: Uint8Array | null = null;
         const workerResponses = await Promise.all(
-            this.allWorkers.map(
-                (worker, workerIdx) =>
-                    new Promise<
-                        {
-                            key: string;
-                            slices: ArrayBuffer[];
-                            catBitsets?: Record<string, Uint32Array>;
-                        }[]
-                    >((resolve, reject) => {
-                        const id = `rowfilt_${++this.nextReqId}`;
-                        const u32Copy = rawU32 ? (rawU32.slice().buffer as ArrayBuffer) : null;
-                        const u64Copy = rawU64 ? (rawU64.slice().buffer as ArrayBuffer) : null;
-                        const probeCopy =
-                            workerIdx === 0 && probeRowIds && probeRowIds.length > 0
-                                ? (probeRowIds.slice().buffer as ArrayBuffer)
-                                : null;
-                        const transfers: ArrayBuffer[] = [];
-                        if (u32Copy) transfers.push(u32Copy);
-                        if (u64Copy) transfers.push(u64Copy);
-                        if (probeCopy) transfers.push(probeCopy);
-
-                        this.workerRpcResolvers.set(id, {
-                            resolve: (res) => {
-                                if (workerIdx === 0 && res.probeMaskBuffer instanceof ArrayBuffer) {
-                                    probeMatches = new Uint8Array(res.probeMaskBuffer);
-                                }
-                                resolve(res.masks ?? []);
-                            },
-                            reject,
-                        });
-                        worker.postMessage(
-                            {
-                                action: 'set_rowid_filter',
-                                id,
-                                hasFilter: true,
-                                isSorted: false,
-                                u32Buffer: u32Copy,
-                                u64Buffer: u64Copy,
-                                probeRowIdsBuffer: probeCopy,
-                            },
-                            transfers
-                        );
-                    })
-            )
+            this.allWorkers.map(async (worker, workerIdx) => {
+                const u32Copy = rawU32 ? (rawU32.slice().buffer as ArrayBuffer) : null;
+                const u64Copy = rawU64 ? (rawU64.slice().buffer as ArrayBuffer) : null;
+                const probeCopy =
+                    workerIdx === 0 && probeRowIds && probeRowIds.length > 0
+                        ? (probeRowIds.slice().buffer as ArrayBuffer)
+                        : null;
+                const transfers: ArrayBuffer[] = [];
+                if (u32Copy) transfers.push(u32Copy);
+                if (u64Copy) transfers.push(u64Copy);
+                if (probeCopy) transfers.push(probeCopy);
+                const res = await this.sendRpc(
+                    {
+                        action: 'set_rowid_filter',
+                        hasFilter: true,
+                        isSorted: false,
+                        u32Buffer: u32Copy,
+                        u64Buffer: u64Copy,
+                        probeRowIdsBuffer: probeCopy,
+                    },
+                    transfers,
+                    worker
+                );
+                if (workerIdx === 0 && res.probeMaskBuffer instanceof ArrayBuffer) {
+                    probeMatches = new Uint8Array(res.probeMaskBuffer);
+                }
+                return (res.masks ?? []) as {
+                    key: string;
+                    slices: ArrayBuffer[];
+                    catBitsets?: Record<string, Uint32Array>;
+                }[];
+            })
         );
         if (this.destroyed || myGen !== this.userRowIdFilterGen) return emptyRes();
 
@@ -961,27 +1505,20 @@ export class PMTilesClient {
         this.hasActiveEgoRowIdFilter = true;
 
         const workerResponses = await Promise.all(
-            this.allWorkers.map(
-                (worker) =>
-                    new Promise<{ key: string; slices: ArrayBuffer[] }[]>((resolve, reject) => {
-                        const id = `egofilt_${++this.nextReqId}`;
-                        const u64Copy = egoIds.slice().buffer as ArrayBuffer;
-                        this.workerRpcResolvers.set(id, {
-                            resolve: (res) => resolve(res?.masks ?? []),
-                            reject,
-                        });
-                        worker.postMessage(
-                            {
-                                action: 'set_ego_rowid_filter',
-                                id,
-                                hasFilter: true,
-                                isSorted: false,
-                                u64Buffer: u64Copy,
-                            },
-                            [u64Copy]
-                        );
-                    })
-            )
+            this.allWorkers.map(async (worker) => {
+                const u64Copy = egoIds.slice().buffer as ArrayBuffer;
+                const res = await this.sendRpc(
+                    {
+                        action: 'set_ego_rowid_filter',
+                        hasFilter: true,
+                        isSorted: false,
+                        u64Buffer: u64Copy,
+                    },
+                    [u64Copy],
+                    worker
+                );
+                return (res?.masks ?? []) as { key: string; slices: ArrayBuffer[] }[];
+            })
         );
         if (this.destroyed || myGen !== this.egoRowIdFilterGen) {
             return { masks: result, hasEffectiveMask: false };
@@ -1024,33 +1561,15 @@ export class PMTilesClient {
         if (probeRowIds.length === 0) {
             return new Uint8Array(0);
         }
-        const worker = this.allWorkers[0];
         const probeCopy = probeRowIds.slice().buffer as ArrayBuffer;
-        return new Promise<Uint8Array | null>((resolve, reject) => {
-            if (this.destroyed || !this.hasActiveRowIdFilter) {
-                resolve(null);
-                return;
-            }
-            const id = `rowprobe_${++this.nextReqId}`;
-            this.workerRpcResolvers.set(id, {
-                resolve: (res) => {
-                    if (res.probeMaskBuffer instanceof ArrayBuffer) {
-                        resolve(new Uint8Array(res.probeMaskBuffer));
-                    } else {
-                        resolve(null);
-                    }
-                },
-                reject,
-            });
-            worker.postMessage(
-                {
-                    action: 'probe_rowids',
-                    id,
-                    probeRowIdsBuffer: probeCopy,
-                },
-                [probeCopy]
-            );
-        });
+        const res = await this.sendRpc(
+            { action: 'probe_rowids', probeRowIdsBuffer: probeCopy },
+            [probeCopy],
+            this.allWorkers[0]
+        );
+        return res.probeMaskBuffer instanceof ArrayBuffer
+            ? new Uint8Array(res.probeMaskBuffer)
+            : null;
     }
 
     /** Queries loaded visible tiles in workers for `row_id`s matching a spatial `rect` or `lasso`. */
@@ -1082,75 +1601,24 @@ export class PMTilesClient {
 
         const visibleKeys = Array.from(this.currentlyVisibleIds);
         const results = await Promise.all(
-            this.allWorkers.map(
-                (worker) =>
-                    new Promise<{ idsBuffer: ArrayBuffer; totalMatched: number }>(
-                        (resolve, reject) => {
-                            const id = `selq_${++this.nextReqId}`;
-                            this.workerRpcResolvers.set(id, {
-                                resolve: (res) =>
-                                    resolve({
-                                        idsBuffer: res.idsBuffer as ArrayBuffer,
-                                        totalMatched: Number(res.totalMatched ?? 0),
-                                    }),
-                                reject,
-                            });
-                            worker.postMessage({
-                                action: 'query_loaded_selection',
-                                id,
-                                visibleKeys,
-                                spec,
-                                ...(Number.isFinite(cap) ? { maxIds: cap } : {}),
-                            });
-                        }
-                    )
-            )
+            this.allWorkers.map(async (worker) => {
+                const res = await this.sendRpc(
+                    {
+                        action: 'query_loaded_selection',
+                        visibleKeys,
+                        spec,
+                        ...(Number.isFinite(cap) ? { maxIds: cap } : {}),
+                    },
+                    [],
+                    worker
+                );
+                return {
+                    idsBuffer: res.idsBuffer as ArrayBuffer,
+                    totalMatched: Number(res.totalMatched ?? 0),
+                };
+            })
         );
-
-        let totalMatched = 0;
-        let combinedLen = 0;
-        for (const r of results) {
-            totalMatched += r.totalMatched;
-            combinedLen += Math.floor(r.idsBuffer.byteLength / 8);
-        }
-        if (combinedLen === 0) {
-            return { rowIds: [], rowIdsBigInt: [], totalMatched: 0, truncated: false };
-        }
-
-        // Contiguous typed-array sort + adjacent dedup (`0` boxed `Set<bigint>` heap nodes!)
-        const merged = new BigUint64Array(combinedLen);
-        let offset = 0;
-        for (const r of results) {
-            const view = new BigUint64Array(r.idsBuffer);
-            merged.set(view, offset);
-            offset += view.length;
-        }
-        merged.sort();
-
-        let uniqueTotal = 0;
-        for (let i = 0; i < merged.length; i++) {
-            if (i === 0 || merged[i] !== merged[i - 1]) {
-                uniqueTotal++;
-            }
-        }
-        const reportedTotal = Math.max(uniqueTotal, totalMatched);
-        const outLen = Math.min(uniqueTotal, cap);
-        const rowIds = new Array<number>(outLen);
-        const rowIdsBigInt = new Array<bigint>(outLen);
-        let outIdx = 0;
-        for (let i = 0; i < merged.length && outIdx < outLen; i++) {
-            const v = merged[i];
-            if (i > 0 && v === merged[i - 1]) continue;
-            rowIdsBigInt[outIdx] = v;
-            rowIds[outIdx] = Number(v);
-            outIdx++;
-        }
-        return {
-            rowIds,
-            rowIdsBigInt,
-            totalMatched: reportedTotal,
-            truncated: reportedTotal > outLen,
-        };
+        return mergeSpatialSelectionChunks(results, cap);
     }
 
     public setRootBounds(rootBounds: BoundingBox): void {
@@ -1164,7 +1632,7 @@ export class PMTilesClient {
     private recycleColumnMap(columns: Record<string, ArrayBuffer> | undefined): void {
         if (!columns) return;
         let currentPoolBytes = 0;
-        for (const arr of this.bufferPool.columns.values()) {
+        for (const arr of this.colPool.values()) {
             for (const b of arr) currentPoolBytes += b.byteLength;
         }
         const perColCap = Math.min(MAX_COL_POOL_PER_COLUMN, Math.max(2, this.allWorkers.length + 2));
@@ -1173,13 +1641,13 @@ export class PMTilesClient {
             if (!buf || buf.byteLength === 0) continue;
             if (!this.requestedColumns.includes(colName)) continue;
             if (currentPoolBytes + buf.byteLength > MAX_COL_POOL_TOTAL_BYTES) continue;
-            let colPool = this.bufferPool.columns.get(colName);
-            if (!colPool) {
-                colPool = [];
-                this.bufferPool.columns.set(colName, colPool);
+            let pool = this.colPool.get(colName);
+            if (!pool) {
+                pool = [];
+                this.colPool.set(colName, pool);
             }
-            if (colPool.length < perColCap) {
-                colPool.push(buf);
+            if (pool.length < perColCap) {
+                pool.push(buf);
                 currentPoolBytes += buf.byteLength;
             }
         }
@@ -1231,17 +1699,11 @@ export class PMTilesClient {
         }
         let pooledColumnBuffers = 0;
         let pooledColumnBytes = 0;
-        for (const arr of this.bufferPool.columns.values()) {
+        for (const arr of this.colPool.values()) {
             for (const b of arr) {
                 pooledColumnBuffers++;
                 pooledColumnBytes += b.byteLength;
             }
-        }
-        let pooledRawPayloadBuffers = 0;
-        let pooledRawPayloadBytes = 0;
-        for (const b of this.bufferPool.rawPayload) {
-            pooledRawPayloadBuffers++;
-            pooledRawPayloadBytes += b.byteLength;
         }
         let workerRowIndexBytes = 0;
         for (const b of this.tileRowIndexBytes.values()) {
@@ -1254,15 +1716,14 @@ export class PMTilesClient {
             retainedTileCpuBytes,
             pooledColumnBuffers,
             pooledColumnBytes,
-            pooledRawPayloadBuffers,
-            pooledRawPayloadBytes,
-            rawPickCacheEntries: this.rawPickTileCache.size,
-            rawPickCacheBytes: this.rawPickTileCacheBytes,
+            pooledRawPayloadBuffers: 0,
+            pooledRawPayloadBytes: 0,
+            rawPickCacheEntries: this.pickCache.size,
+            rawPickCacheBytes: this.pickCacheBytes,
             totalRetainedCpuBytes:
                 retainedTileCpuBytes +
                 pooledColumnBytes +
-                pooledRawPayloadBytes +
-                this.rawPickTileCacheBytes +
+                this.pickCacheBytes +
                 workerRowIndexBytes +
                 this.retainedFilterBufferBytes,
         };
@@ -1335,9 +1796,9 @@ export class PMTilesClient {
 
         // Prune buffer pools for columns that are no longer active when resetting tiles
         const nextSet = new Set(normalized);
-        for (const pooledCol of Array.from(this.bufferPool.columns.keys())) {
+        for (const pooledCol of Array.from(this.colPool.keys())) {
             if (!nextSet.has(pooledCol)) {
-                this.bufferPool.columns.delete(pooledCol);
+                this.colPool.delete(pooledCol);
             }
         }
 
@@ -1363,124 +1824,8 @@ export class PMTilesClient {
         this.cacheChanged = true;
         this.queue.clear();
         this.loadingTiles.clear();
-        for (const abort of this.abortControllers.values()) {
-            abort.abort();
-        }
-        this.abortControllers.clear();
+        this.abortPendingWork();
         this.clearRawPickTileCache(true, false);
-    }
-
-    public async getSchema(): Promise<SchemaField[]> {
-        let bytes = this.schemaBuffer;
-        if (!bytes) {
-            const metadata: any = await this.corePmtiles.getMetadata();
-            if (!metadata || !metadata.arrow_schema) {
-                throw new Error('No arrow_schema found in PMTiles metadata');
-            }
-            const binaryString = atob(metadata.arrow_schema);
-            bytes = new Uint8Array(binaryString.length);
-            for (let i = 0; i < binaryString.length; i++) {
-                bytes[i] = binaryString.charCodeAt(i);
-            }
-            this.schemaBuffer = bytes;
-        }
-
-        const schemaCopy = bytes.slice();
-        return new Promise<SchemaField[]>((resolve, reject) => {
-            if (this.destroyed) {
-                reject(new Error('PMTilesClient destroyed'));
-                return;
-            }
-            const id = `schema_${++this.nextReqId}`;
-            this.schemaResolvers.set(id, { resolve, reject });
-            this.dispatchToWorker(
-                { action: 'get_schema', id, schemaBuffer: schemaCopy.buffer },
-                [schemaCopy.buffer]
-            );
-        });
-    }
-
-    private async fetchOrGetRawPickTile(
-        z: number,
-        x: number,
-        y: number,
-        tileKey: string,
-        signal?: AbortSignal
-    ): Promise<(ArrayBuffer | null)[] | null> {
-        if (this.destroyed) return null;
-        if (signal?.aborted) {
-            throw new DOMException('Hover decode aborted', 'AbortError');
-        }
-
-        const cached = this.getRawPickTile(tileKey);
-        if (cached) return cached;
-
-        let inflight = this.inFlightPickTileFetches.get(tileKey);
-        if (!inflight) {
-            const controller = new AbortController();
-            const waiters = new Set<object>();
-            const promise = (async (): Promise<(ArrayBuffer | null)[] | null> => {
-                try {
-                    const promises = [this.corePmtiles.getZxy(z, x, y, controller.signal)];
-                    for (const layer of this.layerPmtiles) {
-                        promises.push(layer.getZxy(z, x, y, controller.signal));
-                    }
-                    const tiles = await Promise.all(promises);
-                    if (this.destroyed || controller.signal.aborted || !tiles[0]?.data) {
-                        return null;
-                    }
-                    const rawItems = tiles.map((t) => (t?.data ? (t.data as any) : null));
-                    const stored = this.cacheRawPickTile(tileKey, rawItems);
-                    if (stored) return stored;
-                    return rawItems.map((item) => {
-                        if (!item || item.byteLength === 0) return null;
-                        if (item instanceof ArrayBuffer) return item.slice(0);
-                        const u8 =
-                            item instanceof Uint8Array
-                                ? item
-                                : new Uint8Array(item.buffer, item.byteOffset, item.byteLength);
-                        return u8.slice().buffer as ArrayBuffer;
-                    });
-                } finally {
-                    if (this.inFlightPickTileFetches.get(tileKey)?.controller === controller) {
-                        this.inFlightPickTileFetches.delete(tileKey);
-                    }
-                }
-            })();
-            inflight = { promise, controller, waiters };
-            this.inFlightPickTileFetches.set(tileKey, inflight);
-        }
-
-        const waiterToken = {};
-        inflight.waiters.add(waiterToken);
-        const capturedInflight = inflight;
-        const onAbort = () => {
-            capturedInflight.waiters.delete(waiterToken);
-            // Defer underlying HTTP abort by one microtask so an immediate intra-tile hover
-            // replacement (`prevController.abort()` -> `decodeTileRow` on the same `z/x/y`)
-            // seamlessly reattaches to the in-flight download instead of abort-restarting it,
-            // while cross-tile moves and `pointerleave` still abort stale tile downloads in <1 us!
-            queueMicrotask(() => {
-                if (capturedInflight.waiters.size === 0) {
-                    capturedInflight.controller.abort();
-                    if (this.inFlightPickTileFetches.get(tileKey) === capturedInflight) {
-                        this.inFlightPickTileFetches.delete(tileKey);
-                    }
-                }
-            });
-        };
-        signal?.addEventListener('abort', onAbort, { once: true });
-
-        try {
-            const slices = await inflight.promise;
-            if (signal?.aborted) {
-                throw new DOMException('Hover decode aborted', 'AbortError');
-            }
-            return slices;
-        } finally {
-            signal?.removeEventListener('abort', onAbort);
-            inflight.waiters.delete(waiterToken);
-        }
     }
 
     private dispatchDecodeRowWithBuffers(
@@ -1488,72 +1833,40 @@ export class PMTilesClient {
         rawSlices: (ArrayBuffer | null)[],
         rowIndex: number,
         categories: Record<string, string[]>,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        laneIndices?: ReadonlyArray<number>,
+        fallbackXY?: { xU16: number; yU16: number }
     ): Promise<DecodedTileRow | null> {
         if (this.destroyed) return Promise.resolve(null);
-        if (signal?.aborted) {
-            return Promise.reject(new DOMException('Hover decode aborted', 'AbortError'));
-        }
-
-        const transfers: ArrayBuffer[] = [];
-        const copies = rawSlices.map((s) => {
-            if (!s || s.byteLength === 0) return null;
-            const c = s.slice(0);
-            transfers.push(c);
-            return c;
-        });
-
-        return new Promise((resolve, reject) => {
-            if (this.destroyed) {
-                resolve(null);
-                return;
-            }
-            const id = `pickrow_${++this.nextReqId}`;
-            const onAbort = () => {
-                if (this.rowDecodeResolvers.delete(id)) {
-                    reject(new DOMException('Hover decode aborted', 'AbortError'));
-                }
-            };
-            signal?.addEventListener('abort', onAbort, { once: true });
-
-            this.rowDecodeResolvers.set(id, {
-                resolve: (val: DecodedTileRow | null) => {
-                    signal?.removeEventListener('abort', onAbort);
-                    resolve(val);
-                },
-                reject: (err: any) => {
-                    signal?.removeEventListener('abort', onAbort);
-                    reject(err);
-                },
-            });
-            this.dispatchToWorker(
-                {
-                    action: 'decode_row',
-                    id,
-                    key: workerCacheKey,
-                    buffers: copies,
-                    rowIndex,
-                    categories,
-                },
-                transfers,
-                signal
-            );
-        });
+        const { copies, transfers } = prepareSliceTransfers(rawSlices, true);
+        return this.sendRpc(
+            {
+                action: 'decode_row',
+                key: workerCacheKey,
+                buffers: copies,
+                laneIndices,
+                rowIndex,
+                categories,
+                fallbackXY,
+            },
+            transfers,
+            undefined,
+            signal
+        );
     }
 
-    /**
-     * Decodes `row_id` and all retained columns for a single picked row `(z, x, y, rowIndex)`
-     * directly from `.arrowtiles` on demand (`D8(2)`), backed by:
-     * 1. A 1-tile parsed Arrow `Table` cache per worker (`O(1)` consecutive hovers in the same tile), and
-     * 2. A byte-capped (`<= 8` tiles / `<= 24 MiB`) compressed-tile LRU seeded by `loadTile`.
-     */
     public async decodeTileRow(
         z: number,
         x: number,
         y: number,
         rowIndex: number,
         categories: Record<string, string[]> = {},
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        options?: {
+            mode?: 'hover' | 'full';
+            columns?: ReadonlyArray<string>;
+            fallbackXY?: { xU16: number; yU16: number };
+        }
     ): Promise<DecodedTileRow | null> {
         if (this.destroyed || rowIndex < 0) return null;
         if (signal?.aborted) {
@@ -1561,100 +1874,108 @@ export class PMTilesClient {
         }
 
         const tileKey = `${z}/${x}/${y}`;
-        const workerCacheKey = `${this.clientSeq}:${tileKey}`;
+        let laneIndices: number[] | undefined;
+        let fullWorkerCacheKey: string | undefined;
+        if (this.v02Lanes) {
+            const isHover = options?.mode === 'hover';
+            if (isHover) {
+                const set = new Set<number>();
+                if (this.rowIdLane >= 0) set.add(this.rowIdLane);
+                const cols = options?.columns ?? this.requestedColumns;
+                for (const c of cols) {
+                    if (c === 'xy_u16' || c === 'x_u16' || c === 'y_u16') continue;
+                    const lIdx = this.colToLane.get(c);
+                    if (lIdx !== undefined) set.add(lIdx);
+                }
+                if (
+                    this.placeLane >= 0 &&
+                    (!options?.fallbackXY ||
+                        this.pickCache.has(`${tileKey}:${this.placeLane}`))
+                ) {
+                    set.add(this.placeLane);
+                }
+                laneIndices = Array.from(set).sort((a, b) => a - b);
+            } else {
+                laneIndices = this.allColLanes;
+            }
+            fullWorkerCacheKey = `${this.clientSeq}:${tileKey}|L:${this.allColLanes.join(',')}`;
+        }
 
-        // Fast Path 1: An idle worker already holds the parsed Arrow Table for this tile (`0` copies, `0` Zstd)
-        const warmIdx = this.idleWorkers.findIndex(
-            (w) => this.workerCachedRowKey.get(w) === workerCacheKey
-        );
+        const workerCacheKey = laneIndices
+            ? `${this.clientSeq}:${tileKey}|L:${laneIndices.join(',')}`
+            : `${this.clientSeq}:${tileKey}`;
+
+        const warmIdx = this.idleWorkers.findIndex((w) => {
+            const wk = this.workerRowKey.get(w);
+            return (
+                wk === workerCacheKey ||
+                (options?.mode === 'hover' && fullWorkerCacheKey !== undefined && wk === fullWorkerCacheKey)
+            );
+        });
         if (warmIdx >= 0) {
-            this.getRawPickTile(tileKey); // Refresh compressed LRU recency
+            const matchedKey = this.workerRowKey.get(this.idleWorkers[warmIdx])!;
+            for (const lIdx of laneIndices ?? [0]) this.getPickPiece(tileKey, lIdx);
             const warmWorker = this.idleWorkers.splice(warmIdx, 1)[0];
-            const warmResult = await new Promise<{ hit: DecodedTileRow | null; missed: boolean }>(
-                (resolve, reject) => {
-                    if (this.destroyed) {
-                        resolve({ hit: null, missed: false });
-                        return;
-                    }
-                    const id = `pickrow_${++this.nextReqId}`;
-                    const onAbort = () => {
-                        if (this.rowDecodeResolvers.delete(id)) {
-                            reject(new DOMException('Hover decode aborted', 'AbortError'));
-                        }
-                    };
-                    signal?.addEventListener('abort', onAbort, { once: true });
-
-                    this.rowDecodeResolvers.set(id, {
-                        resolve: (val: DecodedTileRow | null) => {
-                            signal?.removeEventListener('abort', onAbort);
-                            resolve({ hit: val, missed: false });
-                        },
-                        reject: (err: any) => {
-                            signal?.removeEventListener('abort', onAbort);
-                            reject(err);
-                        },
-                        onCacheMiss: () => {
-                            signal?.removeEventListener('abort', onAbort);
-                            resolve({ hit: null, missed: true });
-                        },
-                    });
-                    warmWorker.postMessage({
+            let missed = false;
+            const hit = await new Promise<DecodedTileRow | null>((resolve, reject) => {
+                this.sendRpc(
+                    {
                         action: 'decode_row',
-                        id,
-                        key: workerCacheKey,
+                        key: matchedKey,
                         buffers: null,
                         rowIndex,
                         categories,
-                    });
-                }
-            );
-            if (!warmResult.missed) {
-                return warmResult.hit;
-            }
+                        fallbackXY: options?.fallbackXY,
+                    },
+                    [],
+                    warmWorker,
+                    signal,
+                    () => {
+                        missed = true;
+                        resolve(null);
+                    }
+                ).then(resolve, reject);
+            });
+            if (!missed) return hit;
         }
 
-        // Fast Path 2 (compressed LRU hit) or Miss Path 3 (coalesced Range fetch with AbortSignal)
-        const rawSlices = await this.fetchOrGetRawPickTile(z, x, y, tileKey, signal);
-        if (!rawSlices || this.destroyed) return null;
+        const rawSlices = await this.requestPieces(
+            z,
+            zxyToTileId(z, x, y),
+            tileKey,
+            laneIndices ?? [0],
+            z <= 2 ? 500 : 250,
+            signal,
+            true,
+            true
+        );
+        if (!rawSlices || rawSlices.every((s) => !s) || this.destroyed) return null;
         return this.dispatchDecodeRowWithBuffers(
             workerCacheKey,
             rawSlices,
             rowIndex,
             categories,
-            signal
+            signal,
+            laneIndices,
+            options?.fallbackXY
         );
     }
 
     public destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
-        this.fastFetchSource?.abortPrefetch();
+        this.fastFetch?.abortPrefetch();
         this.clearRawPickTileCache(false);
         for (const timer of this.retryTimers) {
             clearTimeout(timer);
         }
         this.retryTimers.clear();
         this.queue.clear();
-        for (const abort of this.abortControllers.values()) {
-            abort.abort();
-        }
-        this.abortControllers.clear();
-        for (const [, dec] of this.decompressResolvers) {
-            dec.reject(new Error('PMTilesClient destroyed'));
-        }
-        this.decompressResolvers.clear();
-        for (const [, sch] of this.schemaResolvers) {
-            sch.reject(new Error('PMTilesClient destroyed'));
-        }
-        this.schemaResolvers.clear();
-        for (const [, rowReq] of this.rowDecodeResolvers) {
-            rowReq.reject(new Error('PMTilesClient destroyed'));
-        }
-        this.rowDecodeResolvers.clear();
-        for (const [, rpcReq] of this.workerRpcResolvers) {
+        this.abortPendingWork();
+        for (const [, rpcReq] of this.rowDecodeResolvers) {
             rpcReq.reject(new Error('PMTilesClient destroyed'));
         }
-        this.workerRpcResolvers.clear();
+        this.rowDecodeResolvers.clear();
         this.userRowIdFilterGen++;
         this.egoRowIdFilterGen++;
         this.indexedTileKeys.clear();
@@ -1670,8 +1991,7 @@ export class PMTilesClient {
         this.pendingTasks = [];
         this.activeTiles.clear();
         this.loadingTiles.clear();
-        this.bufferPool.columns.clear();
-        this.bufferPool.rawPayload = [];
+        this.colPool.clear();
         this.failedTileBackoff.clear();
         this.permanentlyFailedTiles.clear();
     }
@@ -1684,52 +2004,33 @@ export class PMTilesClient {
             data.action === 'set_ego_rowid_filter' ||
             data.action === 'query_loaded_selection' ||
             data.action === 'index_tile_rowids' ||
-            data.action === 'probe_rowids'
+            data.action === 'probe_rowids' ||
+            data.action === 'decompress' ||
+            data.action === 'get_schema' ||
+            data.action === 'inspect_archive_metadata'
         ) {
-            const resolver = this.workerRpcResolvers.get(data.id);
+            const resolver = this.rowDecodeResolvers.get(data.id);
             if (resolver) {
-                this.workerRpcResolvers.delete(data.id);
+                this.rowDecodeResolvers.delete(data.id);
                 if (data.error) resolver.reject(new Error(data.error));
                 else resolver.resolve(data);
             }
-            if (data.action === 'index_tile_rowids') {
+            if (
+                data.action === 'index_tile_rowids' ||
+                data.action === 'decompress' ||
+                data.action === 'get_schema' ||
+                data.action === 'inspect_archive_metadata'
+            ) {
                 this.checkPendingTasks(worker);
             }
             return;
         }
 
-        if (data.action === 'decompress') {
-            const resolver = this.decompressResolvers.get(data.id);
-            if (resolver) {
-                this.decompressResolvers.delete(data.id);
-                if (data.error) resolver.reject(new Error(data.error));
-                else resolver.resolve(data.buffer);
-            }
-            this.checkPendingTasks(worker);
-            return;
-        }
-
-        if (data.action === 'get_schema' || data.action === 'inspect_archive_metadata') {
-            const resolver = this.schemaResolvers.get(data.id);
-            if (resolver) {
-                this.schemaResolvers.delete(data.id);
-                if (data.error) resolver.reject(new Error(data.error));
-                else
-                    resolver.resolve(
-                        data.action === 'inspect_archive_metadata'
-                            ? data.inspected
-                            : (data.fields || [])
-                    );
-            }
-            this.checkPendingTasks(worker);
-            return;
-        }
-
         if (data.action === 'decode_row') {
             if (!data.error && !data.cacheMiss && typeof data.cachedKey === 'string') {
-                this.workerCachedRowKey.set(worker, data.cachedKey);
+                this.workerRowKey.set(worker, data.cachedKey);
             } else if (data.cacheMiss) {
-                this.workerCachedRowKey.delete(worker);
+                this.workerRowKey.delete(worker);
             }
             const resolver = this.rowDecodeResolvers.get(data.id);
             if (resolver) {
@@ -2057,7 +2358,8 @@ export class PMTilesClient {
         t0: number,
         tNetEnd: number,
         wasDirectoryWarm: boolean,
-        signal: AbortSignal
+        signal: AbortSignal,
+        laneIndices?: ReadonlyArray<number>
     ): Promise<TileData> {
         return new Promise((resolve, reject) => {
             const reqId = `req_${++this.nextReqId}`;
@@ -2105,43 +2407,15 @@ export class PMTilesClient {
                 onAbort,
             });
 
-            const rawPayloadsToTransfer: ArrayBuffer[] = [];
-            const copies = dataArray.map((d) => {
-                if (!d) return null;
-                if (d instanceof ArrayBuffer) {
-                    rawPayloadsToTransfer.push(d);
-                    return d;
-                }
-                if (
-                    d instanceof Uint8Array &&
-                    d.byteOffset === 0 &&
-                    d.byteLength === d.buffer.byteLength
-                ) {
-                    rawPayloadsToTransfer.push(d.buffer as ArrayBuffer);
-                    return d.buffer as ArrayBuffer;
-                }
-                const sourceData =
-                    d instanceof Uint8Array
-                        ? d
-                        : new Uint8Array(
-                              (d as any).buffer,
-                              (d as any).byteOffset,
-                              (d as any).byteLength
-                          );
-                const buf = sourceData.slice().buffer as ArrayBuffer;
-                rawPayloadsToTransfer.push(buf);
-                return buf;
-            });
+            const { copies, transfers: transferables } = prepareSliceTransfers(dataArray, false);
 
             const pooledColumns: Record<string, ArrayBuffer> = {};
             for (const col of this.requestedColumns) {
-                const p = this.bufferPool.columns.get(col)?.pop();
-                if (p) pooledColumns[col] = p;
-            }
-
-            const transferables = [...rawPayloadsToTransfer];
-            for (const col of Object.keys(pooledColumns)) {
-                transferables.push(pooledColumns[col]);
+                const p = this.colPool.get(col)?.pop();
+                if (p) {
+                    pooledColumns[col] = p;
+                    transferables.push(p);
+                }
             }
 
             const payload = {
@@ -2149,6 +2423,7 @@ export class PMTilesClient {
                 reqId,
                 key,
                 buffers: copies,
+                laneIndices,
                 requestedColumns: this.requestedColumns,
                 pooledColumns,
                 colOrigins: this.colOrigins,
@@ -2170,49 +2445,39 @@ export class PMTilesClient {
         priority: number
     ) {
         try {
-            const netResult = await this.queue.add(
-                async () => {
-                    if (this.destroyed || abortController.signal.aborted) return null;
-                    const hasByteCap =
-                        Number.isFinite(this.maxCacheBytes) && Boolean(this.getTileGpuBytes);
-                    if (
-                        !this.currentlyVisibleIds.has(key) &&
-                        (this.activeTiles.size + this.loadingTiles.size >= this.maxCacheSize ||
-                            (hasByteCap && this.getTileGpuBytes!() >= this.maxCacheBytes))
-                    ) {
-                        return null;
-                    }
-                    const wasDirectoryWarm = this.directoryWarm;
-                    const t0 = performance.now();
-                    const promises = [this.corePmtiles.getZxy(z, x, y, abortController.signal)];
-                    for (const layer of this.layerPmtiles) {
-                        promises.push(layer.getZxy(z, x, y, abortController.signal));
-                    }
-                    const tiles = await Promise.all(promises);
-                    if (this.destroyed || abortController.signal.aborted) return null;
-                    this.directoryWarm = true;
-                    const tNetEnd = performance.now();
-                    return { tiles, t0, tNetEnd, wasDirectoryWarm };
-                },
-                { priority }
-            );
-
-            if (!netResult || this.destroyed || abortController.signal.aborted) {
+            const hasByteCap =
+                Number.isFinite(this.maxCacheBytes) && Boolean(this.getTileGpuBytes);
+            if (
+                !this.currentlyVisibleIds.has(key) &&
+                (this.activeTiles.size + this.loadingTiles.size >= this.maxCacheSize ||
+                    (hasByteCap && this.getTileGpuBytes!() >= this.maxCacheBytes))
+            ) {
                 return;
             }
-
-            const { tiles, t0, tNetEnd, wasDirectoryWarm } = netResult;
-            if (tiles[0]) {
-                const payloads = tiles.map((t) => (t ? t.data : null));
-                // Seed byte-capped compressed pick LRU before transferring payloads to worker
-                this.cacheRawPickTile(key, payloads);
+            const wasDirectoryWarm = this.directoryWarm;
+            const t0 = performance.now();
+            const laneIndices = this.v02Lanes ? this.loadLanes() : undefined;
+            const payloads = await this.requestPieces(
+                z,
+                zxyToTileId(z, x, y),
+                key,
+                laneIndices ?? [0],
+                priority,
+                abortController.signal,
+                true,
+                true
+            );
+            if (this.destroyed || abortController.signal.aborted) return;
+            const tNetEnd = performance.now();
+            if (payloads[0]) {
                 const tileData = await this.parseArrowInWorker(
                     key,
                     payloads,
                     t0,
                     tNetEnd,
                     wasDirectoryWarm,
-                    abortController.signal
+                    abortController.signal,
+                    laneIndices
                 );
                 if (this.destroyed || abortController.signal.aborted) {
                     this.recycleColumnMap(tileData.columns);

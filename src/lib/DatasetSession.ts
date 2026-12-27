@@ -3,7 +3,6 @@ import type { BoundingBox, DecodedTileRow, TileData } from '../PMTilesClient.ts'
 import type { AnyColorScaleName } from '../core/TileGpuStore.ts';
 import type { ValidatedV02Catalog } from '../workerCodec.ts';
 import type {
-    ColumnStat,
     DatasetMetadataSummary,
     DeepgraphPreset,
     DeepgraphPresetInput,
@@ -22,39 +21,6 @@ export interface EmbeddedViewConfig {
     preserveAspect: boolean;
     xField?: string;
     yField?: string;
-}
-
-const DEFAULT_DISCRETE_CLUSTER_PATTERN = /^(clusters?(_|$)|cat_|label|class)/i;
-
-function formatPyramidSummary(
-    metadata: Record<string, any> | null | undefined,
-    isLegacyV00: boolean
-): string {
-    let priorityText = isLegacyV00 ? 'Priority: legacy v0.0' : 'Priority: unknown';
-    const prio = metadata?.priority;
-    if (prio && typeof prio === 'object') {
-        if (prio.kind === 'random') {
-            priorityText = `Priority: random (seed=${prio.seed ?? 42})`;
-        } else if (prio.kind === 'column') {
-            priorityText = `Priority: ${String(prio.column ?? '?')} ${String(prio.order ?? 'asc').toUpperCase()}`;
-        } else if (prio.kind) {
-            priorityText = `Priority: ${String(prio.kind)}`;
-        }
-    }
-
-    let samplingText = isLegacyV00 ? 'Sampling: legacy v0.0' : 'Sampling: unknown';
-    if (typeof metadata?.sampling === 'string' && metadata.sampling.length > 0) {
-        if (
-            metadata.sampling === 'even_coverage' &&
-            Number.isFinite(Number(metadata.grid_size))
-        ) {
-            samplingText = `Sampling: even_coverage (${Number(metadata.grid_size)}x${Number(metadata.grid_size)})`;
-        } else {
-            samplingText = `Sampling: ${metadata.sampling}`;
-        }
-    }
-
-    return `${priorityText} | ${samplingText}`;
 }
 
 export class DatasetSession {
@@ -152,133 +118,42 @@ export class DatasetSession {
                     : rawMeta.stats
                 : undefined;
 
-            const inspected = await tileClient.inspectMetadataInWorker(rawMeta, parsedStatsRaw);
-            const { isLegacyV00, v02Catalog, parsedSchema } = inspected;
+            let preset: DeepgraphPreset | undefined;
+            let presetErr: unknown;
+            let hasPresetErr = false;
+            try {
+                preset =
+                    typeof presetInput === 'function' ? presetInput(rawMeta, source) : presetInput;
+            } catch (e) {
+                presetErr = e;
+                hasPresetErr = true;
+            }
+
+            const inspected = await tileClient.inspectMetadataInWorker(rawMeta, parsedStatsRaw, {
+                headerMaxZoom: archiveHeader.maxZoom,
+                presetName: preset?.name,
+                fallbackStats: preset?.fallbackStats,
+                fallbackRootBounds: preset?.fallbackRootBounds,
+                discretePatternSource: preset?.discreteCategoryPattern?.source,
+                discretePatternFlags: preset?.discreteCategoryPattern?.flags,
+                presetKeepColumns: preset?.keepColumns ? Array.from(preset.keepColumns) : undefined,
+                explicitKeepColumns: explicitKeepColumns
+                    ? Array.from(explicitKeepColumns)
+                    : undefined,
+            });
+            if (hasPresetErr) throw presetErr;
+
+            const { isLegacyV00, v02Catalog, sessionData: sd } = inspected;
             if (isLegacyV00) {
                 console.warn(
                     '[ArrowTiles] Legacy v0.0 archive detected (missing format/version metadata); opening in compatibility mode.'
                 );
             }
 
-            const preset: DeepgraphPreset | undefined =
-                typeof presetInput === 'function' ? presetInput(rawMeta, source) : presetInput;
-
-            const archiveMaxZoom = isLegacyV00
-                ? archiveHeader.maxZoom !== undefined && archiveHeader.maxZoom <= 20
-                    ? archiveHeader.maxZoom
-                    : 14
-                : Math.max(0, Math.min(20, archiveHeader.maxZoom ?? 14));
-
             const schemaBuffer = inspected.schemaBuffer
                 ? new Uint8Array(inspected.schemaBuffer)
                 : null;
-
-            const viewObj =
-                rawMeta && typeof rawMeta.view === 'object' && rawMeta.view !== null
-                    ? rawMeta.view
-                    : rawMeta;
-
-            const mergedStats: Record<string, ColumnStat> = {};
-            if (preset?.fallbackStats) {
-                for (const [k, v] of Object.entries(preset.fallbackStats)) {
-                    mergedStats[k] = { type: 'numeric', min: v.min, max: v.max };
-                }
-            }
-            const categories: Record<string, string[]> = {};
-            if (parsedStatsRaw && typeof parsedStatsRaw === 'object') {
-                for (const [colName, colStat] of Object.entries<any>(parsedStatsRaw)) {
-                    if (!colStat || typeof colStat !== 'object') continue;
-                    if (colStat.type === 'categorical' && Array.isArray(colStat.categories)) {
-                        const labels = colStat.categories.map((c: any) => String(c));
-                        categories[colName] = labels;
-                        const validCounts =
-                            Array.isArray(colStat.counts) &&
-                            colStat.counts.length === labels.length &&
-                            colStat.counts.every(
-                                (c: unknown) =>
-                                    typeof c === 'number' && Number.isInteger(c) && c >= 0
-                            )
-                                ? colStat.counts.map((c: number) => Number(c))
-                                : undefined;
-                        mergedStats[colName] = {
-                            type: 'categorical',
-                            categories: labels,
-                            ...(validCounts ? { counts: validCounts } : {}),
-                            null_count:
-                                typeof colStat.null_count === 'number'
-                                    ? colStat.null_count
-                                    : undefined,
-                        };
-                    } else if (Number.isFinite(colStat.min) && Number.isFinite(colStat.max)) {
-                        mergedStats[colName] = {
-                            type: 'numeric',
-                            min: Number(colStat.min),
-                            max: Number(colStat.max),
-                            null_count:
-                                typeof colStat.null_count === 'number'
-                                    ? colStat.null_count
-                                    : undefined,
-                        };
-                    }
-                }
-            }
-
-            const parseOptionalNum = (val: unknown): number | undefined => {
-                if (val === undefined || val === null || val === '') return undefined;
-                const n = Number(val);
-                return Number.isFinite(n) ? n : undefined;
-            };
-
-            const embeddedView: EmbeddedViewConfig = {
-                mode: viewObj?.mode ?? rawMeta.mode,
-                colorField: viewObj?.colorField ?? rawMeta.colorField,
-                colorMin: parseOptionalNum(viewObj?.colorMin ?? rawMeta.colorMin),
-                colorMax: parseOptionalNum(viewObj?.colorMax ?? rawMeta.colorMax),
-                sizeField: viewObj?.sizeField ?? rawMeta.sizeField,
-                sizeMin: parseOptionalNum(viewObj?.sizeMin ?? rawMeta.sizeMin),
-                sizeMax: parseOptionalNum(viewObj?.sizeMax ?? rawMeta.sizeMax),
-                colorScale: viewObj?.colorScale ?? rawMeta.colorScale,
-                preserveAspect: viewObj?.preserveAspect ?? true,
-                xField: viewObj?.xField ?? rawMeta.xField,
-                yField: viewObj?.yField ?? rawMeta.yField,
-            };
-
-            let rootBounds: BoundingBox;
-            let dataBounds: DatasetMetadataSummary['dataBounds'];
-            const rawBounds = rawMeta.bounds;
-            if (
-                rawBounds &&
-                typeof rawBounds === 'object' &&
-                Number.isFinite(rawBounds.min_x) &&
-                Number.isFinite(rawBounds.max_x) &&
-                Number.isFinite(rawBounds.min_y) &&
-                Number.isFinite(rawBounds.max_y)
-            ) {
-                dataBounds = {
-                    min_x: Number(rawBounds.min_x),
-                    max_x: Number(rawBounds.max_x),
-                    min_y: Number(rawBounds.min_y),
-                    max_y: Number(rawBounds.max_y),
-                };
-                if (embeddedView.preserveAspect !== false) {
-                    const spanX = Math.max(1e-9, dataBounds.max_x - dataBounds.min_x);
-                    const spanY = Math.max(1e-9, dataBounds.max_y - dataBounds.min_y);
-                    const dataAspect = spanX / spanY;
-                    if (dataAspect > 2.0) {
-                        const halfW = 2.0;
-                        const halfH = Math.max(0.1, 2.0 / dataAspect);
-                        rootBounds = { minX: -halfW, maxX: halfW, minY: -halfH, maxY: halfH };
-                    } else {
-                        const halfH = 1.0;
-                        const halfW = Math.max(0.1, dataAspect);
-                        rootBounds = { minX: -halfW, maxX: halfW, minY: -halfH, maxY: halfH };
-                    }
-                } else {
-                    rootBounds = preset?.fallbackRootBounds ?? initialBounds;
-                }
-            } else {
-                rootBounds = preset?.fallbackRootBounds ?? initialBounds;
-            }
+            const categories = sd.categories;
 
             if (v02Catalog) {
                 tileClient.configureV02Lanes({
@@ -287,11 +162,16 @@ export class DatasetSession {
                     placeLaneIndex: v02Catalog.placeLaneIndex,
                     rowIdLaneIndex: v02Catalog.rowIdLaneIndex,
                     groupsColumnToLane: v02Catalog.groupsColumnToLane,
-                    archiveMaxZoom,
-                    rootBounds,
+                    archiveMaxZoom: sd.archiveMaxZoom,
+                    rootBounds: sd.rootBounds,
                 });
             } else {
-                tileClient.configureArchive(schemaBuffer, archiveMaxZoom, rootBounds, isLegacyV00);
+                tileClient.configureArchive(
+                    schemaBuffer,
+                    sd.archiveMaxZoom,
+                    sd.rootBounds,
+                    isLegacyV00
+                );
             }
 
             if (onDictionariesLoaded) {
@@ -321,118 +201,34 @@ export class DatasetSession {
                 tileClient.onTileUnloaded = onTileUnloaded;
             }
 
-            const intFieldNames = new Set<string>();
-            for (const f of parsedSchema) {
-                if (/^(u?int(8|16|32|64))$/i.test(f.type)) {
-                    intFieldNames.add(f.name);
-                }
-            }
-            const schemaFields = parsedSchema
-                .filter(
-                    (f) =>
-                        f.name !== 'x_u16' &&
-                        f.name !== 'y_u16' &&
-                        f.name !== 'z' &&
-                        f.name !== 'row_id' &&
-                        !/^(utf8|largeutf8|utf8view|binary|largebinary|binaryview|fixedsizebinary)$/i.test(
-                            f.type
-                        )
-                )
-                .map((f) => f.name);
-
-            const discretePattern =
-                preset?.discreteCategoryPattern ?? DEFAULT_DISCRETE_CLUSTER_PATTERN;
-            for (const colName of schemaFields) {
-                if (categories[colName]) continue;
-                if (!intFieldNames.has(colName)) continue;
-                if (!discretePattern.test(colName)) continue;
-                const st = mergedStats[colName];
-                if (
-                    st &&
-                    st.type !== 'categorical' &&
-                    Number.isFinite(st.min) &&
-                    Number.isFinite(st.max) &&
-                    st.min >= 0 &&
-                    st.max >= st.min &&
-                    st.max < 256 &&
-                    Number.isInteger(st.min) &&
-                    Number.isInteger(st.max)
-                ) {
-                    const labels: string[] = [];
-                    for (let k = 0; k <= st.max; k++) labels.push(String(k));
-                    categories[colName] = labels;
-                }
-            }
             tileClient.setCategoryColumns(categories);
-
-            // Compute internal 1D Relative-to-Origin (`RTO`) offsets for temporal columns and
-            // narrow-span high-offset numeric columns BEFORE any tile worker decodes payloads!
-            const excludedRtoCols = new Set<string>(['x_u16', 'y_u16', 'z', 'row_id']);
-
-            const colOrigins: Record<string, number> = {};
-            for (const f of parsedSchema) {
-                if (excludedRtoCols.has(f.name) || categories[f.name]) continue;
-                const st = mergedStats[f.name];
-                if (
-                    !st ||
-                    st.type === 'categorical' ||
-                    !Number.isFinite(st.min) ||
-                    !Number.isFinite(st.max)
-                ) {
-                    continue;
-                }
-                const isTemporal = /^(date(32|64)?|timestamp)$/i.test(f.type);
-                const maxAbs = Math.max(Math.abs(st.min), Math.abs(st.max));
-                const isNarrowHighOffset =
-                    maxAbs > 1e5 &&
-                    st.max >= st.min &&
-                    st.max - st.min < maxAbs * 1e-3;
-                if ((isTemporal || isNarrowHighOffset) && st.min !== 0) {
-                    colOrigins[f.name] = st.min;
-                }
-            }
-            tileClient.setColOrigins(colOrigins);
-
-            const validSchemaSet = new Set(schemaFields);
-            const resolvedKeepSet = new Set<string>();
-            for (const list of [preset?.keepColumns, explicitKeepColumns]) {
-                if (!Array.isArray(list)) continue;
-                for (const col of list) {
-                    if (typeof col === 'string' && validSchemaSet.has(col)) {
-                        resolvedKeepSet.add(col);
-                    }
-                }
-            }
-            const resolvedKeepColumns = Array.from(resolvedKeepSet);
+            tileClient.setColOrigins(sd.colOrigins);
 
             const summary: DatasetMetadataSummary = {
-                format: String(rawMeta.format ?? 'arrowtiles'),
-                version: isLegacyV00 ? '0.0' : String(rawMeta.version ?? '0.1'),
-                tiling: String(rawMeta.tiling ?? 'quadtree-2d'),
+                format: sd.format,
+                version: sd.version,
+                tiling: sd.tiling,
                 isLegacyV00,
-                archiveMaxZoom,
-                totalRows: typeof rawMeta.total_rows === 'number' ? rawMeta.total_rows : undefined,
-                droppedRows:
-                    typeof rawMeta.dropped_rows === 'number' ? rawMeta.dropped_rows : undefined,
-                droppedColumns: Array.isArray(rawMeta.dropped_columns)
-                    ? rawMeta.dropped_columns
-                    : undefined,
-                rootBounds,
-                dataBounds,
-                schemaFields,
-                presetName: preset?.name,
-                stats: mergedStats,
+                archiveMaxZoom: sd.archiveMaxZoom,
+                totalRows: sd.totalRows,
+                droppedRows: sd.droppedRows,
+                droppedColumns: sd.droppedColumns,
+                rootBounds: sd.rootBounds,
+                dataBounds: sd.dataBounds,
+                schemaFields: sd.schemaFields,
+                presetName: sd.presetName,
+                stats: sd.stats,
                 categories,
-                pyramidSummary: formatPyramidSummary(rawMeta, isLegacyV00),
+                pyramidSummary: sd.pyramidSummary,
                 rawMetadata: rawMeta,
             };
 
             return new DatasetSession(
                 tileClient,
                 summary,
-                embeddedView,
-                colOrigins,
-                resolvedKeepColumns,
+                sd.embeddedView,
+                sd.colOrigins,
+                sd.keepColumns,
                 preset,
                 v02Catalog
             );
@@ -543,9 +339,14 @@ export class DatasetSession {
         y: number,
         rowIndex: number,
         categories: Record<string, string[]>,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        options?: {
+            mode?: 'hover' | 'full';
+            columns?: ReadonlyArray<string>;
+            fallbackXY?: { xU16: number; yU16: number };
+        }
     ): Promise<DecodedTileRow | null> {
-        return this.tileClient.decodeTileRow(z, x, y, rowIndex, categories, signal);
+        return this.tileClient.decodeTileRow(z, x, y, rowIndex, categories, signal, options);
     }
 
     public getVisibleTiles(

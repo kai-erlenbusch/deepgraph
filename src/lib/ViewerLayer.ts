@@ -1641,13 +1641,45 @@ export class ViewerLayer implements DeepgraphPlot {
         return name === 'AbortError' || /PMTilesClient destroyed|instance.*destroyed/i.test(msg);
     }
 
+    private collectHoverDecodeColumns(): string[] {
+        const cols = new Set<string>();
+        const add = (f: string | null | undefined) => {
+            if (f && f !== 'x_u16' && f !== 'y_u16' && f !== 'xy_u16') cols.add(f);
+        };
+        const cfg = this.tileStore.currentConfig;
+        add(cfg.x.field);
+        add(cfg.y.field);
+        add(cfg.color.field);
+        add(cfg.size.field);
+        add(this.tileStore.filterExtraField1);
+        add(this.tileStore.filterExtraField2);
+        if (this.tileStore.isTransitioning) {
+            add(this.tileStore.previousConfig.x.field);
+            add(this.tileStore.previousConfig.y.field);
+        }
+        if (this.tileStore.queuedAxes) {
+            add(this.tileStore.queuedAxes.x.field);
+            add(this.tileStore.queuedAxes.y.field);
+        }
+        const filt = this.filterResources.currentFilter;
+        if (filt?.ranges) {
+            for (const k of Object.keys(filt.ranges)) add(k);
+        }
+        if (filt?.categories) {
+            for (const k of Object.keys(filt.categories)) add(k);
+        }
+        add(this.labelOverlay.currentLabelField);
+        return Array.from(cols);
+    }
+
     private async resolveWinnerToHitEvent(
         winner: GpuPickWinner,
         cssX: number,
         cssY: number,
         expectedGen: number,
         runResolver: boolean,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        pickMode: 'hover' | 'full' = 'full'
     ): Promise<{ hit: PointHitEvent; marker: Omit<HighlightMarkerSpec, 'kind'> } | null> {
         const session = this.session;
         if (!session || this.destroyed || expectedGen !== this.loadGeneration || signal?.aborted) {
@@ -1660,7 +1692,14 @@ export class ViewerLayer implements DeepgraphPlot {
             winner.y,
             winner.rawRowIdx,
             this.tileStore.categoricalDictionaries,
-            signal
+            signal,
+            pickMode === 'hover'
+                ? {
+                      mode: 'hover',
+                      columns: this.collectHoverDecodeColumns(),
+                      fallbackXY: { xU16: winner.xU16, yU16: winner.yU16 },
+                  }
+                : { mode: 'full' }
         );
         if (
             !decoded ||
@@ -2196,7 +2235,8 @@ export class ViewerLayer implements DeepgraphPlot {
                               cssY,
                               gen,
                               this.resolveRowAttributesOnHover,
-                              controller.signal
+                              controller.signal,
+                              'hover'
                           );
                     if (
                         controller.signal.aborted ||

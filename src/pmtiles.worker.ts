@@ -121,7 +121,11 @@ if (isWorkerScope) {
 
         if (data.action === 'inspect_archive_metadata') {
             try {
-                const inspected = inspectArchiveMetadata(data.rawMeta, data.parsedStatsRaw);
+                const inspected = inspectArchiveMetadata(
+                    data.rawMeta,
+                    data.parsedStatsRaw,
+                    data.opts
+                );
                 const transfers = inspected.schemaBuffer ? [inspected.schemaBuffer] : [];
                 self.postMessage(
                     { id: data.id, action: 'inspect_archive_metadata', inspected },

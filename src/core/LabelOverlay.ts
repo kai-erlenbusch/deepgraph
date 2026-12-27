@@ -476,6 +476,10 @@ export class LabelOverlay {
         );
     }
 
+    public get currentLabelField(): string | null {
+        return this.labelField;
+    }
+
     public collectProbedRowIds(): bigint[] {
         const out: bigint[] = [];
         const seen = new Set<bigint>();
