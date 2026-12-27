@@ -423,6 +423,34 @@ test('RenderLoop promotes queuedAxes BEFORE getVisibleTiles and updateVisibleTil
             'updateFrameState',
         ]);
         assert.deepEqual(observedCullArgs, [[true, true, true]]);
+
+        // Synchronous `session.cacheChanged = true` inside `updateVisibleTiles` (e.g. `onPendingLanesPromoted`
+        // or `onPendingLanesFailed`) must NOT be clobbered after `updateVisibleTiles` returns:
+        (c.store as any).isTransitioning = false;
+        callOrder.length = 0;
+        let triggerSyncCacheInvalidation = true;
+        c.store.updateVisibleTiles = () => {
+            callOrder.push('updateVisibleTiles');
+            if (triggerSyncCacheInvalidation) {
+                triggerSyncCacheInvalidation = false;
+                c.session.cacheChanged = true;
+            }
+            return false;
+        };
+        c.session.cacheChanged = true;
+        await c.tick();
+        assert.equal(
+            c.session.cacheChanged,
+            true,
+            'RenderLoop must preserve cacheChanged = true set synchronously inside updateVisibleTiles'
+        );
+        await c.tick();
+        assert.equal(c.session.cacheChanged, false);
+        assert.equal(
+            callOrder.filter((s) => s === 'getVisibleTiles').length,
+            2,
+            'preserved cacheChanged must drive a follow-up getVisibleTiles + updateVisibleTiles tick without camHash change'
+        );
     } finally {
         c.loop.stop();
     }

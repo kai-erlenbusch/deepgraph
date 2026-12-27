@@ -313,6 +313,7 @@ export class RenderLoop {
                     this.hasPendingUpdates ||
                     (this.tileStore.hasPendingLanesState && !session.hasPendingColumnAppends)
                 ) {
+                    session.cacheChanged = false;
                     const frustumBox: BoundingBox = {
                         minX: cam.position.x + cam.left / cam.zoom,
                         maxX: cam.position.x + cam.right / cam.zoom,
@@ -336,7 +337,6 @@ export class RenderLoop {
                     session.enforceCacheLimits?.();
                     this.lastCamHash = camHash;
                     this.currentZDisplay = session.currentMaxZ;
-                    session.cacheChanged = false;
                 }
 
                 const t2 = performance.now();

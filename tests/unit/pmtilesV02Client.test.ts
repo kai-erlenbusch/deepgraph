@@ -2035,8 +2035,13 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                 }
                 assert.equal(colTries, 2);
                 assert.equal(capturedTimers.length, 2);
-                staleColTimer.cb(); // Stale timer from earlier entry fires early
                 earlyColClient.cacheChanged = false;
+                staleColTimer.cb(); // Stale timer from earlier entry fires early
+                assert.equal(
+                    earlyColClient.cacheChanged,
+                    false,
+                    'stale timer from overwritten/abandoned entry must not wake idle RenderLoop'
+                );
                 earlyColClient.getVisibleTiles(box, 0, false, true, true);
                 await new Promise((r) => origSetTimeout(r, 2));
                 assert.equal(colTries, 2, 'stale timer must not clobber overwritten colBackoff entry');
@@ -2136,6 +2141,21 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                 await new Promise((r) => origSetTimeout(r, 2));
                 assert.equal(tileTries, 1, 'premature getVisibleTiles before tile timer fires must not retry');
 
+                // Calling `setRequestedColumns` on v0.2 while `0/0/0` is in `backoff` (`activeTiles.size === 0`
+                // and `loadingTiles.size === 0`) must NOT wipe `backoff` or cancel `retryTimers`:
+                earlyTileClient.cacheChanged = false;
+                earlyTileClient.setRequestedColumns(['xy_u16', 'val_f32']);
+                assert.equal(capturedTimers[0].cleared, false, 'v0.2 setRequestedColumns must not cancel active base-tile retry timer');
+                assert.equal((earlyTileClient as any).backoff.get('0/0/0')?.attempts, 1);
+                earlyTileClient.getVisibleTiles(box, 0, false, true, true);
+                await new Promise((r) => origSetTimeout(r, 2));
+                assert.equal(tileTries, 1, 'setRequestedColumns during base-tile backoff must not bypass cooldown');
+
+                // Seed an unrelated off-screen timer in `retryTimers` to verify it never suppresses 0-tile `onError`
+                // once all currently visible tiles exhaust their 4th attempt:
+                const offscreenDummyTimer = { __earlyTimer: true as const, idx: 999999 } as any;
+                (earlyTileClient as any).retryTimers.add(offscreenDummyTimer);
+
                 for (const expectedDelay of [500, 1000, 2000]) {
                     const activeTimer: CapturedRetryTimer = capturedTimers[capturedTimers.length - 1];
                     assert.equal(activeTimer.delay, expectedDelay);
@@ -2150,8 +2170,132 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                 }
                 assert.equal(tileTries, 4, 'base tile retry must complete all 4 attempts despite early timer wakeup');
                 assert.equal((earlyTileClient as any).deadTiles.has('0/0/0'), true);
-                assert.equal(zeroTilesErrors.length, 1, '0-tile failure must emit onError after 4th attempt');
+                assert.equal(
+                    zeroTilesErrors.length,
+                    1,
+                    '0-tile failure must emit onError after 4th attempt even when an off-screen timer remains in retryTimers'
+                );
                 earlyTileClient.destroy();
+
+                // 5c. Panning a failing v0.2 tile in and out of the frustum across 500/1000/2000ms timer firings
+                // while concurrently toggling `setRequestedColumns` across a multi-column shared lane (`val_f32` + `shared_f32_b`):
+                capturedTimers.length = 0;
+                const z1TopLeftValF32 = pieces.find((p) => p.lane === laneValF32 && p.tileId === 1)!;
+                assert.ok(z1TopLeftValF32, 'expected Z=1 tileId=1 piece for val_f32');
+                let z1SharedLaneTries = 0;
+                let armZ1Fault = false;
+                const panClient = new PMTilesClient(
+                    {
+                        key: 'v02_pan_shared_lane',
+                        getBytes: async (off, len) => {
+                            const end = off + len;
+                            if (armZ1Fault && off < z1TopLeftValF32.end && z1TopLeftValF32.start < end) {
+                                z1SharedLaneTries++;
+                                throw new Error('HTTP 502 Z1 Shared Lane');
+                            }
+                            return { data: v02Ab.slice(off, end) };
+                        },
+                    },
+                    [],
+                    { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+                );
+                await panClient.getHeaderAndMetadata();
+                panClient.configureV02Lanes({
+                    lanes: insp.v02Catalog!.lanes,
+                    columnToLane: {
+                        ...insp.v02Catalog!.columnToLane,
+                        shared_f32_b: laneValF32,
+                    },
+                    placeLaneIndex: insp.v02Catalog!.placeLaneIndex,
+                    rowIdLaneIndex: insp.v02Catalog!.rowIdLaneIndex,
+                    groupsColumnToLane: insp.v02Catalog!.groupsColumnToLane,
+                    archiveMaxZoom: hdr.maxZoom,
+                    rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                });
+                const topLeftFrustum = { minX: -0.95, maxX: -0.05, minY: 0.05, maxY: 0.95 };
+                const bottomRightFrustum = { minX: 0.05, maxX: 0.95, minY: -0.95, maxY: -0.05 };
+                panClient.setRequestedColumns(['xy_u16', 'sort_val']);
+                panClient.getVisibleTiles(box, 1, false, true, true);
+                while ((panClient as any).loadingTiles.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                for (const t of panClient.getVisibleTiles(box, 1, false, true, true)) {
+                    panClient.releaseTileCpuBuffers(t);
+                }
+                // Hydrate `val_f32` on bottom-right (`0/0/0` + `1/1/1`) before arming `1/0/0`'s HTTP 502 fault:
+                panClient.getVisibleTiles(bottomRightFrustum, 1, false, true, true);
+                panClient.setRequestedColumns(['xy_u16', 'val_f32'], ['val_f32']);
+                while ((panClient as any).appendCtrls.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                armZ1Fault = true;
+                capturedTimers.length = 0;
+
+                // Pan to top-left (`1/0/0` requests `val_f32` and fails attempt 1 while `0/0/0` is already ready):
+                panClient.getVisibleTiles(topLeftFrustum, 1, false, true, true);
+                while ((panClient as any).appendCtrls.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                assert.equal(z1SharedLaneTries, 1);
+                assert.equal(panClient.hasPendingColumnAppends, true);
+
+                // Pan away to bottom-right (`1/0/0` off-screen -> healthy visible tiles have `0` pending appends!):
+                panClient.getVisibleTiles(bottomRightFrustum, 1, false, true, true);
+                while ((panClient as any).appendCtrls.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                assert.equal(
+                    panClient.hasPendingColumnAppends,
+                    false,
+                    'off-screen failing tile must not block pendingLanes promotion on healthy visible tiles'
+                );
+
+                // Fire the 500ms timer while `1/0/0` is OFF-SCREEN, and add co-column `shared_f32_b` on the same lane:
+                capturedTimers[capturedTimers.length - 1].cb();
+                panClient.cacheChanged = false;
+                panClient.getVisibleTiles(bottomRightFrustum, 1, false, true, true);
+                while ((panClient as any).appendCtrls.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                assert.equal(z1SharedLaneTries, 1, 'off-screen tile must not retry until panned back into frustum');
+
+                for (const [k, s] of (panClient as any).tileCols.entries()) {
+                    if (k !== '1/0/0') s.add('shared_f32_b');
+                }
+                panClient.setRequestedColumns(['xy_u16', 'val_f32', 'shared_f32_b'], ['shared_f32_b']);
+                while ((panClient as any).appendCtrls.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+
+                // Pan `1/0/0` back into view -> `val_f32` (attempt 2, 1000ms) & `shared_f32_b` (attempt 1, 500ms) both run together!
+                panClient.getVisibleTiles(topLeftFrustum, 1, false, true, true);
+                while ((panClient as any).appendCtrls.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                assert.equal(z1SharedLaneTries, 2);
+
+                // Drain all remaining captured timers while panning out & back until both columns exhaust at 4 attempts:
+                let drainedIdx = 1;
+                while (panClient.hasPendingColumnAppends && drainedIdx < capturedTimers.length) {
+                    const t = capturedTimers[drainedIdx++];
+                    // Alternate off-screen / on-screen across timer wakeup instants:
+                    panClient.getVisibleTiles(bottomRightFrustum, 1, false, true, true);
+                    t.cb();
+                    panClient.cacheChanged = false;
+                    panClient.getVisibleTiles(topLeftFrustum, 1, false, true, true);
+                    while ((panClient as any).appendCtrls.size > 0) {
+                        await new Promise((r) => origSetTimeout(r, 2));
+                    }
+                }
+                assert.equal(
+                    panClient.hasPendingColumnAppends,
+                    false,
+                    'hasPendingColumnAppends must converge to false across frustum pans and mixed-attempt shared-lane timers'
+                );
+                assert.equal((panClient as any).colBackoff.get('1/0/0\0val_f32')?.attempts, 4);
+                assert.equal((panClient as any).colBackoff.get('1/0/0\0shared_f32_b')?.attempts, 4);
+                assert.equal((panClient as any).deadTiles.size, 0);
+                panClient.destroy();
             } finally {
                 globalThis.setTimeout = origSetTimeout;
                 globalThis.clearTimeout = origClearTimeout;

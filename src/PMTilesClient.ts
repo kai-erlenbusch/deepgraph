@@ -1839,7 +1839,10 @@ export class PMTilesClient {
         const resetPolicy: ReadonlySet<string> | boolean = Array.isArray(resetExhaustedFailures)
             ? new Set(resetExhaustedFailures)
             : Boolean(resetExhaustedFailures);
-        if (this.v02Lanes && (this.activeTiles.size > 0 || this.loadingTiles.size > 0)) {
+        if (this.v02Lanes) {
+            const changed =
+                normalized.length !== this.requestedColumns.length ||
+                normalized.some((c, i) => c !== this.requestedColumns[i]);
             this.pruneInactiveColumnState(nextSet, resetPolicy);
             this.requestedColumns = normalized;
             for (const [key, entry] of Array.from(this.appendCtrls.entries())) {
@@ -1853,6 +1856,14 @@ export class PMTilesClient {
                 if (this.activeTiles.has(key)) {
                     this.ensureTileColumns(key, Math.max(1, rank--));
                 }
+            }
+            if (
+                changed &&
+                this.activeTiles.size === 0 &&
+                this.loadingTiles.size === 0 &&
+                this.backoff.size === 0
+            ) {
+                this.cacheChanged = true;
             }
             return;
         }
@@ -1964,6 +1975,7 @@ export class PMTilesClient {
             const timer = setTimeout(() => {
                 this.retryTimers.delete(timer);
                 if (!this.destroyed) {
+                    let wokeAny = false;
                     for (const item of bucket.entries) {
                         if (
                             this.colBackoff.get(item.bKey) === item.entry &&
@@ -1971,9 +1983,12 @@ export class PMTilesClient {
                             item.entry.nextRetryAt !== Infinity
                         ) {
                             item.entry.nextRetryAt = 0;
+                            wokeAny = true;
                         }
                     }
-                    this.cacheChanged = true;
+                    if (wokeAny) {
+                        this.cacheChanged = true;
+                    }
                 }
             }, delayMs);
             this.retryTimers.add(timer);
@@ -2681,6 +2696,9 @@ export class PMTilesClient {
         }
 
         this.enforceCacheLimits();
+        if (selectedTiles.length > 0 && this.currentlyVisibleIds.size === 0) {
+            this.emitZeroVisibleTilesErrorIfAllDead(true);
+        }
 
         this.visibleTilesBuf.length = 0;
         for (const key of this.currentlyVisibleIds) {
@@ -3161,14 +3179,13 @@ export class PMTilesClient {
                 );
                 const timer = setTimeout(() => {
                     this.retryTimers.delete(timer);
-                    if (!this.destroyed) {
-                        if (
-                            this.backoff.get(key) === entry &&
-                            entry.attempts < MAX_TILE_FAILURE_ATTEMPTS &&
-                            entry.nextRetryAt !== Infinity
-                        ) {
-                            entry.nextRetryAt = 0;
-                        }
+                    if (
+                        !this.destroyed &&
+                        this.backoff.get(key) === entry &&
+                        entry.attempts < MAX_TILE_FAILURE_ATTEMPTS &&
+                        entry.nextRetryAt !== Infinity
+                    ) {
+                        entry.nextRetryAt = 0;
                         this.cacheChanged = true;
                     }
                 }, delayMs);
@@ -3179,31 +3196,31 @@ export class PMTilesClient {
                 this.loadingTiles.delete(key);
                 this.loadCtrls.delete(key);
             }
-            if (
-                !this.destroyed &&
-                !this.emittedZeroTilesError &&
-                this.activeTiles.size === 0 &&
-                this.loadingTiles.size === 0 &&
-                this.retryTimers.size === 0 &&
-                this.currentlyVisibleIds.size > 0
-            ) {
-                let allVisibleDead = true;
-                for (const visKey of this.currentlyVisibleIds) {
-                    if (!this.deadTiles.has(visKey)) {
-                        allVisibleDead = false;
-                        break;
-                    }
-                }
-                if (allVisibleDead) {
-                    this.emittedZeroTilesError = true;
-                    this.onError?.(
-                        new Error(
-                            `Failed to load any visible tiles after ${MAX_TILE_FAILURE_ATTEMPTS} attempts.`
-                        )
-                    );
-                }
+            this.emitZeroVisibleTilesErrorIfAllDead(false);
+        }
+    }
+
+    private emitZeroVisibleTilesErrorIfAllDead(allCandidatesAlreadyDead: boolean): void {
+        if (
+            this.destroyed ||
+            this.emittedZeroTilesError ||
+            this.activeTiles.size > 0 ||
+            this.loadingTiles.size > 0
+        ) {
+            return;
+        }
+        if (!allCandidatesAlreadyDead) {
+            if (this.currentlyVisibleIds.size === 0) return;
+            for (const visKey of this.currentlyVisibleIds) {
+                if (!this.deadTiles.has(visKey)) return;
             }
         }
+        this.emittedZeroTilesError = true;
+        this.onError?.(
+            new Error(
+                `Failed to load any visible tiles after ${MAX_TILE_FAILURE_ATTEMPTS} attempts.`
+            )
+        );
     }
 }
 
