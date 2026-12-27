@@ -1767,6 +1767,7 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
             faultMode = 'damaged_root';
             warnings.length = 0;
             badAttemptTimes.length = 0;
+            client.cacheChanged = false;
             client.setRequestedColumns(['xy_u16', 'val_f32']);
 
             const retryDeadline = Date.now() + 6000;
@@ -1820,6 +1821,7 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                 faultMode = httpFault;
                 warnings.length = 0;
                 badAttemptTimes.length = 0;
+                client.cacheChanged = false;
                 client.setRequestedColumns(['xy_u16', 'val_f32'], ['val_f32']);
                 const dlHttp = Date.now() + 6000;
                 while (client.hasPendingColumnAppends && Date.now() < dlHttp) {
@@ -1833,6 +1835,13 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                     badAttemptTimes.length,
                     4,
                     `HTTP ${httpFault} on (0/0/0, val_f32) must stop at 4 tries`
+                );
+                const hd1 = badAttemptTimes[1] - badAttemptTimes[0];
+                const hd2 = badAttemptTimes[2] - badAttemptTimes[1];
+                const hd3 = badAttemptTimes[3] - badAttemptTimes[2];
+                assert.ok(
+                    hd1 >= 420 && hd2 > hd1 && hd3 > hd2,
+                    `HTTP ${httpFault} expected growing pauses (~500 < ~1000 < ~2000ms), got ${hd1.toFixed(0)}, ${hd2.toFixed(0)}, ${hd3.toFixed(0)}`
                 );
                 assert.equal((client as any).deadTiles.size, 0);
                 assert.equal(
@@ -1930,6 +1939,223 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                     ),
                 /missing or empty/i
             );
+
+            // 5. Windows sub-millisecond early-wakeup race regression (`setTimeout` firing while
+            // `performance.now() < nextRetryAt`) for BOTH `recordTileColumnFailure` (`colBackoff`)
+            // and `loadTile` (`backoff`), plus premature-poll blocking and overwritten-entry safety:
+            const origSetTimeout = globalThis.setTimeout;
+            const origClearTimeout = globalThis.clearTimeout;
+            type CapturedRetryTimer = {
+                handle: { __earlyTimer: true; idx: number };
+                delay: number;
+                cb: () => void;
+                cleared: boolean;
+            };
+            const capturedTimers: CapturedRetryTimer[] = [];
+            let nextTimerIdx = 1;
+            (globalThis as any).setTimeout = (cb: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+                const delay = Number(ms ?? 0);
+                if (delay >= 500 && delay <= 4000) {
+                    const rec = {
+                        handle: { __earlyTimer: true as const, idx: nextTimerIdx++ },
+                        delay,
+                        cb: () => cb(...args),
+                        cleared: false,
+                    };
+                    capturedTimers.push(rec);
+                    return rec.handle;
+                }
+                return origSetTimeout(cb, ms, ...args);
+            };
+            (globalThis as any).clearTimeout = (id: any) => {
+                if (id && id.__earlyTimer) {
+                    const found = capturedTimers.find((t) => t.handle === id);
+                    if (found) found.cleared = true;
+                    return;
+                }
+                return origClearTimeout(id);
+            };
+            try {
+                // 5a. `recordTileColumnFailure` (`colBackoff`) early timer wakeup + overwritten-entry guard:
+                let colTries = 0;
+                const earlyColClient = new PMTilesClient(
+                    {
+                        key: 'v02_early_timer_col',
+                        getBytes: async (off, len) => {
+                            const end = off + len;
+                            if (off < rootValF32Piece.end && rootValF32Piece.start < end) {
+                                colTries++;
+                                throw new Error('HTTP 500 Early Timer Col');
+                            }
+                            return { data: v02Ab.slice(off, end) };
+                        },
+                    },
+                    [],
+                    { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+                );
+                await earlyColClient.getHeaderAndMetadata();
+                earlyColClient.configureV02Lanes({
+                    lanes: insp.v02Catalog!.lanes,
+                    columnToLane: insp.v02Catalog!.columnToLane,
+                    placeLaneIndex: insp.v02Catalog!.placeLaneIndex,
+                    rowIdLaneIndex: insp.v02Catalog!.rowIdLaneIndex,
+                    groupsColumnToLane: insp.v02Catalog!.groupsColumnToLane,
+                    archiveMaxZoom: hdr.maxZoom,
+                    rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                });
+                earlyColClient.setRequestedColumns(['xy_u16', 'sort_val']);
+                earlyColClient.getVisibleTiles(box, 0, false, true, true);
+                while ((earlyColClient as any).loadingTiles.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 5));
+                }
+                earlyColClient.getVisibleTiles(box, 0, false, true, true);
+                capturedTimers.length = 0;
+
+                earlyColClient.cacheChanged = false;
+                earlyColClient.setRequestedColumns(['xy_u16', 'val_f32'], ['val_f32']);
+                while ((earlyColClient as any).appendCtrls.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                assert.equal(colTries, 1);
+                assert.equal(capturedTimers.length, 1);
+                assert.equal(capturedTimers[0].delay, 500);
+
+                // Premature pan/zoom poll BEFORE timer fires must stay blocked (`now < bo.nextRetryAt`):
+                earlyColClient.cacheChanged = false;
+                earlyColClient.getVisibleTiles(box, 0, false, true, true);
+                await new Promise((r) => origSetTimeout(r, 2));
+                assert.equal(colTries, 1, 'premature getVisibleTiles before timer fires must not retry');
+
+                // Overwritten backoff entry must NOT have its `nextRetryAt` clobbered by a stale timer:
+                const staleColTimer = capturedTimers[0];
+                earlyColClient.resetFailedColumns(['val_f32']);
+                earlyColClient.getVisibleTiles(box, 0, false, true, true);
+                while ((earlyColClient as any).appendCtrls.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                assert.equal(colTries, 2);
+                assert.equal(capturedTimers.length, 2);
+                staleColTimer.cb(); // Stale timer from earlier entry fires early
+                earlyColClient.cacheChanged = false;
+                earlyColClient.getVisibleTiles(box, 0, false, true, true);
+                await new Promise((r) => origSetTimeout(r, 2));
+                assert.equal(colTries, 2, 'stale timer must not clobber overwritten colBackoff entry');
+
+                // Now fire the active 500ms, 1000ms, and 2000ms timers hundreds of ms early
+                // (`performance.now() << nextRetryAt`): each woken pass must immediately advance!
+                colTries = 1; // logical attempt 1 of the reset sequence just completed
+                let expectedAttempt = 1;
+                for (const expectedDelay of [500, 1000, 2000]) {
+                    const activeTimer: CapturedRetryTimer = capturedTimers[capturedTimers.length - 1];
+                    assert.equal(activeTimer.delay, expectedDelay);
+                    assert.equal(activeTimer.cleared, false);
+                    earlyColClient.cacheChanged = false;
+                    activeTimer.cb();
+                    assert.equal(earlyColClient.cacheChanged, true);
+                    earlyColClient.cacheChanged = false;
+                    earlyColClient.getVisibleTiles(box, 0, false, true, true);
+                    while ((earlyColClient as any).appendCtrls.size > 0) {
+                        await new Promise((r) => origSetTimeout(r, 2));
+                    }
+                    expectedAttempt++;
+                    assert.equal(colTries, expectedAttempt);
+                }
+                assert.equal(colTries, 4);
+                assert.equal(earlyColClient.hasPendingColumnAppends, false);
+                assert.equal((earlyColClient as any).deadTiles.size, 0);
+
+                // Mixed-attempt shared-lane failure (colA exhausted on attempt 4 while sibling colB is on attempt 1)
+                // must still schedule colB's 500ms retry timer:
+                const timersBeforeMixed = capturedTimers.length;
+                (earlyColClient as any).colBackoff.set('0/0/0\0mix_a', {
+                    attempts: 3,
+                    nextRetryAt: 0,
+                    lastError: new Error('prev'),
+                });
+                (earlyColClient as any).recordTileColumnFailure(
+                    '0/0/0',
+                    ['mix_a', 'mix_b'],
+                    new Error('shared lane fail')
+                );
+                assert.equal(
+                    capturedTimers.length,
+                    timersBeforeMixed + 1,
+                    'non-exhausted sibling column must still receive its retry timer when co-column exhausts'
+                );
+                assert.equal(capturedTimers[capturedTimers.length - 1].delay, 500);
+                earlyColClient.destroy();
+
+                // 5b. `loadTile` (`backoff`) early timer wakeup:
+                capturedTimers.length = 0;
+                const rootPlacePiece = pieces.find(
+                    (p) => p.lane === insp.v02Catalog!.placeLaneIndex && p.tileId === 0
+                )!;
+                assert.ok(rootPlacePiece);
+                let tileTries = 0;
+                const zeroTilesErrors: Error[] = [];
+                const earlyTileClient = new PMTilesClient(
+                    {
+                        key: 'v02_early_timer_tile',
+                        getBytes: async (off, len) => {
+                            const end = off + len;
+                            if (off < rootPlacePiece.end && rootPlacePiece.start < end) {
+                                tileTries++;
+                                throw new Error('HTTP 503 Early Timer Place');
+                            }
+                            return { data: v02Ab.slice(off, end) };
+                        },
+                    },
+                    [],
+                    { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+                );
+                earlyTileClient.onError = (err: Error) => {
+                    zeroTilesErrors.push(err);
+                };
+                await earlyTileClient.getHeaderAndMetadata();
+                earlyTileClient.configureV02Lanes({
+                    lanes: insp.v02Catalog!.lanes,
+                    columnToLane: insp.v02Catalog!.columnToLane,
+                    placeLaneIndex: insp.v02Catalog!.placeLaneIndex,
+                    rowIdLaneIndex: insp.v02Catalog!.rowIdLaneIndex,
+                    groupsColumnToLane: insp.v02Catalog!.groupsColumnToLane,
+                    archiveMaxZoom: hdr.maxZoom,
+                    rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                });
+                earlyTileClient.setRequestedColumns(['xy_u16']);
+                earlyTileClient.getVisibleTiles(box, 0, false, true, true);
+                while ((earlyTileClient as any).loadingTiles.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                assert.equal(tileTries, 1);
+                assert.equal(capturedTimers.length, 1);
+                assert.equal(capturedTimers[0].delay, 500);
+
+                // Premature getVisibleTiles before timer fires stays blocked (`now < backoff.nextRetryAt`):
+                earlyTileClient.cacheChanged = false;
+                earlyTileClient.getVisibleTiles(box, 0, false, true, true);
+                await new Promise((r) => origSetTimeout(r, 2));
+                assert.equal(tileTries, 1, 'premature getVisibleTiles before tile timer fires must not retry');
+
+                for (const expectedDelay of [500, 1000, 2000]) {
+                    const activeTimer: CapturedRetryTimer = capturedTimers[capturedTimers.length - 1];
+                    assert.equal(activeTimer.delay, expectedDelay);
+                    earlyTileClient.cacheChanged = false;
+                    activeTimer.cb(); // Fires hundreds of ms before performance.now() reaches nextRetryAt
+                    assert.equal(earlyTileClient.cacheChanged, true);
+                    earlyTileClient.cacheChanged = false;
+                    earlyTileClient.getVisibleTiles(box, 0, false, true, true);
+                    while ((earlyTileClient as any).loadingTiles.size > 0) {
+                        await new Promise((r) => origSetTimeout(r, 2));
+                    }
+                }
+                assert.equal(tileTries, 4, 'base tile retry must complete all 4 attempts despite early timer wakeup');
+                assert.equal((earlyTileClient as any).deadTiles.has('0/0/0'), true);
+                assert.equal(zeroTilesErrors.length, 1, '0-tile failure must emit onError after 4th attempt');
+                earlyTileClient.destroy();
+            } finally {
+                globalThis.setTimeout = origSetTimeout;
+                globalThis.clearTimeout = origClearTimeout;
+            }
         } finally {
             console.warn = origWarn;
             restoreWorker();

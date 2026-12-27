@@ -1902,15 +1902,27 @@ export class PMTilesClient {
     ): void {
         if (this.destroyed || cols.length === 0) return;
         const err = rawErr instanceof Error ? rawErr : new Error(String(rawErr));
-        let minDelayMs = Infinity;
-        let maxAttempts = 0;
         const now = performance.now();
+        const exhaustedCols: string[] = [];
+        let maxExhaustedAttempts = 0;
+        const retryByDelay = new Map<
+            number,
+            {
+                cols: string[];
+                maxAttempts: number;
+                entries: Array<{
+                    bKey: string;
+                    entry: { attempts: number; nextRetryAt: number; lastError: Error };
+                }>;
+            }
+        >();
         for (const col of cols) {
             const bKey = `${key}\0${col}`;
             const prev = this.colBackoff.get(bKey);
             const attempts = (prev?.attempts ?? 0) + 1;
-            if (attempts > maxAttempts) maxAttempts = attempts;
             if (attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
+                if (attempts > maxExhaustedAttempts) maxExhaustedAttempts = attempts;
+                exhaustedCols.push(col);
                 this.colBackoff.set(bKey, {
                     attempts,
                     nextRetryAt: Infinity,
@@ -1921,32 +1933,49 @@ export class PMTilesClient {
                     16_000,
                     BASE_RETRY_DELAY_MS * Math.pow(2, attempts - 1)
                 );
-                if (delayMs < minDelayMs) minDelayMs = delayMs;
-                this.colBackoff.set(bKey, {
+                const entry = {
                     attempts,
                     nextRetryAt: now + delayMs,
                     lastError: err,
-                });
+                };
+                this.colBackoff.set(bKey, entry);
+                let bucket = retryByDelay.get(delayMs);
+                if (!bucket) {
+                    bucket = { cols: [], maxAttempts: 0, entries: [] };
+                    retryByDelay.set(delayMs, bucket);
+                }
+                bucket.cols.push(col);
+                if (attempts > bucket.maxAttempts) bucket.maxAttempts = attempts;
+                bucket.entries.push({ bKey, entry });
             }
         }
-        const colLabel = cols.join(', ');
-        if (maxAttempts >= MAX_TILE_FAILURE_ATTEMPTS) {
+        if (exhaustedCols.length > 0) {
             console.warn(
-                `[ArrowTiles] Column '${colLabel}' on tile ${key} failed ${maxAttempts} times; skipping column on this tile:`,
+                `[ArrowTiles] Column '${exhaustedCols.join(', ')}' on tile ${key} failed ${maxExhaustedAttempts} times; skipping column on this tile:`,
                 err
             );
             this.cacheChanged = true;
-        } else {
+        }
+        for (const [delayMs, bucket] of retryByDelay.entries()) {
             console.warn(
-                `[ArrowTiles] Transient failure loading column '${colLabel}' on tile ${key} (attempt ${maxAttempts}/${MAX_TILE_FAILURE_ATTEMPTS}, retry in ${minDelayMs}ms):`,
+                `[ArrowTiles] Transient failure loading column '${bucket.cols.join(', ')}' on tile ${key} (attempt ${bucket.maxAttempts}/${MAX_TILE_FAILURE_ATTEMPTS}, retry in ${delayMs}ms):`,
                 err
             );
             const timer = setTimeout(() => {
                 this.retryTimers.delete(timer);
                 if (!this.destroyed) {
+                    for (const item of bucket.entries) {
+                        if (
+                            this.colBackoff.get(item.bKey) === item.entry &&
+                            item.entry.attempts < MAX_TILE_FAILURE_ATTEMPTS &&
+                            item.entry.nextRetryAt !== Infinity
+                        ) {
+                            item.entry.nextRetryAt = 0;
+                        }
+                    }
                     this.cacheChanged = true;
                 }
-            }, minDelayMs);
+            }, delayMs);
             this.retryTimers.add(timer);
         }
     }
@@ -3121,10 +3150,11 @@ export class PMTilesClient {
                 );
             } else {
                 const delayMs = Math.min(16_000, BASE_RETRY_DELAY_MS * Math.pow(2, attempts - 1));
-                this.backoff.set(key, {
+                const entry = {
                     attempts,
                     nextRetryAt: performance.now() + delayMs,
-                });
+                };
+                this.backoff.set(key, entry);
                 console.warn(
                     `[ArrowTiles] Transient failure loading tile ${key} (attempt ${attempts}/${MAX_TILE_FAILURE_ATTEMPTS}, retry in ${delayMs}ms):`,
                     e
@@ -3132,6 +3162,13 @@ export class PMTilesClient {
                 const timer = setTimeout(() => {
                     this.retryTimers.delete(timer);
                     if (!this.destroyed) {
+                        if (
+                            this.backoff.get(key) === entry &&
+                            entry.attempts < MAX_TILE_FAILURE_ATTEMPTS &&
+                            entry.nextRetryAt !== Infinity
+                        ) {
+                            entry.nextRetryAt = 0;
+                        }
                         this.cacheChanged = true;
                     }
                 }, delayMs);
