@@ -1,18 +1,42 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
+import { PMTiles, SharedPromiseCache, Compression, findTile, tileIdToZxy } from 'pmtiles';
+import { decompressSync } from 'fflate';
 import {
+    bool,
     columnFromArray,
     dateDay,
     dateMillisecond,
     decimal,
     dictionary,
+    duration,
+    fixedSizeBinary,
     float16,
+    float32,
+    float64,
     int8,
+    int16,
+    int32,
+    int64,
+    interval,
     tableFromArrays,
     tableFromColumns,
+    tableFromIPC,
     tableToIPC,
+    timeMicrosecond,
+    timeMillisecond,
+    timeNanosecond,
+    timeSecond,
     timestamp,
     TimeUnit,
+    uint8,
+    uint16,
+    uint32,
+    uint64,
     utf8,
 } from '@uwdata/flechette';
 import {
@@ -21,13 +45,24 @@ import {
     decodeRowFromTables,
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
+    FLECHETTE_IPC_OPTIONS,
+    getPackedByteWidth,
     MAX_ZSTD_UNCOMPRESSED_BYTES,
     parseArrowSchemaFields,
+    parseLaneTablesFromPayloads,
     parseTileTablesFromPayloads,
     safeZstdDecompress,
+    unpackTableInPlace,
+    validateArchiveHeaderMetadata,
+    validateV02LaneCatalog,
     validateZstdFrameHeader,
+    type LanePackingMode,
+    type WorkerLaneConfig,
 } from '../../src/workerCodec.ts';
 import { isGaiaSourceHint } from '../../apps/gaia/gaiaPreset.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const zlibAny = zlib as any;
 
 // Canonical 3-row PyArrow IPC stream with Utf8View (`pa.string_view()`):
 // row_id=[0,1,2], x_u16=[100,200,300], y_u16=[400,500,600], z=[0,0,0],
@@ -331,5 +366,493 @@ describe('workerCodec — Flechette IPC, 1D RTO & Zstd Bomb Guard', () => {
         const leafBitsets = compileTileCategoryBitsets(leafIdx, leafSlices)!;
         assert.equal(hasBit(leafBitsets.community, 2), true);
         assert.equal(hasBit(leafBitsets.community, 0), false);
+    });
+
+    it('gates extractTileRowIndexFromTables sequential 0..numRows-1 fallback strictly on isLegacyV00 (Trap M-1)', () => {
+        const noRowIdTbl = tableFromColumns({
+            x_u16: columnFromArray(new Uint16Array([10, 20, 30])),
+            y_u16: columnFromArray(new Uint16Array([40, 50, 60])),
+            val: columnFromArray(new Float32Array([1.0, 2.0, 3.0])),
+        });
+        const parsed = parseTileTablesFromPayloads(
+            [tableToIPC(noRowIdTbl, { format: 'stream' })!],
+            null,
+            (b) => b
+        );
+
+        // v0.1 / v0.2 default (`allowSequentialFallback = false`) MUST return null rather than fabricating 0..numRows-1
+        assert.equal(extractTileRowIndexFromTables(parsed, undefined, false), null);
+        assert.equal(extractTileRowIndexFromTables(parsed), null);
+
+        // Legacy v0.0 (`allowSequentialFallback = true`) preserves sequential fallback
+        const legacyIdx = extractTileRowIndexFromTables(parsed, undefined, true);
+        assert.ok(legacyIdx !== null);
+        assert.deepEqual(Array.from(legacyIdx.rowIds as Uint32Array), [0, 1, 2]);
+    });
+
+    it('unpacks all 6 (w=2,4,8 x shuffle/delta-shuffle) modes across all 16 allowlisted Arrow types, unaligned subarrays, and WeakSet double-unpack guard', () => {
+        // Reference packer mirroring arrowtiles-engine/src/packing.rs byte-for-byte
+        function packBytesReference(raw: Uint8Array, n: number, w: 2 | 4 | 8, delta: boolean): Uint8Array {
+            const out = new Uint8Array(n * w);
+            const dv = new DataView(raw.buffer, raw.byteOffset, n * w);
+            if (w === 2) {
+                let last = 0;
+                for (let i = 0; i < n; i++) {
+                    let v = dv.getUint16(i * 2, true);
+                    if (delta) {
+                        const d = (v - last) & 0xffff;
+                        last = v;
+                        v = ((d << 1) ^ -(d >>> 15)) & 0xffff;
+                    }
+                    out[i] = v & 0xff;
+                    out[n + i] = (v >>> 8) & 0xff;
+                }
+            } else if (w === 4) {
+                let last = 0;
+                for (let i = 0; i < n; i++) {
+                    let v = dv.getUint32(i * 4, true);
+                    if (delta) {
+                        const d = (v - last) >>> 0;
+                        last = v;
+                        v = (((d << 1) >>> 0) ^ (d & 0x80000000 ? 0xffffffff : 0)) >>> 0;
+                    }
+                    out[i] = v & 0xff;
+                    out[n + i] = (v >>> 8) & 0xff;
+                    out[2 * n + i] = (v >>> 16) & 0xff;
+                    out[3 * n + i] = (v >>> 24) & 0xff;
+                }
+            } else {
+                let last = 0n;
+                const mask64 = 0xffffffffffffffffn;
+                for (let i = 0; i < n; i++) {
+                    let v = dv.getBigUint64(i * 8, true);
+                    if (delta) {
+                        const d = (v - last) & mask64;
+                        last = v;
+                        const sign = (d >> 63n) !== 0n ? mask64 : 0n;
+                        v = ((d << 1n) & mask64) ^ sign;
+                    }
+                    for (let b = 0; b < 8; b++) {
+                        out[b * n + i] = Number((v >> BigInt(b * 8)) & 0xffn);
+                    }
+                }
+            }
+            return out;
+        }
+
+        function splitSchemaAndBody(fullIpc: Uint8Array): { schema: Uint8Array; body: Uint8Array } {
+            const dv = new DataView(fullIpc.buffer, fullIpc.byteOffset, fullIpc.byteLength);
+            const metaLen = dv.getInt32(4, true);
+            const splitAt = 8 + metaLen;
+            return {
+                schema: fullIpc.slice(0, splitAt),
+                body: fullIpc.slice(splitAt),
+            };
+        }
+
+        // Build a 5-row table (non-multiple-of-8 length so 8B IPC buffer padding is exercised!)
+        // covering all 16 packed types + untouched types (Int8, UInt8, Bool, Decimal128, Interval, FixedSizeBinary, Utf8) + nulls
+        const origTable = tableFromColumns({
+            i16: columnFromArray([-32768, 0, null, 32767, -1], int16()),
+            u16: columnFromArray([0, 65535, 32768, 1, 65534], uint16()),
+            f16: columnFromArray([1.5, -0.5, null, 65504, -2.25], float16()),
+            i32: columnFromArray([-2147483648, -1, 0, 2147483647, null], int32()),
+            u32: columnFromArray([0, 4294967295, 2147483648, 1, 42], uint32()),
+            f32: columnFromArray([0.0, -0.0, 3.1415927, -1e20, null], float32()),
+            d32: columnFromArray([19723 * 86400000, 0, -1 * 86400000, 20000 * 86400000, null], dateDay()),
+            t32s: columnFromArray([0, 3600, 86399, 12345, null], timeSecond()),
+            t32ms: columnFromArray([0, 123456, 86399999, 1, null], timeMillisecond()),
+            i64: columnFromArray(
+                [-9223372036854775808n, -1n, 0n, 9223372036854775807n, null],
+                int64()
+            ),
+            u64: columnFromArray(
+                [0n, 18446744073709551615n, 9223372036854775808n, 4294967296n, 1n],
+                uint64()
+            ),
+            f64: columnFromArray(
+                [1700000000.125, -1700000000.875, Number.MAX_SAFE_INTEGER, 1e-300, null],
+                float64()
+            ),
+            d64: columnFromArray([1704067200000, 0, -86400000, 1704153600000, null], dateMillisecond()),
+            t64us: columnFromArray([0n, 86399999999n, 1n, 5000000000n, null], timeMicrosecond()),
+            t64ns: columnFromArray([0n, 86399999999999n, 999999999n, 1n, null], timeNanosecond()),
+            ts64: columnFromArray(
+                [1704067200000, 1704067200500, 0, -1000, null],
+                timestamp(TimeUnit.MILLISECOND)
+            ),
+            dur64: columnFromArray([0n, -5000000000n, 9000000000000n, 1n, null], duration(TimeUnit.NANOSECOND)),
+            // Untouched types:
+            i8: columnFromArray([-128, 0, 127, -1, null], int8()),
+            u8: columnFromArray([0, 255, 128, 1, null], uint8()),
+            b: columnFromArray([true, false, null, true, false], bool()),
+            dec: columnFromArray([123.45, -67.89, 0.01, null, 999.99], decimal(12, 2)),
+            ivl: columnFromArray([1, 2, 3, 4, 5], interval(0)),
+            fsb: columnFromArray(
+                [
+                    new Uint8Array([1, 2, 3, 4]),
+                    new Uint8Array([5, 6, 7, 8]),
+                    new Uint8Array([9, 10, 11, 12]),
+                    new Uint8Array([13, 14, 15, 16]),
+                    new Uint8Array([17, 18, 19, 20]),
+                ],
+                fixedSizeBinary(4)
+            ),
+            txt: columnFromArray(['alpha', null, 'gamma', '', 'omega'], utf8()),
+        });
+
+        const baseIpc = tableToIPC(origTable, { format: 'stream' })!;
+        const refParsed = tableFromIPC(baseIpc, FLECHETTE_IPC_OPTIONS);
+
+        // Verify exact allowlist widths
+        for (const f of refParsed.schema.fields) {
+            const w = getPackedByteWidth(f.type);
+            if (['i16', 'u16', 'f16'].includes(f.name)) assert.equal(w, 2, f.name);
+            else if (['i32', 'u32', 'f32', 'd32', 't32s', 't32ms'].includes(f.name))
+                assert.equal(w, 4, f.name);
+            else if (['i64', 'u64', 'f64', 'd64', 't64us', 't64ns', 'ts64', 'dur64'].includes(f.name))
+                assert.equal(w, 8, f.name);
+            else assert.equal(w, null, `expected untouched type for ${f.name}`);
+        }
+
+        for (const mode of ['shuffle', 'delta-shuffle'] as LanePackingMode[]) {
+            const ipcCopy = baseIpc.slice();
+            const mutTable = tableFromIPC(ipcCopy, FLECHETTE_IPC_OPTIONS);
+            // Zero null value slots before packing (matching SPEC.md §7.2.6 writer rule) & pack in-place inside ipcCopy
+            for (const f of mutTable.schema.fields) {
+                const w = getPackedByteWidth(f.type);
+                if (!w) continue;
+                const ch = mutTable.getChild(f.name)!.data[0];
+                const n = ch.length;
+                const bytes = new Uint8Array(ch.values.buffer, ch.values.byteOffset, n * w);
+                if (ch.nullCount > 0 && ch.validity) {
+                    for (let r = 0; r < n; r++) {
+                        if ((ch.validity[r >> 3] & (1 << (r & 7))) === 0) {
+                            bytes.fill(0, r * w, (r + 1) * w);
+                        }
+                    }
+                }
+                const packed = packBytesReference(bytes, n, w, mode === 'delta-shuffle');
+                bytes.set(packed);
+            }
+
+            const { schema, body } = splitSchemaAndBody(ipcCopy);
+            // Compress with Zstd WITH 4-byte XXH64 checksum enabled (`ZSTD_c_checksumFlag`)
+            const zstdWithChecksum = new Uint8Array(
+                zlibAny.zstdCompressSync(body, {
+                    params: { [zlibAny.constants.ZSTD_c_checksumFlag]: 1 },
+                })
+            );
+            assert.notEqual(zstdWithChecksum[4] & 0x04, 0, 'expected FHD content-checksum bit set');
+
+            // Slice at odd offset (+3 bytes) to exercise unaligned coalesced Range subarray guard!
+            const unalignedCarrier = new Uint8Array(zstdWithChecksum.byteLength + 7);
+            unalignedCarrier.set(zstdWithChecksum, 3);
+            const unalignedSub = unalignedCarrier.subarray(3, 3 + zstdWithChecksum.byteLength);
+            assert.notEqual(unalignedSub.byteOffset % 8, 0);
+
+            const unalignedSchemaCarrier = new Uint8Array(schema.byteLength + 5);
+            unalignedSchemaCarrier.set(schema, 1);
+            const unalignedSchema = unalignedSchemaCarrier.subarray(1, 1 + schema.byteLength);
+
+            const laneCfg: WorkerLaneConfig = {
+                index: 0,
+                name: `test_${mode}`,
+                kind: 'columns',
+                schemaBytes: unalignedSchema,
+                packing: mode,
+                requireChecksum: true,
+            };
+
+            const [decoded] = parseLaneTablesFromPayloads(
+                [unalignedSub],
+                [0],
+                [laneCfg],
+                (b) => new Uint8Array(zlibAny.zstdDecompressSync(b))
+            );
+            assert.equal(decoded.numRows, 5);
+
+            // Calling unpackTableInPlace a second time on a cached Table MUST be a no-op!
+            unpackTableInPlace(decoded, mode);
+
+            for (const f of refParsed.schema.fields) {
+                const expChild = refParsed.getChild(f.name)!;
+                const gotChild = decoded.getChild(f.name)!;
+                for (let r = 0; r < 5; r++) {
+                    const expV = expChild.at(r);
+                    const gotV = gotChild.at(r);
+                    if (f.name === 'f32' && r === 1) {
+                        assert.equal(Object.is(gotV, -0.0), true, 'preserves IEEE-754 -0.0 sign bit');
+                    } else if (gotV instanceof Uint8Array && expV instanceof Uint8Array) {
+                        assert.deepEqual(Array.from(gotV), Array.from(expV), `${mode}:${f.name}[${r}]`);
+                    } else {
+                        assert.equal(gotV, expV, `${mode}:${f.name}[${r}]`);
+                    }
+                }
+            }
+
+            // Zstd WITHOUT checksum MUST be rejected when requireChecksum=true (`v0.2`)
+            const zstdNoChecksum = new Uint8Array(
+                zlibAny.zstdCompressSync(body, {
+                    params: { [zlibAny.constants.ZSTD_c_checksumFlag]: 0 },
+                })
+            );
+            assert.equal(zstdNoChecksum[4] & 0x04, 0);
+            assert.throws(
+                () => validateZstdFrameHeader(zstdNoChecksum, true),
+                /content checksum/i
+            );
+            assert.throws(
+                () =>
+                    parseLaneTablesFromPayloads(
+                        [zstdNoChecksum],
+                        [0],
+                        [laneCfg],
+                        (b) => new Uint8Array(zlibAny.zstdDecompressSync(b))
+                    ),
+                /content checksum/i
+            );
+            // Uncompressed raw Arrow IPC MUST also be rejected when requireChecksum=true
+            assert.throws(() => validateZstdFrameHeader(body, true), /Zstd frame/i);
+        }
+    });
+
+    it('validates SPEC.md §7 v0.2 metadata rules and matches real duckdb-arrowtiles 0.2 builder output row-for-row against v0.1', async () => {
+        const v01Path = path.resolve(__dirname, '..', 'fixtures', 'real_builder_v01.arrowtiles');
+        const v02Path = path.resolve(__dirname, '..', 'fixtures', 'real_builder_v02.arrowtiles');
+        assert.equal(fs.existsSync(v01Path), true, 'missing real_builder_v01.arrowtiles fixture');
+        assert.equal(fs.existsSync(v02Path), true, 'missing real_builder_v02.arrowtiles fixture');
+
+        const v01Bytes = fs.readFileSync(v01Path);
+        const v02Bytes = fs.readFileSync(v02Path);
+
+        const makePm = (buf: Buffer, key: string) => {
+            const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                const code = comp as number;
+                if (comp === Compression.None || code === 1) return ab;
+                if (comp === Compression.Gzip || code === 2) {
+                    const out = decompressSync(new Uint8Array(ab));
+                    return out.slice().buffer as ArrayBuffer;
+                }
+                if (code === 4) {
+                    const out = zlibAny.zstdDecompressSync(new Uint8Array(ab));
+                    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+                }
+                throw new Error(`Unsupported compression ${comp}`);
+            };
+            const src = {
+                getKey: () => key,
+                getBytes: async (offset: number, length: number) => ({
+                    data: buf.buffer.slice(
+                        buf.byteOffset + offset,
+                        buf.byteOffset + offset + length
+                    ) as ArrayBuffer,
+                }),
+            };
+            const cache = new SharedPromiseCache(256, true, decomp);
+            const tileNoDecomp = async (ab: ArrayBuffer, comp: Compression) =>
+                (comp as number) === 4 ? ab : decomp(ab, comp);
+            return { pm: new PMTiles(src, cache, tileNoDecomp), src, cache };
+        };
+
+        const pm01 = makePm(v01Bytes, 'v01');
+        const pm02 = makePm(v02Bytes, 'v02');
+        const meta01: any = await pm01.pm.getMetadata();
+        const meta02: any = await pm02.pm.getMetadata();
+        const hdr02 = await pm02.pm.getHeader();
+
+        // 1. Validate real v0.2 metadata & lane catalog
+        const hdrCheck = validateArchiveHeaderMetadata(meta02);
+        assert.equal(hdrCheck.isV02, true);
+        assert.equal(hdrCheck.isLegacyV00, false);
+        assert.equal(hdrCheck.rawLaneSpecs.length, 13);
+
+        const parsedLaneFields = hdrCheck.rawLaneSpecs.map((l) =>
+            parseArrowSchemaFields(l.schemaBytes)
+        );
+        const catalog = validateV02LaneCatalog(
+            meta02,
+            hdrCheck.rawLaneSpecs,
+            parsedLaneFields,
+            meta02.stats
+        );
+        assert.equal(catalog.placeLaneIndex, 0);
+        assert.equal(catalog.rowIdLaneIndex, 1);
+        assert.equal(catalog.groupsColumnToLane.cat_group, 12);
+        assert.ok(catalog.area !== null);
+        assert.equal(catalog.area.cells, 16);
+
+        // 2. Negative metadata validation gates (`SPEC.md` §7.1–7.7)
+        assert.throws(
+            () => validateArchiveHeaderMetadata({ ...meta02, version: '0.3' }),
+            /minor version.*0\.3/i
+        );
+        assert.throws(
+            () => validateArchiveHeaderMetadata({ ...meta02, version: '1.0' }),
+            /major version.*1\.0/i
+        );
+        assert.throws(
+            () => validateArchiveHeaderMetadata({ ...meta01, required_features: ['lanes'] }),
+            /required_features.*lanes/i
+        );
+        assert.throws(
+            () => validateArchiveHeaderMetadata({ ...meta01, lanes: meta02.lanes }),
+            /lanes is not allowed/i
+        );
+        assert.throws(
+            () => validateArchiveHeaderMetadata({ ...meta02, required_features: [] }),
+            /must include 'lanes'/i
+        );
+        assert.throws(
+            () => validateArchiveHeaderMetadata({ ...meta02, required_features: ['lanes', 'future-x'] }),
+            /future-x/
+        );
+        assert.throws(
+            () => validateArchiveHeaderMetadata({ ...meta02, tiling: 'rows' }),
+            /tiling 'rows'/i
+        );
+        assert.throws(
+            () => validateArchiveHeaderMetadata({ ...meta02, arrow_schema: meta01.arrow_schema }),
+            /arrow_schema must not be present/i
+        );
+
+        // 3. Full 19-tile, 240-row, 13-lane decode & parity check against real_builder_v01.arrowtiles!
+        const workerLaneConfigs: WorkerLaneConfig[] = catalog.lanes.map((l) => ({
+            index: l.index,
+            name: l.name,
+            kind: l.kind,
+            schemaBytes: l.schemaBytes,
+            packing: l.packing,
+            requireChecksum: true,
+        }));
+        const v01SchemaBytes = Uint8Array.from(Buffer.from(meta01.arrow_schema, 'base64'));
+        const zstdDec = (b: Uint8Array) => new Uint8Array(zlibAny.zstdDecompressSync(b));
+
+        async function readPiece(laneIdx: number, tileId: number): Promise<Uint8Array | null> {
+            const pieceId = laneIdx * 2199023255552 + tileId;
+            let dirOff = hdr02.rootDirectoryOffset;
+            let dirLen = hdr02.rootDirectoryLength;
+            for (let depth = 0; depth <= 3; depth++) {
+                const dir = await pm02.cache.getDirectory(pm02.src, dirOff, dirLen, hdr02);
+                const entry = findTile(dir, pieceId);
+                if (!entry) return null;
+                if (entry.runLength > 0) {
+                    const res = await pm02.src.getBytes(
+                        hdr02.tileDataOffset + entry.offset,
+                        entry.length
+                    );
+                    return new Uint8Array(res.data);
+                }
+                dirOff = hdr02.leafDirectoryOffset + entry.offset;
+                dirLen = entry.length;
+            }
+            return null;
+        }
+
+        // Collect all tileIds from lane 0 (`place`) in real_builder_v02.arrowtiles
+        const rootDir02 = await pm02.cache.getDirectory(
+            pm02.src,
+            hdr02.rootDirectoryOffset,
+            hdr02.rootDirectoryLength,
+            hdr02
+        );
+        const tileIds = rootDir02
+            .filter((e) => e.runLength > 0 && e.tileId < 2199023255552)
+            .flatMap((e) =>
+                Array.from({ length: e.runLength }, (_, k) => e.tileId + k)
+            );
+        assert.equal(tileIds.length, 19);
+
+        const colLaneIndices = catalog.lanes
+            .filter((l) => l.kind === 'columns')
+            .map((l) => l.index);
+        const cats = { cat_group: meta02.stats.cat_group.categories as string[] };
+
+        let verifiedRows = 0;
+        for (const tid of tileIds) {
+            const [z, x, y] = tileIdToZxy(tid);
+            const v01Tile = await pm01.pm.getZxy(z, x, y);
+            assert.ok(v01Tile?.data, `missing v0.1 tile ${z}/${x}/${y}`);
+            const v01Tables = parseTileTablesFromPayloads(
+                [new Uint8Array(v01Tile.data)],
+                v01SchemaBytes,
+                (b) => safeZstdDecompress(b, zstdDec)
+            );
+
+            const v02Buffers = await Promise.all(
+                colLaneIndices.map((lIdx) => readPiece(lIdx, tid))
+            );
+            assert.equal(v02Buffers.every((b) => b !== null), true);
+            const v02Tables = parseLaneTablesFromPayloads(
+                v02Buffers,
+                colLaneIndices,
+                workerLaneConfigs,
+                zstdDec
+            );
+            assert.equal(v02Tables[0].numRows, v01Tables[0].numRows);
+
+            const reqCols = ['xy_u16', 'sort_val', 'val_i16', 'val_f32', 'val_f64', 'cat_group'];
+            const origins = { val_f64: meta02.stats.val_f64.min };
+            const ext01 = extractTileColumnsFromTables(v01Tables, reqCols, undefined, origins, cats);
+            const ext02 = extractTileColumnsFromTables(v02Tables, reqCols, undefined, origins, cats);
+            for (const c of reqCols) {
+                assert.deepEqual(
+                    new Uint8Array(ext02.columns[c]),
+                    new Uint8Array(ext01.columns[c]),
+                    `GPU buffer mismatch on tile ${z}/${x}/${y} column ${c}`
+                );
+            }
+
+            for (let r = 0; r < v01Tables[0].numRows; r++) {
+                const row01 = decodeRowFromTables(v01Tables, r, cats)!;
+                const row02 = decodeRowFromTables(v02Tables, r, cats)!;
+                assert.deepEqual(row02, row01, `row mismatch at ${z}/${x}/${y}#${r}`);
+                verifiedRows++;
+            }
+        }
+        assert.equal(verifiedRows, 240);
+
+        // 4. Also decode real Rust-built `groups.cat_group` (`w=8` tile UInt64 + `w=4` n UInt32 delta-shuffle!)
+        // and real `area` lanes (`w=2` Int16/UInt16 delta-shuffle + `w=4`/`w=8` shuffle!)
+        const groupsPiece = await readPiece(12, 0);
+        assert.ok(groupsPiece !== null);
+        const [groupsTbl] = parseLaneTablesFromPayloads(
+            [groupsPiece],
+            [12],
+            workerLaneConfigs,
+            zstdDec
+        );
+        let groupTotalRows = 0;
+        const perCatCounts = [0, 0, 0, 0];
+        let groupNullCount = 0;
+        const nCol = groupsTbl.getChild('n')!;
+        const codeCol = groupsTbl.getChild('code')!;
+        for (let i = 0; i < groupsTbl.numRows; i++) {
+            const count = Number(nCol.at(i));
+            const code = codeCol.at(i);
+            groupTotalRows += count;
+            if (code === null || code === undefined) groupNullCount += count;
+            else perCatCounts[Number(code)] += count;
+        }
+        assert.equal(groupTotalRows, 240);
+        assert.deepEqual(perCatCounts, meta02.stats.cat_group.counts);
+        assert.equal(groupNullCount, meta02.stats.cat_group.null_count);
+
+        // Root tile 0 has deeper tiles, so all 5 area lanes (7..11) exist at tile_id = 0
+        const areaPieces = await Promise.all([7, 8, 9, 10, 11].map((l) => readPiece(l, 0)));
+        assert.equal(areaPieces.every((p) => p !== null), true);
+        const areaTables = parseLaneTablesFromPayloads(
+            areaPieces,
+            [7, 8, 9, 10, 11],
+            workerLaneConfigs,
+            zstdDec
+        );
+        assert.equal(areaTables.length, 5);
+        let rootAreaTotalN = 0;
+        const area0N = areaTables[0].getChild('n')!;
+        for (let i = 0; i < areaTables[0].numRows; i++) {
+            rootAreaTotalN += Number(area0N.at(i));
+        }
+        assert.equal(rootAreaTotalN, 240, 'root Z=0 area grid accounts for all 240 rows');
     });
 });

@@ -10,7 +10,7 @@ import {
 import PQueue from 'p-queue';
 import { decompressSync } from 'fflate';
 import type { BoundingBox, CustomRangeSource, TileSource } from './lib/types.ts';
-import type { WorkerSpatialQuerySpec } from './workerCodec.ts';
+import type { InspectedArchiveMetadata, WorkerSpatialQuerySpec } from './workerCodec.ts';
 
 const MAX_COL_POOL_PER_COLUMN = 8;
 const MAX_COL_POOL_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB total cap across recycled column ArrayBuffers
@@ -138,6 +138,16 @@ export interface TileData {
 export interface SchemaField {
     name: string;
     type: string;
+    nullable?: boolean;
+}
+
+export interface ClientLaneDescriptor {
+    index: number;
+    name: string;
+    kind: 'columns' | 'area' | 'groups';
+    schemaBytes: Uint8Array;
+    packing: 'none' | 'shuffle' | 'delta-shuffle';
+    fields: SchemaField[];
 }
 
 export interface DecodedTileRow {
@@ -188,7 +198,7 @@ export class PMTilesClient {
     private decompressResolvers = new Map<string, { resolve: Function; reject: Function }>();
     private schemaResolvers = new Map<
         string,
-        { resolve: (fields: SchemaField[]) => void; reject: (err: Error) => void }
+        { resolve: (fields: any) => void; reject: (err: Error) => void }
     >();
     private rowDecodeResolvers = new Map<
         string,
@@ -219,6 +229,7 @@ export class PMTilesClient {
         }
     >();
     private schemaBuffer: Uint8Array | null = null;
+    private v02Lanes: ClientLaneDescriptor[] | null = null;
     private nextReqId = 0;
     private destroyed = false;
     private directoryWarm = false;
@@ -368,21 +379,83 @@ export class PMTilesClient {
     public configureArchive(
         schemaBuffer: Uint8Array | null,
         archiveMaxZoom: number,
-        rootBounds: BoundingBox
+        rootBounds: BoundingBox,
+        isLegacyV00 = false
     ): void {
         this.rootBounds = rootBounds;
         this.archiveMaxZoom = Math.max(0, Math.min(20, archiveMaxZoom));
+        this.v02Lanes = null;
         this.clearRawPickTileCache(false);
-        if (schemaBuffer) {
+        if (schemaBuffer || isLegacyV00) {
             this.schemaBuffer = schemaBuffer;
             for (const worker of this.allWorkers) {
-                const schemaCopy = schemaBuffer.slice();
+                const schemaCopy = schemaBuffer ? schemaBuffer.slice() : null;
                 worker.postMessage(
-                    { action: 'init_schema', schemaBuffer: schemaCopy },
-                    [schemaCopy.buffer]
+                    {
+                        action: 'init_schema',
+                        schemaBuffer: schemaCopy,
+                        isLegacyV00,
+                    },
+                    schemaCopy ? [schemaCopy.buffer] : []
                 );
             }
         }
+    }
+
+    /** Validates `.arrowtiles` (`v0.0` / `v0.1` / `v0.2`) metadata & schemas inside a worker (`0 B` in `dist/index.js`). */
+    public async inspectMetadataInWorker(
+        rawMeta: Record<string, any>,
+        parsedStatsRaw?: Record<string, any>
+    ): Promise<InspectedArchiveMetadata> {
+        return new Promise<InspectedArchiveMetadata>((resolve, reject) => {
+            if (this.destroyed) {
+                reject(new Error('PMTilesClient destroyed'));
+                return;
+            }
+            const id = `meta_${++this.nextReqId}`;
+            this.schemaResolvers.set(id, { resolve, reject });
+            this.dispatchToWorker(
+                { action: 'inspect_archive_metadata', id, rawMeta, parsedStatsRaw },
+                []
+            );
+        });
+    }
+
+    /** Registers validated `.arrowtiles v0.2` per-lane schemas & packing configs across all workers. */
+    public configureV02Lanes(params: {
+        lanes: ClientLaneDescriptor[];
+        columnToLane: Record<string, number>;
+        placeLaneIndex: number;
+        rowIdLaneIndex: number;
+        groupsColumnToLane: Record<string, number>;
+        archiveMaxZoom: number;
+        rootBounds: BoundingBox;
+    }): void {
+        this.rootBounds = params.rootBounds;
+        this.archiveMaxZoom = Math.max(0, Math.min(20, params.archiveMaxZoom));
+        this.schemaBuffer = null;
+        this.v02Lanes = params.lanes;
+        this.clearRawPickTileCache(false);
+
+        for (const worker of this.allWorkers) {
+            const transfers: ArrayBuffer[] = [];
+            const workerLanes = params.lanes.map((l) => {
+                const buf = l.schemaBytes.slice().buffer as ArrayBuffer;
+                transfers.push(buf);
+                return {
+                    name: l.name,
+                    kind: l.kind,
+                    packing: l.packing,
+                    schemaBuffer: buf,
+                    requireChecksum: true,
+                };
+            });
+            worker.postMessage({ action: 'init_lanes', lanes: workerLanes }, transfers);
+        }
+    }
+
+    public get isLanesArchive(): boolean {
+        return this.v02Lanes !== null;
     }
 
     private cacheRawPickTile(
@@ -1213,7 +1286,11 @@ export class PMTilesClient {
                 if (req) req.tWorkerStart = performance.now();
             }
             worker.postMessage(payload, transfer);
-        } else if (payload.action === 'decompress' || payload.action === 'get_schema') {
+        } else if (
+            payload.action === 'decompress' ||
+            payload.action === 'get_schema' ||
+            payload.action === 'inspect_archive_metadata'
+        ) {
             this.pendingTasks.unshift({ payload, transfer, abortSignal });
         } else {
             this.pendingTasks.push({ payload, transfer, abortSignal });
@@ -1632,12 +1709,17 @@ export class PMTilesClient {
             return;
         }
 
-        if (data.action === 'get_schema') {
+        if (data.action === 'get_schema' || data.action === 'inspect_archive_metadata') {
             const resolver = this.schemaResolvers.get(data.id);
             if (resolver) {
                 this.schemaResolvers.delete(data.id);
                 if (data.error) resolver.reject(new Error(data.error));
-                else resolver.resolve(data.fields || []);
+                else
+                    resolver.resolve(
+                        data.action === 'inspect_archive_metadata'
+                            ? data.inspected
+                            : (data.fields || [])
+                    );
             }
             this.checkPendingTasks(worker);
             return;

@@ -17,6 +17,8 @@ public/*.pmtiles
 public/*.parquet
 !python/examples/data/
 !python/examples/data/arxiv_coauthorship.parquet
+!tests/fixtures/
+!tests/fixtures/*.arrowtiles
 duckdb_temp/
 archive/
 scratch/

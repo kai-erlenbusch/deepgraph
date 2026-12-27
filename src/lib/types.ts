@@ -381,6 +381,8 @@ export interface NumericColumnStat {
 export interface CategoricalColumnStat {
     type: 'categorical';
     categories: string[];
+    /** Whole-table row count per category (`v0.2` `SPEC.md` §7.6). */
+    counts?: number[];
     null_count?: number;
 }
 

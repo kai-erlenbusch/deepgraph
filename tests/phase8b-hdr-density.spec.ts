@@ -340,13 +340,14 @@ test.describe('Phase 8b — Optical RGB Restoration, Deep-Zoom Rescue & SPEC v0.
     }
 
     const okEmptyFeatB64 = buildPatchedArchiveBuffer({ required_features: [] }).toString('base64');
-    const v02ArchiveB64 = buildPatchedArchiveBuffer({ version: '0.2' }).toString('base64');
+    const v02MissingLanesB64 = buildPatchedArchiveBuffer({ version: '0.2' }).toString('base64');
+    const v03ArchiveB64 = buildPatchedArchiveBuffer({ version: '0.3' }).toString('base64');
     const unkFeatB64 = buildPatchedArchiveBuffer({
       required_features: ['column-groups-v1'],
     }).toString('base64');
 
     const specGateResults = await page.evaluate(
-      async ({ okB64, v02B64, unkB64 }) => {
+      async ({ okB64, v02InvalidB64, v03B64, unkB64 }) => {
         const { plot } = (window as any).__p8b;
         function b64ToFile(b64: string, name: string): File {
           const bin = atob(b64);
@@ -357,11 +358,18 @@ test.describe('Phase 8b — Optical RGB Restoration, Deep-Zoom Rescue & SPEC v0.
 
         const okSummary = await plot.load(b64ToFile(okB64, 'ok_empty_feat.arrowtiles'));
 
-        let v02Error = '';
+        let v02InvalidError = '';
         try {
-          await plot.load(b64ToFile(v02B64, 'future_v02.arrowtiles'));
+          await plot.load(b64ToFile(v02InvalidB64, 'invalid_v02.arrowtiles'));
         } catch (e: any) {
-          v02Error = String(e?.message ?? e);
+          v02InvalidError = String(e?.message ?? e);
+        }
+
+        let v03Error = '';
+        try {
+          await plot.load(b64ToFile(v03B64, 'future_v03.arrowtiles'));
+        } catch (e: any) {
+          v03Error = String(e?.message ?? e);
         }
 
         let unkFeatError = '';
@@ -371,12 +379,18 @@ test.describe('Phase 8b — Optical RGB Restoration, Deep-Zoom Rescue & SPEC v0.
           unkFeatError = String(e?.message ?? e);
         }
 
-        return { okVersion: okSummary.version, v02Error, unkFeatError };
+        return { okVersion: okSummary.version, v02InvalidError, v03Error, unkFeatError };
       },
-      { okB64: okEmptyFeatB64, v02B64: v02ArchiveB64, unkB64: unkFeatB64 }
+      {
+        okB64: okEmptyFeatB64,
+        v02InvalidB64: v02MissingLanesB64,
+        v03B64: v03ArchiveB64,
+        unkB64: unkFeatB64,
+      }
     );
     expect(specGateResults.okVersion).toBe('0.1');
-    expect(specGateResults.v02Error).toMatch(/minor version.*0\.2/i);
+    expect(specGateResults.v02InvalidError).toMatch(/required_features.*lanes/i);
+    expect(specGateResults.v03Error).toMatch(/minor version.*0\.3/i);
     expect(specGateResults.unkFeatError).toContain('column-groups-v1');
 
     // Clear expected error notifications emitted during negative load() checks

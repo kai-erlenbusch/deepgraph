@@ -1,6 +1,7 @@
 import { PMTilesClient } from '../PMTilesClient.ts';
 import type { BoundingBox, DecodedTileRow, TileData } from '../PMTilesClient.ts';
 import type { AnyColorScaleName } from '../core/TileGpuStore.ts';
+import type { ValidatedV02Catalog } from '../workerCodec.ts';
 import type {
     ColumnStat,
     DatasetMetadataSummary,
@@ -63,6 +64,7 @@ export class DatasetSession {
     public readonly preset?: DeepgraphPreset;
     public readonly colOrigins: Record<string, number>;
     public readonly keepColumns: readonly string[];
+    public readonly v02Catalog: ValidatedV02Catalog | null;
 
     private constructor(
         tileClient: PMTilesClient,
@@ -70,7 +72,8 @@ export class DatasetSession {
         embeddedView: EmbeddedViewConfig,
         colOrigins: Record<string, number>,
         keepColumns: readonly string[],
-        preset?: DeepgraphPreset
+        preset?: DeepgraphPreset,
+        v02Catalog: ValidatedV02Catalog | null = null
     ) {
         this.tileClient = tileClient;
         this.summary = summary;
@@ -78,6 +81,11 @@ export class DatasetSession {
         this.colOrigins = colOrigins;
         this.keepColumns = keepColumns;
         this.preset = preset;
+        this.v02Catalog = v02Catalog;
+    }
+
+    public get isLanesArchive(): boolean {
+        return this.v02Catalog !== null;
     }
 
     public static async open(
@@ -138,55 +146,15 @@ export class DatasetSession {
         const openWork = async (): Promise<DatasetSession> => {
             const { header: archiveHeader, metadata } = await tileClient.getHeaderAndMetadata();
             const rawMeta: any = metadata || {};
+            const parsedStatsRaw = rawMeta.stats
+                ? typeof rawMeta.stats === 'string'
+                    ? JSON.parse(rawMeta.stats)
+                    : rawMeta.stats
+                : undefined;
 
-            let isLegacyV00 = false;
-            if (rawMeta && (rawMeta.format !== undefined || rawMeta.version !== undefined)) {
-                if (rawMeta.format !== 'arrowtiles') {
-                    throw new Error(
-                        `Unsupported archive format '${rawMeta.format}' (expected 'arrowtiles')`
-                    );
-                }
-                const verStr = typeof rawMeta.version === 'string' ? rawMeta.version : '';
-                const verMatch = /^(\d+)\.(\d+)$/.exec(verStr);
-                if (!verMatch) {
-                    throw new Error(
-                        `Invalid ArrowTiles version '${rawMeta.version}' (expected '<major>.<minor>')`
-                    );
-                }
-                const major = Number(verMatch[1]);
-                const minor = Number(verMatch[2]);
-                if (major !== 0) {
-                    throw new Error(
-                        `Unsupported ArrowTiles major version '${verStr}' (viewer supports 0.x up to '0.1')`
-                    );
-                }
-                if (minor > 1) {
-                    throw new Error(
-                        `Unsupported ArrowTiles minor version '${verStr}' (viewer supports up to '0.1')`
-                    );
-                }
-                if (rawMeta.tiling !== undefined && rawMeta.tiling !== 'quadtree-2d') {
-                    throw new Error(
-                        `Unsupported ArrowTiles tiling '${rawMeta.tiling}' (viewer supports 'quadtree-2d')`
-                    );
-                }
-                if (rawMeta.required_features !== undefined) {
-                    if (
-                        !Array.isArray(rawMeta.required_features) ||
-                        !rawMeta.required_features.every((f: unknown) => typeof f === 'string')
-                    ) {
-                        throw new Error(
-                            `Invalid ArrowTiles required_features (expected array of strings)`
-                        );
-                    }
-                    if (rawMeta.required_features.length > 0) {
-                        throw new Error(
-                            `Unsupported ArrowTiles required_features [${rawMeta.required_features.join(', ')}] (v0.1 viewer supports none)`
-                        );
-                    }
-                }
-            } else {
-                isLegacyV00 = true;
+            const inspected = await tileClient.inspectMetadataInWorker(rawMeta, parsedStatsRaw);
+            const { isLegacyV00, v02Catalog, parsedSchema } = inspected;
+            if (isLegacyV00) {
                 console.warn(
                     '[ArrowTiles] Legacy v0.0 archive detected (missing format/version metadata); opening in compatibility mode.'
                 );
@@ -201,29 +169,14 @@ export class DatasetSession {
                     : 14
                 : Math.max(0, Math.min(20, archiveHeader.maxZoom ?? 14));
 
-            let schemaBuffer: Uint8Array | null = null;
-            if (typeof rawMeta.arrow_schema === 'string' && rawMeta.arrow_schema.length > 0) {
-                const binaryString = atob(rawMeta.arrow_schema);
-                schemaBuffer = new Uint8Array(binaryString.length);
-                for (let i = 0; i < binaryString.length; i++) {
-                    schemaBuffer[i] = binaryString.charCodeAt(i);
-                }
-            } else if (!isLegacyV00) {
-                throw new Error(
-                    'Missing or empty metadata.arrow_schema in ArrowTiles v0.1 archive'
-                );
-            }
+            const schemaBuffer = inspected.schemaBuffer
+                ? new Uint8Array(inspected.schemaBuffer)
+                : null;
 
             const viewObj =
                 rawMeta && typeof rawMeta.view === 'object' && rawMeta.view !== null
                     ? rawMeta.view
                     : rawMeta;
-
-            const parsedStatsRaw = rawMeta.stats
-                ? typeof rawMeta.stats === 'string'
-                    ? JSON.parse(rawMeta.stats)
-                    : rawMeta.stats
-                : undefined;
 
             const mergedStats: Record<string, ColumnStat> = {};
             if (preset?.fallbackStats) {
@@ -238,9 +191,19 @@ export class DatasetSession {
                     if (colStat.type === 'categorical' && Array.isArray(colStat.categories)) {
                         const labels = colStat.categories.map((c: any) => String(c));
                         categories[colName] = labels;
+                        const validCounts =
+                            Array.isArray(colStat.counts) &&
+                            colStat.counts.length === labels.length &&
+                            colStat.counts.every(
+                                (c: unknown) =>
+                                    typeof c === 'number' && Number.isInteger(c) && c >= 0
+                            )
+                                ? colStat.counts.map((c: number) => Number(c))
+                                : undefined;
                         mergedStats[colName] = {
                             type: 'categorical',
                             categories: labels,
+                            ...(validCounts ? { counts: validCounts } : {}),
                             null_count:
                                 typeof colStat.null_count === 'number'
                                     ? colStat.null_count
@@ -317,7 +280,19 @@ export class DatasetSession {
                 rootBounds = preset?.fallbackRootBounds ?? initialBounds;
             }
 
-            tileClient.configureArchive(schemaBuffer, archiveMaxZoom, rootBounds);
+            if (v02Catalog) {
+                tileClient.configureV02Lanes({
+                    lanes: v02Catalog.lanes,
+                    columnToLane: v02Catalog.columnToLane,
+                    placeLaneIndex: v02Catalog.placeLaneIndex,
+                    rowIdLaneIndex: v02Catalog.rowIdLaneIndex,
+                    groupsColumnToLane: v02Catalog.groupsColumnToLane,
+                    archiveMaxZoom,
+                    rootBounds,
+                });
+            } else {
+                tileClient.configureArchive(schemaBuffer, archiveMaxZoom, rootBounds, isLegacyV00);
+            }
 
             if (onDictionariesLoaded) {
                 tileClient.onDictionariesLoaded = (dicts) => {
@@ -346,38 +321,24 @@ export class DatasetSession {
                 tileClient.onTileUnloaded = onTileUnloaded;
             }
 
-            let schemaFields: string[] = [];
-            let parsedSchema: { name: string; type: string }[] = [];
             const intFieldNames = new Set<string>();
-            try {
-                parsedSchema = await tileClient.getSchema();
-                for (const f of parsedSchema) {
-                    if (/^(u?int(8|16|32|64))$/i.test(f.type)) {
-                        intFieldNames.add(f.name);
-                    }
+            for (const f of parsedSchema) {
+                if (/^(u?int(8|16|32|64))$/i.test(f.type)) {
+                    intFieldNames.add(f.name);
                 }
-                schemaFields = parsedSchema
-                    .filter(
-                        (f) =>
-                            f.name !== 'x_u16' &&
-                            f.name !== 'y_u16' &&
-                            f.name !== 'z' &&
-                            f.name !== 'row_id' &&
-                            !/^(utf8|largeutf8|utf8view|binary|largebinary|binaryview|fixedsizebinary)$/i.test(
-                                f.type
-                            )
-                    )
-                    .map((f) => f.name);
-            } catch (err) {
-                if (!isLegacyV00) {
-                    throw new Error(
-                        `Failed to parse metadata.arrow_schema in ArrowTiles v0.1 archive: ${
-                            err instanceof Error ? err.message : String(err)
-                        }`
-                    );
-                }
-                console.warn('Failed to parse legacy v0.0 schema, falling back to empty fields list', err);
             }
+            const schemaFields = parsedSchema
+                .filter(
+                    (f) =>
+                        f.name !== 'x_u16' &&
+                        f.name !== 'y_u16' &&
+                        f.name !== 'z' &&
+                        f.name !== 'row_id' &&
+                        !/^(utf8|largeutf8|utf8view|binary|largebinary|binaryview|fixedsizebinary)$/i.test(
+                            f.type
+                        )
+                )
+                .map((f) => f.name);
 
             const discretePattern =
                 preset?.discreteCategoryPattern ?? DEFAULT_DISCRETE_CLUSTER_PATTERN;
@@ -472,7 +433,8 @@ export class DatasetSession {
                 embeddedView,
                 colOrigins,
                 resolvedKeepColumns,
-                preset
+                preset,
+                v02Catalog
             );
         };
 

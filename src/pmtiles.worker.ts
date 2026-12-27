@@ -5,11 +5,15 @@ import {
     decodeRowFromTables,
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
+    inspectArchiveMetadata,
     parseArrowSchemaFields,
+    parseLaneTablesFromPayloads,
     parseTileTablesFromPayloads,
     queryTileSpatialSelection,
     safeZstdDecompress,
     testProbeRowIdsInFilter,
+    type LanePackingMode,
+    type WorkerLaneConfig,
     type WorkerTileRowIndex,
 } from './workerCodec.ts';
 
@@ -28,6 +32,8 @@ let zstdInitPromise: Promise<void> | null = isWorkerScope
     : null;
 
 let globalSchemaBuffer: Uint8Array | null = null;
+let isLegacyV00 = false;
+let laneConfigs: WorkerLaneConfig[] = [];
 let cachedDecodeRow: { key: string; tables: any[] } | null = null;
 
 let retainRowIdsEnabled = false;
@@ -63,10 +69,21 @@ async function ensureZstdReady(): Promise<boolean> {
     return wasWarm;
 }
 
+const rawZstdDecompress = (input: Uint8Array): Uint8Array =>
+    zstdDecompress(input, { defaultHeapSize: 1024 * 1024 * 64 });
+
 const decompressWithZstd = (raw: Uint8Array): Uint8Array =>
-    safeZstdDecompress(raw, (input) =>
-        zstdDecompress(input, { defaultHeapSize: 1024 * 1024 * 64 })
-    );
+    safeZstdDecompress(raw, rawZstdDecompress);
+
+function parseWorkerTables(
+    buffers: (ArrayBuffer | Uint8Array | null)[],
+    laneIndices?: ReadonlyArray<number>
+): any[] {
+    if (Array.isArray(laneIndices) && laneConfigs.length > 0) {
+        return parseLaneTablesFromPayloads(buffers, laneIndices, laneConfigs, rawZstdDecompress);
+    }
+    return parseTileTablesFromPayloads(buffers, globalSchemaBuffer, decompressWithZstd);
+}
 
 if (isWorkerScope) {
     self.onmessage = async (e) => {
@@ -75,10 +92,48 @@ if (isWorkerScope) {
 
         // Schema & cache messages never need Zstd WASM — handle immediately!
         if (data.action === 'init_schema') {
-            globalSchemaBuffer = new Uint8Array(data.schemaBuffer);
+            globalSchemaBuffer = data.schemaBuffer ? new Uint8Array(data.schemaBuffer) : null;
+            isLegacyV00 = Boolean(data.isLegacyV00);
+            laneConfigs = [];
             workerCategoryDicts = {};
             cachedDecodeRow = null;
             cachedTileRowIndex.clear();
+            return;
+        }
+
+        if (data.action === 'init_lanes') {
+            globalSchemaBuffer = null;
+            isLegacyV00 = false;
+            const rawLanes = Array.isArray(data.lanes) ? data.lanes : [];
+            laneConfigs = rawLanes.map((l: any, idx: number) => ({
+                index: idx,
+                name: String(l.name ?? `lane_${idx}`),
+                kind: l.kind as 'columns' | 'area' | 'groups',
+                schemaBytes: new Uint8Array(l.schemaBuffer),
+                packing: (l.packing ?? 'none') as LanePackingMode,
+                requireChecksum: l.requireChecksum !== false,
+            }));
+            workerCategoryDicts = {};
+            cachedDecodeRow = null;
+            cachedTileRowIndex.clear();
+            return;
+        }
+
+        if (data.action === 'inspect_archive_metadata') {
+            try {
+                const inspected = inspectArchiveMetadata(data.rawMeta, data.parsedStatsRaw);
+                const transfers = inspected.schemaBuffer ? [inspected.schemaBuffer] : [];
+                self.postMessage(
+                    { id: data.id, action: 'inspect_archive_metadata', inspected },
+                    { transfer: transfers } as any
+                );
+            } catch (error: any) {
+                self.postMessage({
+                    id: data.id,
+                    action: 'inspect_archive_metadata',
+                    error: error.message || String(error),
+                });
+            }
             return;
         }
 
@@ -365,15 +420,15 @@ if (isWorkerScope) {
 
         if (data.action === 'index_tile_rowids') {
             try {
-                const { id, key, buffers } = data;
+                const { id, key, buffers, laneIndices } = data;
                 let idxEntry = cachedTileRowIndex.get(key) ?? null;
                 if (!idxEntry && Array.isArray(buffers)) {
-                    const tables = parseTileTablesFromPayloads(
-                        buffers,
-                        globalSchemaBuffer,
-                        decompressWithZstd
+                    const tables = parseWorkerTables(buffers, laneIndices);
+                    idxEntry = extractTileRowIndexFromTables(
+                        tables,
+                        workerCategoryDicts,
+                        isLegacyV00
                     );
-                    idxEntry = extractTileRowIndexFromTables(tables, workerCategoryDicts);
                     if (idxEntry && (retainRowIdsEnabled || hasActiveRowIdFilter || hasActiveEgoFilter)) {
                         cachedTileRowIndex.set(key, idxEntry);
                     }
@@ -468,7 +523,7 @@ if (isWorkerScope) {
 
         if (data.action === 'decode_row') {
             try {
-                const { id, key, buffers, rowIndex, categories } = data;
+                const { id, key, buffers, laneIndices, rowIndex, categories, fallbackXY } = data;
                 if (typeof rowIndex !== 'number' || rowIndex < 0) {
                     throw new Error('Invalid decode_row request');
                 }
@@ -482,17 +537,13 @@ if (isWorkerScope) {
                         self.postMessage({ id, action: 'decode_row', cacheMiss: true });
                         return;
                     }
-                    tables = parseTileTablesFromPayloads(
-                        buffers,
-                        globalSchemaBuffer,
-                        decompressWithZstd
-                    );
+                    tables = parseWorkerTables(buffers, laneIndices);
                     if (cacheKey && tables.length > 0) {
                         cachedDecodeRow = { key: cacheKey, tables };
                     }
                 }
 
-                const result = decodeRowFromTables(tables, rowIndex, categories);
+                const result = decodeRowFromTables(tables, rowIndex, categories, fallbackXY);
                 self.postMessage({
                     id,
                     action: 'decode_row',
@@ -510,16 +561,13 @@ if (isWorkerScope) {
         }
 
         // Main tile column extraction
-        const { reqId, key, buffers, requestedColumns, pooledColumns, colOrigins } = data;
+        const { reqId, key, buffers, laneIndices, requestedColumns, pooledColumns, colOrigins } =
+            data;
         if (!key || !buffers) return;
 
         const tDecode0 = performance.now();
         try {
-            const tables = parseTileTablesFromPayloads(
-                buffers,
-                globalSchemaBuffer,
-                decompressWithZstd
-            );
+            const tables = parseWorkerTables(buffers, laneIndices);
             const extracted = extractTileColumnsFromTables(
                 tables,
                 requestedColumns,
@@ -538,7 +586,11 @@ if (isWorkerScope) {
                 hasActiveEgoFilter ||
                 data.retainRowIds
             ) {
-                const idxEntry = extractTileRowIndexFromTables(tables, workerCategoryDicts);
+                const idxEntry = extractTileRowIndexFromTables(
+                    tables,
+                    workerCategoryDicts,
+                    isLegacyV00
+                );
                 if (idxEntry) {
                     cachedTileRowIndex.set(key, idxEntry);
                     rowIndexBytes = idxEntry.byteLength;
