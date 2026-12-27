@@ -486,6 +486,38 @@ export interface ViewStateSnapshot {
     opticalTone: OpticalToneMapping | null;
 }
 
+/** Per-tile own-row category breakdown decoded from a `v0.2` `"groups"` summary lane. */
+export interface LoadedTileCategoryCounts {
+    /** Tile key (`"z/x/y"`). */
+    tileKey: string;
+    /** PMTiles Hilbert `tile_id` (`0 <= tileId < 2^41`). */
+    tileId: number;
+    /** Per-category own-row counts aligned 1:1 with `categories` (`length === categories.length`). */
+    counts: number[];
+    /** Own-row NULL count for this tile (`0` when none). */
+    nullCount: number;
+}
+
+/** Whole-table and loaded-tile category count summary returned by `plot.getCategoryCounts(field)`. */
+export interface CategoryCountsSummary {
+    /** Categorical column name. */
+    field: string;
+    /** Ordered category labels (`stats[field].categories`). */
+    categories: string[];
+    /** Whole-table per-category row counts from `stats[field].counts` (`null` if absent, e.g. `v0.1`). */
+    totalCounts: number[] | null;
+    /** Whole-table NULL count from `stats[field].null_count` (`null` if absent). */
+    totalNullCount: number | null;
+    /** Whether a `v0.2` `"groups"` summary lane exists for `field`. */
+    hasGroupsLane: boolean;
+    /** Summed own-row per-category counts across currently loaded tiles (`null` if no `"groups"` lane). */
+    loadedCounts: number[] | null;
+    /** Summed own-row NULL count across currently loaded tiles (`null` if no `"groups"` lane). */
+    loadedNullCount: number | null;
+    /** Per-loaded-tile own-row counts from `groups[field].lane` (`null` if no `"groups"` lane). */
+    loadedTiles: LoadedTileCategoryCounts[] | null;
+}
+
 export interface DatasetMetadataSummary {
     format: string;
     version: string;
@@ -674,6 +706,7 @@ export interface DeepgraphPlot {
     getViewState(): ViewStateSnapshot;
     getMetadata(): DatasetMetadataSummary | null;
     getCategories(field: string): string[] | undefined;
+    getCategoryCounts(field: string): Promise<CategoryCountsSummary | null>;
     getCategoryColorHex(index: number): number;
     /** Returns the current viewport center `(x, y)` in **data coordinates** and camera `zoom`. */
     getViewport(): ViewportState;

@@ -28,6 +28,7 @@ import {
 } from './diagnostics.ts';
 import { RenderLoop } from './RenderLoop.ts';
 import type {
+    CategoryCountsSummary,
     ColumnarEdgeBatch,
     DatasetMetadataSummary,
     DeepgraphEncoding,
@@ -61,6 +62,12 @@ type ListenerSet<T> = Set<(payload: T) => void>;
 const DEFAULT_FIT_ZOOM = 1.61;
 const HOVER_THROTTLE_MS = 45;
 const BRUSH_EMIT_THROTTLE_MS = 16;
+
+function remapSpan(v: number, src: [number, number], dst: [number, number]): number {
+    const s = src[1] - src[0];
+    const t = Math.abs(s) < 1e-12 ? 0.5 : (v - src[0]) / s;
+    return dst[0] + t * (dst[1] - dst[0]);
+}
 
 function cloneFilter(filter: DeepgraphFilter | null | undefined): DeepgraphFilter | null {
     if (!filter) return null;
@@ -124,43 +131,43 @@ export class ViewerLayer implements DeepgraphPlot {
     private defaultKeepColumns?: ReadonlyArray<string>;
     private defaultPreset?: DeepgraphOptions['preset'];
     private resolveRowAttributes?: RowAttributeResolver;
-    private resolveRowAttributesOnHover: boolean;
+    private resHover: boolean;
     private resolveEdges?: EgoEdgeResolver;
-    private resolveEdgesOnHover: boolean;
+    private edgesHover: boolean;
     private egoFocusMode: EgoFocusMode = 'arcs';
     private focusUnselectedOpacity = 0.12;
     private hasActiveEgoIsolation = false;
     private egoFocusSeq = 0;
     private enableRowIdIndex: boolean;
     private maxSelectedRowIds?: number;
-    private probedMarkerRowIdAllowed = new Map<bigint, boolean>();
-    private probedLabelRowIdAllowed = new Map<bigint, boolean>();
-    private userRowIdFilterHasAnyIds = false;
+    private okMarkers = new Map<bigint, boolean>();
+    private okLabels = new Map<bigint, boolean>();
+    private uFiltNonEmpty = false;
     private rowIdFilterSeq = 0;
-    private activeRowIdFilterSeq = 0;
-    private isRowIdFilterInFlight = false;
+    private actFiltSeq = 0;
+    private filtBusy = false;
 
     private loadGeneration = 0;
-    private activeLoadController: AbortController | null = null;
+    private ldCtrl: AbortController | null = null;
     private hoverSeq = 0;
     private lastHoverDispatchMs = 0;
     private lastHoverWasNull = true;
     private activeHoverWinnerKey: string | null = null;
-    private hoverAbortController: AbortController | null = null;
-    private egoHoverAbortController: AbortController | null = null;
-    private egoClickAbortController: AbortController | null = null;
-    private clickAbortController: AbortController | null = null;
-    private activePickAbortControllers = new Set<AbortController>();
+    private hCtrl: AbortController | null = null;
+    private egoHCtrl: AbortController | null = null;
+    private egoCCtrl: AbortController | null = null;
+    private cCtrl: AbortController | null = null;
+    private pickCtrls = new Set<AbortController>();
     private destroyed = false;
     private device: GPUDevice | null = null;
     private boundUncapturedError: ((event: any) => void) | null = null;
 
     // Interactive 2D brush / spotlight-lens / lasso state
     private dragSubMode: 'draw-rect' | 'translate-rect' | 'draw-lasso' | null = null;
-    private dragPreFilterSnapshot: DeepgraphFilter | null = null;
-    private dragTranslateBaseRect: RectBrushClause | null = null;
-    private dragTranslateAnchorData: { dataX: number; dataY: number } | null = null;
-    private dragLassoCssPath: [number, number][] = [];
+    private dragSnap: DeepgraphFilter | null = null;
+    private dragRect0: RectBrushClause | null = null;
+    private dragAnch: { dataX: number; dataY: number } | null = null;
+    private dragPath: [number, number][] = [];
     private lastBrushEmitMs = 0;
 
     private listeners: {
@@ -203,9 +210,9 @@ export class ViewerLayer implements DeepgraphPlot {
         this.defaultKeepColumns = options.keepColumns;
         this.defaultPreset = options.preset;
         this.resolveRowAttributes = options.resolveRowAttributes;
-        this.resolveRowAttributesOnHover = Boolean(options.resolveRowAttributesOnHover);
+        this.resHover = Boolean(options.resolveRowAttributesOnHover);
         this.resolveEdges = options.resolveEdges;
-        this.resolveEdgesOnHover = options.resolveEdgesOnHover ?? true;
+        this.edgesHover = options.resolveEdgesOnHover ?? true;
         this.egoFocusMode = options.egoFocusMode === 'isolate' ? 'isolate' : 'arcs';
         if (
             options.focusUnselectedOpacity !== undefined &&
@@ -321,13 +328,13 @@ export class ViewerLayer implements DeepgraphPlot {
                 isRowIdAllowed: (rowId64, spec) => {
                     if (!this.filterResources.hasUserSlotBitmask) return true;
                     if (rowId64 !== null) {
-                        if (this.isRowIdFilterInFlight) {
-                            return this.probedLabelRowIdAllowed.get(rowId64) === true;
+                        if (this.filtBusy) {
+                            return this.okLabels.get(rowId64) === true;
                         }
-                        if (!this.userRowIdFilterHasAnyIds) return false;
-                        return this.probedLabelRowIdAllowed.get(rowId64) === true;
+                        if (!this.uFiltNonEmpty) return false;
+                        return this.okLabels.get(rowId64) === true;
                     }
-                    if (!this.userRowIdFilterHasAnyIds) return false;
+                    if (!this.uFiltNonEmpty) return false;
                     const attrs = spec.attributes;
                     if (attrs) {
                         const dicts = this.tileStore.categoricalDictionaries;
@@ -352,12 +359,7 @@ export class ViewerLayer implements DeepgraphPlot {
             getActiveFilter: () => this.filterResources.currentFilter,
             isMarkerVisible: (marker) => this.isHighlightMarkerVisible(marker),
             getProjectionContexts: (sess) => this.buildProjectionContexts(sess),
-            getExtraGpuBytes: () =>
-                this.filterResources.getLiveGpuBytes() +
-                this.pickingLayer.getLiveGpuBytes() +
-                this.edgeOverlay.getLiveGpuBytes() +
-                this.selectionOverlay.getLiveGpuBytes() +
-                this.highlightOverlay.getLiveGpuBytes(),
+            getExtraGpuBytes: () => this.extraGpuBytes(),
             getExtraCpuBytes: () => this.filterResources.getRetainedCpuBytes(),
             viewState: this.viewState,
             getSession: () => this.session,
@@ -367,6 +369,14 @@ export class ViewerLayer implements DeepgraphPlot {
         this.tileStore.onQueuedAxesApplied = () => {
             if (!this.session) return;
             this.syncFilterExtraColumns();
+            this.session.cacheChanged = true;
+            this.renderLoop.markDirty();
+        };
+        this.tileStore.onColumnEvictedFromSlot = (tileKey, colName) => {
+            this.session?.dropEvictedTileColumn(tileKey, colName);
+        };
+        this.tileStore.onPendingLanesPromoted = () => {
+            if (!this.session) return;
             this.session.cacheChanged = true;
             this.renderLoop.markDirty();
         };
@@ -509,7 +519,8 @@ export class ViewerLayer implements DeepgraphPlot {
             isSpatialX: xf === 'x_u16' || xf === 'y_u16',
             isSpatialY: yf === 'y_u16' || yf === 'x_u16',
             effectiveFlipY:
-                this.tileStore.queuedAxes && yf === 'y_u16'
+                (this.tileStore.queuedAxes || this.tileStore.hasPendingLanesState) &&
+                yf === 'y_u16'
                     ? cfg.y.range[0] < cfg.y.range[1]
                     : this.viewState.effectiveFlipY,
         };
@@ -575,10 +586,10 @@ export class ViewerLayer implements DeepgraphPlot {
                     if (!this.filterResources.isUserSlotRowSelected(slotIdx, marker.rawRowIdx)) {
                         return false;
                     }
-                } else if (rowId64 === null || this.probedMarkerRowIdAllowed.get(rowId64) !== true) {
+                } else if (rowId64 === null || this.okMarkers.get(rowId64) !== true) {
                     return false;
                 }
-            } else if (rowId64 === null || this.probedMarkerRowIdAllowed.get(rowId64) !== true) {
+            } else if (rowId64 === null || this.okMarkers.get(rowId64) !== true) {
                 return false;
             }
         }
@@ -602,7 +613,6 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!filter) return true;
 
         const drawn = this.getDrawnAxesState();
-        const effFlip = drawn.effectiveFlipY;
         let spatialX: number;
         let spatialY: number;
         if (
@@ -613,20 +623,15 @@ export class ViewerLayer implements DeepgraphPlot {
             spatialX = marker.spatialX;
             spatialY = marker.spatialY;
         } else {
-            const scale = Math.pow(2.0, -marker.tileZ);
-            const xNorm = (marker.tileX + marker.xU16 / 65535.0) * scale;
-            const yNorm = (marker.tileY + marker.yU16 / 65535.0) * scale;
-            const db = session.summary.dataBounds;
-            const rb = session.summary.rootBounds;
-
-            spatialX = db
-                ? db.min_x + xNorm * (db.max_x - db.min_x)
-                : rb.minX + xNorm * (rb.maxX - rb.minX);
-            spatialY = db
-                ? db.max_y - yNorm * (db.max_y - db.min_y)
-                : effFlip
-                  ? rb.minY + yNorm * (rb.maxY - rb.minY)
-                  : rb.maxY - yNorm * (rb.maxY - rb.minY);
+            const sp = this.tileU16ToSpatial(
+                marker.tileZ,
+                marker.tileX,
+                marker.tileY,
+                marker.xU16,
+                marker.yU16
+            );
+            spatialX = sp.spatialX;
+            spatialY = sp.spatialY;
         }
 
         const resolveCoord = (field: string | null, fallbackSpatial: number): number | null => {
@@ -669,7 +674,7 @@ export class ViewerLayer implements DeepgraphPlot {
     private getGpuFilterCapabilityContext(
         axes: { x: { field: string }; y: { field: string } } = this.tileStore.currentConfig
     ) {
-        const cfg = this.tileStore.currentConfig;
+        const cfg = this.tileStore.pendingTargetConfig ?? this.tileStore.currentConfig;
         const xField = axes.x.field;
         const yField = axes.y.field;
         const isXSpatial = xField === 'x_u16' || xField === 'y_u16';
@@ -689,23 +694,16 @@ export class ViewerLayer implements DeepgraphPlot {
 
     private syncFilterExtraColumns(): void {
         if (!this.session) return;
+        const targetAxes = this.tileStore.pendingTargetConfig ?? this.tileStore.currentConfig;
         const plan = planGpuFilterExecution(
             this.filterResources.currentFilter,
-            this.getGpuFilterCapabilityContext()
+            this.getGpuFilterCapabilityContext(targetAxes)
         );
         const next1 = plan.supported ? plan.extraFilterField1 : '';
         const next2 = plan.supported ? plan.extraFilterField2 : '';
-        const changed =
-            this.tileStore.filterExtraField1 !== next1 ||
-            this.tileStore.filterExtraField2 !== next2;
-
-        this.tileStore.filterExtraField1 = next1;
-        this.tileStore.filterExtraField2 = next2;
-
+        const { changed, cols } = this.tileStore.setFilterExtraColumns(next1, next2);
         if (changed) {
-            this.tileStore.hideSlotsMissingAxes();
-            const activeCols = this.tileStore.getActiveColumns(this.tileStore.currentConfig);
-            this.session.setRequestedColumns(activeCols);
+            this.session.setRequestedColumns(cols);
         }
     }
 
@@ -761,21 +759,64 @@ export class ViewerLayer implements DeepgraphPlot {
         };
     }
 
+    private clearGeomFilter(snap = this.filterResources.currentFilter): boolean {
+        if (!snap || (!snap.rect && !snap.lasso)) return false;
+        const next: DeepgraphFilter = { ...snap };
+        delete next.rect;
+        delete next.lasso;
+        this.filterResources.currentFilter = hasAnyFilterClause(next) ? next : null;
+        return true;
+    }
+
+    private resPickedHit(
+        picked: {
+            winner: GpuPickWinner | null;
+            nearNeighbor: { marker: HighlightMarkerSpec; distCssPx: number } | null;
+            useNeighborHit: boolean;
+        },
+        cssX: number,
+        cssY: number,
+        gen: number,
+        runResolver: boolean,
+        signal: AbortSignal,
+        pickMode: 'hover' | 'full' = 'full'
+    ) {
+        return picked.useNeighborHit
+            ? this.resNbHit(picked.nearNeighbor!.marker, cssX, cssY, gen, runResolver, signal)
+            : this.resWinHit(picked.winner!, cssX, cssY, gen, runResolver, signal, pickMode);
+    }
+
+    private resetPinnedSelectionAndEgo(abortClick: boolean): void {
+        if (abortClick && this.cCtrl) {
+            this.cCtrl.abort();
+            this.cCtrl = null;
+        }
+        this.highlightOverlay.selectedMarkers = [];
+        this.highlightOverlay.neighborMarkers = [];
+        if (this.egoCCtrl) {
+            this.egoCCtrl.abort();
+            this.egoCCtrl = null;
+        }
+        this.edgeOverlay.clearEgoEdges();
+        this.labelOverlay.clearFocusedNeighborhood();
+        void this.clearEgoFocusIsolation();
+    }
+
     private handleSelectionDragStart(
         mode: 'brush' | 'lasso',
         cssX: number,
         cssY: number
     ): boolean {
         if (!this.session || this.destroyed) return false;
-        if (this.clickAbortController) {
-            this.clickAbortController.abort();
-            this.clickAbortController = null;
+        if (this.cCtrl) {
+            this.cCtrl.abort();
+            this.cCtrl = null;
         }
         this.clearHoverState(true);
-        this.dragPreFilterSnapshot = cloneFilter(this.filterResources.currentFilter);
-        this.dragTranslateBaseRect = null;
-        this.dragTranslateAnchorData = null;
-        this.dragLassoCssPath = [];
+        this.dragSnap = cloneFilter(this.filterResources.currentFilter);
+        this.dragRect0 = null;
+        this.dragAnch = null;
+        this.dragPath = [];
         this.selectionOverlay.liveLassoCssPoints = null;
 
         const { current: projCtx } = this.buildProjectionContexts(this.session);
@@ -794,8 +835,8 @@ export class ViewerLayer implements DeepgraphPlot {
                 )
             ) {
                 this.dragSubMode = 'translate-rect';
-                this.dragTranslateBaseRect = { ...existingRect };
-                this.dragTranslateAnchorData = unprojectCssToData64(
+                this.dragRect0 = { ...existingRect };
+                this.dragAnch = unprojectCssToData64(
                     cssX,
                     cssY,
                     cssW,
@@ -811,7 +852,7 @@ export class ViewerLayer implements DeepgraphPlot {
         }
 
         this.dragSubMode = 'draw-lasso';
-        this.dragLassoCssPath = [[cssX, cssY]];
+        this.dragPath = [[cssX, cssY]];
         return true;
     }
 
@@ -829,11 +870,11 @@ export class ViewerLayer implements DeepgraphPlot {
         const cam = this.rendererWrapper.camera;
 
         if (this.dragSubMode === 'translate-rect') {
-            if (!this.dragTranslateBaseRect || !this.dragTranslateAnchorData) return;
+            if (!this.dragRect0 || !this.dragAnch) return;
             const cur = unprojectCssToData64(cssX, cssY, cssW, cssH, cam, projCtx);
-            const dx = cur.dataX - this.dragTranslateAnchorData.dataX;
-            const dy = cur.dataY - this.dragTranslateAnchorData.dataY;
-            const base = this.dragTranslateBaseRect;
+            const dx = cur.dataX - this.dragAnch.dataX;
+            const dy = cur.dataY - this.dragAnch.dataY;
+            const base = this.dragRect0;
             const nextRect: RectBrushClause = {
                 minX: base.minX + dx,
                 maxX: base.maxX + dx,
@@ -858,25 +899,25 @@ export class ViewerLayer implements DeepgraphPlot {
                 maxY: Math.max(p0.dataY, p1.dataY),
             };
             const nextFilter: DeepgraphFilter = {
-                ...(this.dragPreFilterSnapshot ?? {}),
+                ...(this.dragSnap ?? {}),
                 rect: nextRect,
                 lasso: null,
             };
             this.filterResources.currentFilter = nextFilter;
             this.renderLoop.markDirty();
         } else if (this.dragSubMode === 'draw-lasso') {
-            const lastPt = this.dragLassoCssPath[this.dragLassoCssPath.length - 1];
+            const lastPt = this.dragPath[this.dragPath.length - 1];
             if (!lastPt || Math.hypot(cssX - lastPt[0], cssY - lastPt[1]) >= 2.5) {
-                this.dragLassoCssPath.push([cssX, cssY]);
+                this.dragPath.push([cssX, cssY]);
             }
-            if (this.dragLassoCssPath.length < 3) {
-                this.selectionOverlay.liveLassoCssPoints = [...this.dragLassoCssPath];
+            if (this.dragPath.length < 3) {
+                this.selectionOverlay.liveLassoCssPoints = [...this.dragPath];
                 this.renderLoop.markDirty();
                 return;
             }
             const hadLiveLasso = this.selectionOverlay.liveLassoCssPoints !== null;
             this.selectionOverlay.liveLassoCssPoints = null;
-            const simpCss = simplifyRdpPolygon(this.dragLassoCssPath, MAX_LASSO_GPU_VERTICES);
+            const simpCss = simplifyRdpPolygon(this.dragPath, MAX_LASSO_GPU_VERTICES);
             if (simpCss.length >= 3) {
                 const dataPts = simpCss.map(([px, py]) => {
                     const d = unprojectCssToData64(px, py, cssW, cssH, cam, projCtx);
@@ -884,7 +925,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 });
                 const lassoClause: LassoPolygonClause = { points: dataPts };
                 const nextFilter: DeepgraphFilter = {
-                    ...(this.dragPreFilterSnapshot ?? {}),
+                    ...(this.dragSnap ?? {}),
                     lasso: lassoClause,
                     rect: null,
                 };
@@ -912,13 +953,13 @@ export class ViewerLayer implements DeepgraphPlot {
         committed: boolean
     ): boolean {
         const subMode = this.dragSubMode;
-        const preSnap = this.dragPreFilterSnapshot;
+        const preSnap = this.dragSnap;
         const hadLiveLasso = this.selectionOverlay.liveLassoCssPoints !== null;
         this.dragSubMode = null;
-        this.dragPreFilterSnapshot = null;
-        this.dragTranslateBaseRect = null;
-        this.dragTranslateAnchorData = null;
-        this.dragLassoCssPath = [];
+        this.dragSnap = null;
+        this.dragRect0 = null;
+        this.dragAnch = null;
+        this.dragPath = [];
         this.selectionOverlay.liveLassoCssPoints = null;
         this.updateHoverCursorForBrush(cssX, cssY);
 
@@ -936,12 +977,7 @@ export class ViewerLayer implements DeepgraphPlot {
         // Sub-4px click while in brush/lasso mode:
         // If an active rect/lasso existed, clear it and suppress `onCanvasClick`!
         if (totalTravelCssPx < 4.0) {
-            const hadBrushOrLasso = Boolean(preSnap?.rect || preSnap?.lasso);
-            if (hadBrushOrLasso) {
-                const next: DeepgraphFilter = { ...(preSnap ?? {}) };
-                delete next.rect;
-                delete next.lasso;
-                this.filterResources.currentFilter = hasAnyFilterClause(next) ? next : null;
+            if (this.clearGeomFilter(preSnap)) {
                 this.renderLoop.markDirty();
 
                 const drawn = this.getDrawnAxesState();
@@ -969,19 +1005,7 @@ export class ViewerLayer implements DeepgraphPlot {
             return true;
         }
 
-        this.highlightOverlay.selectedMarkers = [];
-        this.highlightOverlay.neighborMarkers = [];
-        if (this.clickAbortController) {
-            this.clickAbortController.abort();
-            this.clickAbortController = null;
-        }
-        if (this.egoClickAbortController) {
-            this.egoClickAbortController.abort();
-            this.egoClickAbortController = null;
-        }
-        this.edgeOverlay.clearEgoEdges();
-        this.labelOverlay.clearFocusedNeighborhood();
-        void this.clearEgoFocusIsolation();
+        this.resetPinnedSelectionAndEgo(true);
         this.renderLoop.markDirty();
         this.emit('brush', clause);
 
@@ -1078,7 +1102,7 @@ export class ViewerLayer implements DeepgraphPlot {
         return out;
     }
 
-    private buildCombinedProbeRequest(
+    private mkProbeReq(
         slots: ReadonlyArray<EdgeLayerSlotName>,
         includeMarkers: boolean
     ): {
@@ -1162,7 +1186,7 @@ export class ViewerLayer implements DeepgraphPlot {
         };
     }
 
-    private applyCombinedProbeResponse(
+    private onProbeRes(
         filterSeq: number,
         req: {
             markerIds: bigint[];
@@ -1178,17 +1202,17 @@ export class ViewerLayer implements DeepgraphPlot {
         replaceMarkerMap: boolean
     ): void {
         if (replaceMarkerMap) {
-            this.probedMarkerRowIdAllowed.clear();
-            this.probedLabelRowIdAllowed.clear();
+            this.okMarkers.clear();
+            this.okLabels.clear();
         }
         if (!probeMatches) return;
 
         let cursor = 0;
         for (let i = 0; i < req.markerIds.length; i++) {
-            this.probedMarkerRowIdAllowed.set(req.markerIds[i], probeMatches[cursor++] !== 0);
+            this.okMarkers.set(req.markerIds[i], probeMatches[cursor++] !== 0);
         }
         for (let i = 0; i < req.labelIds.length; i++) {
-            this.probedLabelRowIdAllowed.set(req.labelIds[i], probeMatches[cursor++] !== 0);
+            this.okLabels.set(req.labelIds[i], probeMatches[cursor++] !== 0);
         }
         for (const sp of req.slotPlans) {
             cursor = this.edgeOverlay.applyLayerProbedMask(
@@ -1203,25 +1227,54 @@ export class ViewerLayer implements DeepgraphPlot {
         this.filterResources.bumpNonGeoFilterRevision();
     }
 
-    private ensureUnprobedLabelsScheduled(): void {
+    private schedLblProbe(): void {
         if (
             this.destroyed ||
             !this.session ||
             !this.filterResources.hasUserSlotBitmask ||
-            this.isRowIdFilterInFlight ||
-            !this.userRowIdFilterHasAnyIds
+            this.filtBusy ||
+            !this.uFiltNonEmpty
         ) {
             return;
         }
         for (const lid of this.labelOverlay.collectProbedRowIds()) {
-            if (!this.probedLabelRowIdAllowed.has(lid)) {
-                this.scheduleActiveRowIdProbe([], true);
+            if (!this.okLabels.has(lid)) {
+                this.schedProbe([], true);
                 return;
             }
         }
     }
 
-    private scheduleActiveRowIdProbe(
+    private extraGpuBytes(): number {
+        return (
+            this.filterResources.getLiveGpuBytes() +
+            this.pickingLayer.getLiveGpuBytes() +
+            this.edgeOverlay.getLiveGpuBytes() +
+            this.selectionOverlay.getLiveGpuBytes() +
+            this.highlightOverlay.getLiveGpuBytes()
+        );
+    }
+
+    private cancelClickAndEgo(): void {
+        if (this.cCtrl) {
+            this.cCtrl.abort();
+            this.cCtrl = null;
+        }
+        if (this.egoCCtrl) {
+            this.egoCCtrl.abort();
+            this.egoCCtrl = null;
+        }
+    }
+
+    private getEdgeSlotLayer(slot: EdgeLayerSlotName) {
+        return slot === 'static'
+            ? this.edgeOverlay.staticLayer
+            : slot === 'pinnedEgo'
+              ? this.edgeOverlay.pinnedEgoLayer
+              : this.edgeOverlay.hoverEgoLayer;
+    }
+
+    private schedProbe(
         slots: ReadonlyArray<EdgeLayerSlotName>,
         includeMarkers: boolean
     ): void {
@@ -1229,22 +1282,17 @@ export class ViewerLayer implements DeepgraphPlot {
             this.destroyed ||
             !this.session ||
             !this.filterResources.hasUserSlotBitmask ||
-            this.isRowIdFilterInFlight
+            this.filtBusy
         ) {
             return;
         }
         const capturedSeq = this.rowIdFilterSeq;
-        if (capturedSeq !== this.activeRowIdFilterSeq) return;
+        if (capturedSeq !== this.actFiltSeq) return;
 
-        const req = this.buildCombinedProbeRequest(slots, includeMarkers);
+        const req = this.mkProbeReq(slots, includeMarkers);
         if (req.combinedIds.length === 0) {
             for (const slot of slots) {
-                const layer =
-                    slot === 'static'
-                        ? this.edgeOverlay.staticLayer
-                        : slot === 'pinnedEgo'
-                          ? this.edgeOverlay.pinnedEgoLayer
-                          : this.edgeOverlay.hoverEgoLayer;
+                const layer = this.getEdgeSlotLayer(slot);
                 this.edgeOverlay.applyLayerProbedMask(
                     slot,
                     layer.dataGen,
@@ -1265,12 +1313,12 @@ export class ViewerLayer implements DeepgraphPlot {
                 if (
                     this.destroyed ||
                     capturedSeq !== this.rowIdFilterSeq ||
-                    capturedSeq !== this.activeRowIdFilterSeq ||
+                    capturedSeq !== this.actFiltSeq ||
                     !matches
                 ) {
                     return;
                 }
-                this.applyCombinedProbeResponse(capturedSeq, req, matches, false);
+                this.onProbeRes(capturedSeq, req, matches, false);
                 this.renderLoop.markDirty();
             })
             .catch(() => {
@@ -1358,107 +1406,74 @@ export class ViewerLayer implements DeepgraphPlot {
         await this.applyEgoFocusIsolation(null);
     }
 
+    private applyPinnedEgoNeighborhood(
+        hit: PointHitEvent,
+        edges: ReadonlyArray<EdgeSpec>,
+        updatePinnedLayer = true
+    ): void {
+        if (updatePinnedLayer) this.edgeOverlay.setPinnedEgoEdges(edges);
+        this.highlightOverlay.neighborMarkers = this.extractNeighborMarkersFromEdges(hit, edges);
+        this.labelOverlay.setFocusedNeighborhood(hit, edges);
+        if (this.filterResources.hasUserSlotBitmask && !this.filtBusy) {
+            this.schedProbe(['pinnedEgo'], true);
+        }
+        if (this.egoFocusMode === 'isolate') {
+            void this.applyEgoFocusIsolation(this.collectEgoFocusRowIds(hit, edges));
+        }
+    }
+
     private triggerEgoEdgeResolution(hit: PointHitEvent, trigger: 'hover' | 'click'): void {
         if (this.destroyed) return;
         if (!this.resolveEdges) {
             if (trigger === 'click') {
                 const staticIncident = this.edgeOverlay.extractStaticIncidentEdges(hit);
-                this.labelOverlay.setFocusedNeighborhood(hit, staticIncident);
                 if (this.egoFocusMode === 'isolate') {
-                    this.edgeOverlay.setPinnedEgoEdges(staticIncident);
-                    this.highlightOverlay.neighborMarkers = this.extractNeighborMarkersFromEdges(
-                        hit,
-                        staticIncident
-                    );
-                    if (this.filterResources.hasUserSlotBitmask && !this.isRowIdFilterInFlight) {
-                        this.scheduleActiveRowIdProbe(['pinnedEgo'], true);
-                    }
-                    const egoIds = this.collectEgoFocusRowIds(hit, staticIncident);
-                    void this.applyEgoFocusIsolation(egoIds);
+                    this.applyPinnedEgoNeighborhood(hit, staticIncident);
                 } else {
-                    this.ensureUnprobedLabelsScheduled();
+                    this.labelOverlay.setFocusedNeighborhood(hit, staticIncident);
+                    this.schedLblProbe();
                 }
                 this.renderLoop.markDirty();
             }
             return;
         }
 
-        if (trigger === 'click') {
-            if (this.egoClickAbortController) {
-                this.egoClickAbortController.abort();
-            }
-            const controller = new AbortController();
-            this.egoClickAbortController = controller;
-            const gen = this.loadGeneration;
-            void Promise.resolve()
-                .then(() => this.resolveEdges!(hit, 'click', controller.signal))
-                .then((edges) => {
-                    if (
-                        this.destroyed ||
-                        gen !== this.loadGeneration ||
-                        controller.signal.aborted
-                    ) {
-                        return;
-                    }
-                    const list = Array.isArray(edges) ? edges : [];
-                    this.edgeOverlay.setPinnedEgoEdges(list);
-                    this.highlightOverlay.neighborMarkers = this.extractNeighborMarkersFromEdges(
-                        hit,
-                        list
-                    );
-                    this.labelOverlay.setFocusedNeighborhood(hit, list);
-                    if (this.filterResources.hasUserSlotBitmask && !this.isRowIdFilterInFlight) {
-                        this.scheduleActiveRowIdProbe(['pinnedEgo'], true);
-                    }
-                    if (this.egoFocusMode === 'isolate') {
-                        const egoIds = this.collectEgoFocusRowIds(hit, list);
-                        void this.applyEgoFocusIsolation(egoIds);
-                    }
-                    this.renderLoop.markDirty();
-                })
-                .catch((err) => {
-                    if (controller.signal.aborted || this.isExpectedPickAbort(err, gen)) return;
-                    if (this.hasActiveEgoIsolation) {
-                        void this.clearEgoFocusIsolation();
-                    }
-                    this.renderLoop.markDirty();
-                    this.emit('error', err instanceof Error ? err : new Error(String(err)));
-                })
-                .finally(() => {
-                    if (this.egoClickAbortController === controller) {
-                        this.egoClickAbortController = null;
-                    }
-                });
-            return;
-        }
-
-        if (!this.resolveEdgesOnHover) return;
-        if (this.egoHoverAbortController) {
-            this.egoHoverAbortController.abort();
-        }
+        const isClick = trigger === 'click';
+        if (!isClick && !this.edgesHover) return;
+        const prevCtrl = isClick ? this.egoCCtrl : this.egoHCtrl;
+        prevCtrl?.abort();
         const controller = new AbortController();
-        this.egoHoverAbortController = controller;
+        if (isClick) this.egoCCtrl = controller;
+        else this.egoHCtrl = controller;
         const gen = this.loadGeneration;
         void Promise.resolve()
-            .then(() => this.resolveEdges!(hit, 'hover', controller.signal))
+            .then(() => this.resolveEdges!(hit, trigger, controller.signal))
             .then((edges) => {
                 if (this.destroyed || gen !== this.loadGeneration || controller.signal.aborted) {
                     return;
                 }
-                this.edgeOverlay.setHoverEgoEdges(Array.isArray(edges) ? edges : []);
-                if (this.filterResources.hasUserSlotBitmask && !this.isRowIdFilterInFlight) {
-                    this.scheduleActiveRowIdProbe(['hoverEgo'], false);
+                const list = Array.isArray(edges) ? edges : [];
+                if (isClick) {
+                    this.applyPinnedEgoNeighborhood(hit, list);
+                } else {
+                    this.edgeOverlay.setHoverEgoEdges(list);
+                    if (this.filterResources.hasUserSlotBitmask && !this.filtBusy) {
+                        this.schedProbe(['hoverEgo'], false);
+                    }
                 }
                 this.renderLoop.markDirty();
             })
             .catch((err) => {
                 if (controller.signal.aborted || this.isExpectedPickAbort(err, gen)) return;
+                if (isClick) {
+                    if (this.hasActiveEgoIsolation) void this.clearEgoFocusIsolation();
+                    this.renderLoop.markDirty();
+                }
                 this.emit('error', err instanceof Error ? err : new Error(String(err)));
             })
             .finally(() => {
-                if (this.egoHoverAbortController === controller) {
-                    this.egoHoverAbortController = null;
-                }
+                if (isClick && this.egoCCtrl === controller) this.egoCCtrl = null;
+                else if (!isClick && this.egoHCtrl === controller) this.egoHCtrl = null;
             });
     }
 
@@ -1471,27 +1486,20 @@ export class ViewerLayer implements DeepgraphPlot {
         }
 
         const gen = ++this.loadGeneration;
-        if (this.activeLoadController) {
-            this.activeLoadController.abort();
-            this.activeLoadController = null;
+        if (this.ldCtrl) {
+            this.ldCtrl.abort();
+            this.ldCtrl = null;
         }
         const loadController = new AbortController();
-        this.activeLoadController = loadController;
+        this.ldCtrl = loadController;
 
         this.clearHoverState(false);
-        this.abortActivePickControllers();
-        if (this.clickAbortController) {
-            this.clickAbortController.abort();
-            this.clickAbortController = null;
-        }
-        if (this.egoClickAbortController) {
-            this.egoClickAbortController.abort();
-            this.egoClickAbortController = null;
-        }
+        this.abortPicks();
+        this.cancelClickAndEgo();
         const resetSeq = ++this.rowIdFilterSeq;
         this.egoFocusSeq++;
-        this.activeRowIdFilterSeq = resetSeq;
-        this.isRowIdFilterInFlight = false;
+        this.actFiltSeq = resetSeq;
+        this.filtBusy = false;
         this.hasActiveEgoIsolation = false;
         this.filterResources.hasUserSlotBitmask = false;
         this.filterResources.egoFocusUnselectedOpacity = null;
@@ -1507,9 +1515,9 @@ export class ViewerLayer implements DeepgraphPlot {
             this.labelOverlay.clearFocusedNeighborhood();
         }
         this.filterResources.clearSlotBitmasks();
-        this.probedMarkerRowIdAllowed.clear();
-        this.probedLabelRowIdAllowed.clear();
-        this.userRowIdFilterHasAnyIds = false;
+        this.okMarkers.clear();
+        this.okLabels.clear();
+        this.uFiltNonEmpty = false;
 
         if (this.session) {
             this.session.destroy();
@@ -1554,8 +1562,8 @@ export class ViewerLayer implements DeepgraphPlot {
             }
             throw err;
         } finally {
-            if (this.activeLoadController === loadController) {
-                this.activeLoadController = null;
+            if (this.ldCtrl === loadController) {
+                this.ldCtrl = null;
             }
         }
 
@@ -1573,6 +1581,7 @@ export class ViewerLayer implements DeepgraphPlot {
             session.setRetainRowIds(true);
         }
         this.tileStore.resetTransition();
+        this.tileStore.setArchiveMode(session.isLanesArchive, session.summary.schemaFields);
         this.tileStore.setKeepColumns(session.keepColumns);
         this.tileStore.setRootBounds(session.summary.rootBounds);
         this.tileStore.colOrigins = { ...session.colOrigins };
@@ -1595,13 +1604,13 @@ export class ViewerLayer implements DeepgraphPlot {
 
     private clearHoverState(emitNull: boolean): void {
         this.hoverSeq++;
-        if (this.hoverAbortController) {
-            this.hoverAbortController.abort();
-            this.hoverAbortController = null;
+        if (this.hCtrl) {
+            this.hCtrl.abort();
+            this.hCtrl = null;
         }
-        if (this.egoHoverAbortController) {
-            this.egoHoverAbortController.abort();
-            this.egoHoverAbortController = null;
+        if (this.egoHCtrl) {
+            this.egoHCtrl.abort();
+            this.egoHCtrl = null;
         }
         if (this.edgeOverlay.hoverEgoLayer.rawCount > 0) {
             this.edgeOverlay.clearHoverEgoEdges();
@@ -1622,11 +1631,11 @@ export class ViewerLayer implements DeepgraphPlot {
         }
     }
 
-    private abortActivePickControllers(): void {
-        for (const c of this.activePickAbortControllers) {
+    private abortPicks(): void {
+        for (const c of this.pickCtrls) {
             c.abort();
         }
-        this.activePickAbortControllers.clear();
+        this.pickCtrls.clear();
     }
 
     private isExpectedPickAbort(
@@ -1642,37 +1651,72 @@ export class ViewerLayer implements DeepgraphPlot {
     }
 
     private collectHoverDecodeColumns(): string[] {
-        const cols = new Set<string>();
+        const cols = new Set<string>(this.tileStore.getActiveColumns());
+        cols.delete('xy_u16');
         const add = (f: string | null | undefined) => {
             if (f && f !== 'x_u16' && f !== 'y_u16' && f !== 'xy_u16') cols.add(f);
         };
-        const cfg = this.tileStore.currentConfig;
-        add(cfg.x.field);
-        add(cfg.y.field);
-        add(cfg.color.field);
-        add(cfg.size.field);
-        add(this.tileStore.filterExtraField1);
-        add(this.tileStore.filterExtraField2);
-        if (this.tileStore.isTransitioning) {
-            add(this.tileStore.previousConfig.x.field);
-            add(this.tileStore.previousConfig.y.field);
-        }
-        if (this.tileStore.queuedAxes) {
-            add(this.tileStore.queuedAxes.x.field);
-            add(this.tileStore.queuedAxes.y.field);
-        }
         const filt = this.filterResources.currentFilter;
-        if (filt?.ranges) {
-            for (const k of Object.keys(filt.ranges)) add(k);
-        }
-        if (filt?.categories) {
-            for (const k of Object.keys(filt.categories)) add(k);
-        }
+        if (filt?.ranges) for (const k of Object.keys(filt.ranges)) add(k);
+        if (filt?.categories) for (const k of Object.keys(filt.categories)) add(k);
         add(this.labelOverlay.currentLabelField);
         return Array.from(cols);
     }
 
-    private async resolveWinnerToHitEvent(
+    private async finishResolvedHit(
+        rowId: number,
+        rowIdBigInt: bigint | undefined,
+        baseAttrs: Record<string, unknown>,
+        rawRowIdx: number,
+        tileZ: number,
+        tileX: number,
+        tileY: number,
+        xU16: number,
+        yU16: number,
+        spatialX: number,
+        spatialY: number,
+        cssX: number,
+        cssY: number,
+        expectedGen: number,
+        runResolver: boolean,
+        signal?: AbortSignal
+    ): Promise<{ hit: PointHitEvent; marker: Omit<HighlightMarkerSpec, 'kind'> } | null> {
+        const finalAttrs = await this.enrichHitAttributes(
+            rowId,
+            baseAttrs,
+            rowIdBigInt,
+            expectedGen,
+            runResolver,
+            signal
+        );
+        if (!finalAttrs) return null;
+        return {
+            hit: this.composeHitEvent(
+                rowId,
+                rowIdBigInt,
+                cssX,
+                cssY,
+                spatialX,
+                spatialY,
+                finalAttrs
+            ),
+            marker: {
+                rowId,
+                ...(rowIdBigInt !== undefined ? { rowIdBigInt } : {}),
+                rawRowIdx,
+                tileZ,
+                tileX,
+                tileY,
+                xU16,
+                yU16,
+                spatialX,
+                spatialY,
+                attributes: finalAttrs,
+            },
+        };
+    }
+
+    private async resWinHit(
         winner: GpuPickWinner,
         cssX: number,
         cssY: number,
@@ -1685,7 +1729,6 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!session || this.destroyed || expectedGen !== this.loadGeneration || signal?.aborted) {
             return null;
         }
-
         const decoded = await session.decodeTileRow(
             winner.z,
             winner.x,
@@ -1701,25 +1744,9 @@ export class ViewerLayer implements DeepgraphPlot {
                   }
                 : { mode: 'full' }
         );
-        if (
-            !decoded ||
-            this.destroyed ||
-            expectedGen !== this.loadGeneration ||
-            signal?.aborted
-        ) {
+        if (!decoded || this.destroyed || expectedGen !== this.loadGeneration || signal?.aborted) {
             return null;
         }
-
-        const finalAttrs = await this.enrichHitAttributes(
-            decoded.rowId,
-            decoded.attributes,
-            decoded.rowIdBigInt,
-            expectedGen,
-            runResolver,
-            signal
-        );
-        if (!finalAttrs) return null;
-
         const { spatialX, spatialY } = this.tileU16ToSpatial(
             winner.z,
             winner.x,
@@ -1727,34 +1754,27 @@ export class ViewerLayer implements DeepgraphPlot {
             decoded.xU16,
             decoded.yU16
         );
-        const hit = this.composeHitEvent(
+        return this.finishResolvedHit(
             decoded.rowId,
             decoded.rowIdBigInt,
-            cssX,
-            cssY,
+            decoded.attributes,
+            winner.rawRowIdx,
+            winner.z,
+            winner.x,
+            winner.y,
+            decoded.xU16,
+            decoded.yU16,
             spatialX,
             spatialY,
-            finalAttrs
+            cssX,
+            cssY,
+            expectedGen,
+            runResolver,
+            signal
         );
-        return {
-            hit,
-            marker: {
-                rowId: decoded.rowId,
-                ...(decoded.rowIdBigInt !== undefined ? { rowIdBigInt: decoded.rowIdBigInt } : {}),
-                rawRowIdx: winner.rawRowIdx,
-                tileZ: winner.z,
-                tileX: winner.x,
-                tileY: winner.y,
-                xU16: decoded.xU16,
-                yU16: decoded.yU16,
-                spatialX,
-                spatialY,
-                attributes: finalAttrs,
-            },
-        };
     }
 
-    private async resolveNeighborMarkerToHitEvent(
+    private async resNbHit(
         neighbor: HighlightMarkerSpec,
         cssX: number,
         cssY: number,
@@ -1765,43 +1785,62 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!this.session || this.destroyed || expectedGen !== this.loadGeneration || signal?.aborted) {
             return null;
         }
-        const finalAttrs = await this.enrichHitAttributes(
+        return this.finishResolvedHit(
             neighbor.rowId,
-            neighbor.attributes,
             neighbor.rowIdBigInt,
+            neighbor.attributes,
+            neighbor.rawRowIdx,
+            neighbor.tileZ,
+            neighbor.tileX,
+            neighbor.tileY,
+            neighbor.xU16,
+            neighbor.yU16,
+            neighbor.spatialX ?? 0,
+            neighbor.spatialY ?? 0,
+            cssX,
+            cssY,
             expectedGen,
             runResolver,
             signal
         );
-        if (!finalAttrs) return null;
+    }
 
-        const spatialX = neighbor.spatialX ?? 0;
-        const spatialY = neighbor.spatialY ?? 0;
-        const hit = this.composeHitEvent(
-            neighbor.rowId,
-            neighbor.rowIdBigInt,
+    private async pickCanvasTarget(
+        cssX: number,
+        cssY: number,
+        allowDimmedFocusHop = false
+    ): Promise<{
+        winner: GpuPickWinner | null;
+        nearNeighbor: { marker: HighlightMarkerSpec; distCssPx: number } | null;
+        useNeighborHit: boolean;
+    } | null> {
+        if (!this.session || this.destroyed) return null;
+        const { current: projCtx, previous: prevProjCtx } = this.buildProjectionContexts(
+            this.session
+        );
+        const winner = await this.pickingLayer.pick(
             cssX,
             cssY,
-            spatialX,
-            spatialY,
-            finalAttrs
+            this.rendererWrapper.camera,
+            this.tileStore,
+            4.5,
+            projCtx,
+            allowDimmedFocusHop
         );
-        return {
-            hit,
-            marker: {
-                rowId: neighbor.rowId,
-                ...(neighbor.rowIdBigInt !== undefined ? { rowIdBigInt: neighbor.rowIdBigInt } : {}),
-                rawRowIdx: neighbor.rawRowIdx,
-                tileZ: neighbor.tileZ,
-                tileX: neighbor.tileX,
-                tileY: neighbor.tileY,
-                xU16: neighbor.xU16,
-                yU16: neighbor.yU16,
-                spatialX,
-                spatialY,
-                attributes: finalAttrs,
-            },
-        };
+        if (this.destroyed || !this.session) return null;
+        const nearNeighbor = this.highlightOverlay.findNearestNeighborMarkerCss(
+            cssX,
+            cssY,
+            this.rendererWrapper.camera,
+            this.tileStore,
+            projCtx,
+            prevProjCtx,
+            (m) => this.isHighlightMarkerVisible(m),
+            7.0
+        );
+        const useNeighborHit =
+            nearNeighbor !== null && (!winner || nearNeighbor.distCssPx + 0.75 < winner.distCssPx);
+        return { winner, nearNeighbor, useNeighborHit };
     }
 
     private tileU16ToSpatial(
@@ -1902,55 +1941,21 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!this.session || this.destroyed) return null;
         const gen = this.loadGeneration;
         const controller = new AbortController();
-        this.activePickAbortControllers.add(controller);
+        this.pickCtrls.add(controller);
         try {
-            const { current: projCtx, previous: prevProjCtx } = this.buildProjectionContexts(
-                this.session
-            );
-            const winner = await this.pickingLayer.pick(
-                cssX,
-                cssY,
-                this.rendererWrapper.camera,
-                this.tileStore,
-                4.5,
-                projCtx
-            );
-            if (this.destroyed || gen !== this.loadGeneration || controller.signal.aborted) {
+            const picked = await this.pickCanvasTarget(cssX, cssY, false);
+            if (!picked || this.destroyed || gen !== this.loadGeneration || controller.signal.aborted) {
                 return null;
             }
-            const nearNeighbor = this.highlightOverlay.findNearestNeighborMarkerCss(
+            if (!picked.winner && !picked.useNeighborHit) return null;
+            const resolved = await this.resPickedHit(
+                picked,
                 cssX,
                 cssY,
-                this.rendererWrapper.camera,
-                this.tileStore,
-                projCtx,
-                prevProjCtx,
-                (m) => this.isHighlightMarkerVisible(m),
-                7.0
+                gen,
+                true,
+                controller.signal
             );
-            const useNeighborHit =
-                nearNeighbor !== null &&
-                (!winner || nearNeighbor.distCssPx + 0.75 < winner.distCssPx);
-            if (!winner && !useNeighborHit) {
-                return null;
-            }
-            const resolved = useNeighborHit
-                ? await this.resolveNeighborMarkerToHitEvent(
-                      nearNeighbor!.marker,
-                      cssX,
-                      cssY,
-                      gen,
-                      true,
-                      controller.signal
-                  )
-                : await this.resolveWinnerToHitEvent(
-                      winner!,
-                      cssX,
-                      cssY,
-                      gen,
-                      true,
-                      controller.signal
-                  );
             return resolved ? resolved.hit : null;
         } catch (err) {
             if (this.isExpectedPickAbort(err, gen, controller.signal)) {
@@ -1960,25 +1965,25 @@ export class ViewerLayer implements DeepgraphPlot {
             this.emit('error', errorObj);
             return null;
         } finally {
-            this.activePickAbortControllers.delete(controller);
+            this.pickCtrls.delete(controller);
         }
     }
 
     private async handleCanvasClick(cssX: number, cssY: number): Promise<void> {
         if (!this.session || this.destroyed) return;
-        if (this.clickAbortController) {
-            this.clickAbortController.abort();
-            this.clickAbortController = null;
+        if (this.cCtrl) {
+            this.cCtrl.abort();
+            this.cCtrl = null;
         }
         // Abort any in-flight hover decode/ego-preview so it cannot race after the click!
         this.hoverSeq++;
-        if (this.hoverAbortController) {
-            this.hoverAbortController.abort();
-            this.hoverAbortController = null;
+        if (this.hCtrl) {
+            this.hCtrl.abort();
+            this.hCtrl = null;
         }
-        if (this.egoHoverAbortController) {
-            this.egoHoverAbortController.abort();
-            this.egoHoverAbortController = null;
+        if (this.egoHCtrl) {
+            this.egoHCtrl.abort();
+            this.egoHCtrl = null;
         }
         this.activeHoverWinnerKey = null;
         const hadHoverEdges = this.edgeOverlay.hoverEgoLayer.rawCount > 0;
@@ -1989,36 +1994,13 @@ export class ViewerLayer implements DeepgraphPlot {
 
         const gen = this.loadGeneration;
         const controller = new AbortController();
-        this.clickAbortController = controller;
+        this.cCtrl = controller;
         try {
-            const { current: projCtx, previous: prevProjCtx } = this.buildProjectionContexts(
-                this.session
-            );
-            const allowDimmedFocusHop = this.hasActiveEgoIsolation;
-            const winner = await this.pickingLayer.pick(
-                cssX,
-                cssY,
-                this.rendererWrapper.camera,
-                this.tileStore,
-                4.5,
-                projCtx,
-                allowDimmedFocusHop
-            );
-            if (this.destroyed || gen !== this.loadGeneration || controller.signal.aborted) return;
-
-            const nearNeighbor = this.highlightOverlay.findNearestNeighborMarkerCss(
-                cssX,
-                cssY,
-                this.rendererWrapper.camera,
-                this.tileStore,
-                projCtx,
-                prevProjCtx,
-                (m) => this.isHighlightMarkerVisible(m),
-                7.0
-            );
-            const useNeighborHit =
-                nearNeighbor !== null &&
-                (!winner || nearNeighbor.distCssPx + 0.75 < winner.distCssPx);
+            const picked = await this.pickCanvasTarget(cssX, cssY, this.hasActiveEgoIsolation);
+            if (!picked || this.destroyed || gen !== this.loadGeneration || controller.signal.aborted) {
+                return;
+            }
+            const { winner, useNeighborHit } = picked;
 
             const drawn = this.getDrawnAxesState();
             if (!winner && !useNeighborHit) {
@@ -2027,30 +2009,11 @@ export class ViewerLayer implements DeepgraphPlot {
                     xField: drawn.xField,
                     yField: drawn.yField,
                 };
-                let clearedBrushOrLasso = false;
-                if (this.rendererWrapper.interactionMode === 'pan') {
-                    const prevFilter = this.filterResources.currentFilter;
-                    if (prevFilter && (prevFilter.rect || prevFilter.lasso)) {
-                        const next: DeepgraphFilter = { ...prevFilter };
-                        delete next.rect;
-                        delete next.lasso;
-                        this.filterResources.currentFilter = hasAnyFilterClause(next) ? next : null;
-                        clearedBrushOrLasso = true;
-                    }
-                }
-                this.highlightOverlay.selectedMarkers = [];
-                this.highlightOverlay.neighborMarkers = [];
-                if (this.egoClickAbortController) {
-                    this.egoClickAbortController.abort();
-                    this.egoClickAbortController = null;
-                }
-                this.edgeOverlay.clearEgoEdges();
-                this.labelOverlay.clearFocusedNeighborhood();
-                void this.clearEgoFocusIsolation();
+                const clearedBrushOrLasso =
+                    this.rendererWrapper.interactionMode === 'pan' && this.clearGeomFilter();
+                this.resetPinnedSelectionAndEgo(false);
                 this.renderLoop.markDirty();
-                if (clearedBrushOrLasso) {
-                    this.emit('brush', noneClause);
-                }
+                if (clearedBrushOrLasso) this.emit('brush', noneClause);
                 this.emit('click', null);
                 this.emit('select', {
                     points: [],
@@ -2060,23 +2023,14 @@ export class ViewerLayer implements DeepgraphPlot {
                 return;
             }
 
-            const resolved = useNeighborHit
-                ? await this.resolveNeighborMarkerToHitEvent(
-                      nearNeighbor!.marker,
-                      cssX,
-                      cssY,
-                      gen,
-                      true,
-                      controller.signal
-                  )
-                : await this.resolveWinnerToHitEvent(
-                      winner!,
-                      cssX,
-                      cssY,
-                      gen,
-                      true,
-                      controller.signal
-                  );
+            const resolved = await this.resPickedHit(
+                picked,
+                cssX,
+                cssY,
+                gen,
+                true,
+                controller.signal
+            );
             if (!resolved || this.destroyed || gen !== this.loadGeneration || controller.signal.aborted) {
                 return;
             }
@@ -2090,13 +2044,13 @@ export class ViewerLayer implements DeepgraphPlot {
             this.highlightOverlay.neighborMarkers = [];
             this.edgeOverlay.clearPinnedEgoEdges();
             this.labelOverlay.setFocusedNeighborhood(resolved.hit, []);
-            if (this.filterResources.hasUserSlotBitmask && !this.isRowIdFilterInFlight) {
+            if (this.filterResources.hasUserSlotBitmask && !this.filtBusy) {
                 const clickedId64 = parseOptionalRowId64(
                     resolved.hit.rowIdBigInt ?? resolved.hit.rowId
                 );
                 if (clickedId64 !== null) {
-                    this.probedMarkerRowIdAllowed.set(clickedId64, true);
-                    this.probedLabelRowIdAllowed.set(clickedId64, true);
+                    this.okMarkers.set(clickedId64, true);
+                    this.okLabels.set(clickedId64, true);
                 }
             }
             this.renderLoop.markDirty();
@@ -2117,15 +2071,15 @@ export class ViewerLayer implements DeepgraphPlot {
             const errorObj = err instanceof Error ? err : new Error(String(err));
             this.emit('error', errorObj);
         } finally {
-            if (this.clickAbortController === controller) {
-                this.clickAbortController = null;
+            if (this.cCtrl === controller) {
+                this.cCtrl = null;
             }
         }
     }
 
     private handleCanvasHover(cssX: number, cssY: number): void {
         if (!this.session || this.destroyed) return;
-        const shouldResolveHoverEdges = Boolean(this.resolveEdges && this.resolveEdgesOnHover);
+        const shouldResolveHoverEdges = Boolean(this.resolveEdges && this.edgesHover);
         const hasNeighborMarkers = this.highlightOverlay.neighborMarkers.length > 0;
         if (this.listeners.hover.size === 0 && !shouldResolveHoverEdges && !hasNeighborMarkers) {
             return;
@@ -2141,35 +2095,11 @@ export class ViewerLayer implements DeepgraphPlot {
 
         void (async () => {
             try {
-                if (!this.session || this.destroyed) return;
-                const { current: projCtx, previous: prevProjCtx } = this.buildProjectionContexts(
-                    this.session
-                );
-                const winner = await this.pickingLayer.pick(
-                    cssX,
-                    cssY,
-                    this.rendererWrapper.camera,
-                    this.tileStore,
-                    4.5,
-                    projCtx
-                );
-                if (this.destroyed || gen !== this.loadGeneration || seq !== this.hoverSeq) {
+                const picked = await this.pickCanvasTarget(cssX, cssY, false);
+                if (!picked || this.destroyed || gen !== this.loadGeneration || seq !== this.hoverSeq) {
                     return;
                 }
-
-                const nearNeighbor = this.highlightOverlay.findNearestNeighborMarkerCss(
-                    cssX,
-                    cssY,
-                    this.rendererWrapper.camera,
-                    this.tileStore,
-                    projCtx,
-                    prevProjCtx,
-                    (m) => this.isHighlightMarkerVisible(m),
-                    7.0
-                );
-                const useNeighborHit =
-                    nearNeighbor !== null &&
-                    (!winner || nearNeighbor.distCssPx + 0.75 < winner.distCssPx);
+                const { winner, nearNeighbor, useNeighborHit } = picked;
 
                 if (!winner && !useNeighborHit) {
                     this.clearHoverState(true);
@@ -2183,13 +2113,13 @@ export class ViewerLayer implements DeepgraphPlot {
                     return;
                 }
 
-                if (this.hoverAbortController) {
-                    this.hoverAbortController.abort();
-                    this.hoverAbortController = null;
+                if (this.hCtrl) {
+                    this.hCtrl.abort();
+                    this.hCtrl = null;
                 }
-                if (this.egoHoverAbortController) {
-                    this.egoHoverAbortController.abort();
-                    this.egoHoverAbortController = null;
+                if (this.egoHCtrl) {
+                    this.egoHCtrl.abort();
+                    this.egoHCtrl = null;
                 }
                 this.edgeOverlay.clearHoverEgoEdges();
 
@@ -2217,27 +2147,18 @@ export class ViewerLayer implements DeepgraphPlot {
                 this.renderLoop.markDirty();
 
                 const controller = new AbortController();
-                this.hoverAbortController = controller;
+                this.hCtrl = controller;
 
                 try {
-                    const resolved = useNeighborHit
-                        ? await this.resolveNeighborMarkerToHitEvent(
-                              nearNeighbor!.marker,
-                              cssX,
-                              cssY,
-                              gen,
-                              this.resolveRowAttributesOnHover,
-                              controller.signal
-                          )
-                        : await this.resolveWinnerToHitEvent(
-                              winner!,
-                              cssX,
-                              cssY,
-                              gen,
-                              this.resolveRowAttributesOnHover,
-                              controller.signal,
-                              'hover'
-                          );
+                    const resolved = await this.resPickedHit(
+                        picked,
+                        cssX,
+                        cssY,
+                        gen,
+                        this.resHover,
+                        controller.signal,
+                        'hover'
+                    );
                     if (
                         controller.signal.aborted ||
                         this.destroyed ||
@@ -2274,8 +2195,8 @@ export class ViewerLayer implements DeepgraphPlot {
                     const errorObj = err instanceof Error ? err : new Error(String(err));
                     this.emit('error', errorObj);
                 } finally {
-                    if (this.hoverAbortController === controller) {
-                        this.hoverAbortController = null;
+                    if (this.hCtrl === controller) {
+                        this.hCtrl = null;
                     }
                 }
             } catch {
@@ -2348,12 +2269,12 @@ export class ViewerLayer implements DeepgraphPlot {
         const seq = ++this.rowIdFilterSeq;
 
         if (ids === null) {
-            this.isRowIdFilterInFlight = false;
-            this.activeRowIdFilterSeq = seq;
-            this.userRowIdFilterHasAnyIds = false;
+            this.filtBusy = false;
+            this.actFiltSeq = seq;
+            this.uFiltNonEmpty = false;
             this.filterResources.clearUserSlotBitmasks();
-            this.probedMarkerRowIdAllowed.clear();
-            this.probedLabelRowIdAllowed.clear();
+            this.okMarkers.clear();
+            this.okLabels.clear();
             this.edgeOverlay.clearRowIdMasks(seq);
             if (this.session) {
                 await this.session.setRowIdFilter(null);
@@ -2365,20 +2286,20 @@ export class ViewerLayer implements DeepgraphPlot {
         }
 
         if (!this.session) {
-            this.isRowIdFilterInFlight = false;
-            this.activeRowIdFilterSeq = seq;
-            this.userRowIdFilterHasAnyIds = false;
-            this.probedMarkerRowIdAllowed.clear();
-            this.probedLabelRowIdAllowed.clear();
+            this.filtBusy = false;
+            this.actFiltSeq = seq;
+            this.uFiltNonEmpty = false;
+            this.okMarkers.clear();
+            this.okLabels.clear();
             this.edgeOverlay.setActiveRowIdFilterSeq(seq);
             this.filterResources.enableUserSlotBitmasks();
             this.renderLoop.markDirty();
             return;
         }
 
-        this.isRowIdFilterInFlight = true;
+        this.filtBusy = true;
         this.enableRowIdIndex = true;
-        const probeReq = this.buildCombinedProbeRequest(
+        const probeReq = this.mkProbeReq(
             ['static', 'pinnedEgo', 'hoverEgo'],
             true
         );
@@ -2393,11 +2314,11 @@ export class ViewerLayer implements DeepgraphPlot {
             } = await this.session.setRowIdFilter(ids, probeArg);
             if (this.destroyed || seq !== this.rowIdFilterSeq) return;
 
-            this.isRowIdFilterInFlight = false;
-            this.activeRowIdFilterSeq = seq;
-            this.userRowIdFilterHasAnyIds = inputRowCount > 0;
+            this.filtBusy = false;
+            this.actFiltSeq = seq;
+            this.uFiltNonEmpty = inputRowCount > 0;
             this.edgeOverlay.setActiveRowIdFilterSeq(seq);
-            this.applyCombinedProbeResponse(seq, probeReq, probeMatches, true);
+            this.onProbeRes(seq, probeReq, probeMatches, true);
 
             this.filterResources.enableUserSlotBitmasks();
             for (let slotIdx = 0; slotIdx < this.tileStore.maxSlots; slotIdx++) {
@@ -2418,12 +2339,7 @@ export class ViewerLayer implements DeepgraphPlot {
             // Re-probe any layer whose dataGen advanced concurrently while `setRowIdFilter` was awaiting
             const staleSlots: EdgeLayerSlotName[] = [];
             for (const slot of ['static', 'pinnedEgo', 'hoverEgo'] as const) {
-                const layer =
-                    slot === 'static'
-                        ? this.edgeOverlay.staticLayer
-                        : slot === 'pinnedEgo'
-                          ? this.edgeOverlay.pinnedEgoLayer
-                          : this.edgeOverlay.hoverEgoLayer;
+                const layer = this.getEdgeSlotLayer(slot);
                 if (layer.rawCount > 0 && layer.rowIdMaskSeq !== seq) {
                     staleSlots.push(slot);
                 }
@@ -2432,7 +2348,7 @@ export class ViewerLayer implements DeepgraphPlot {
             const checkMarker = (m: HighlightMarkerSpec | null) => {
                 if (!m || m.pendingDecode) return;
                 const id64 = parseOptionalRowId64(m.rowIdBigInt ?? m.rowId);
-                if (id64 !== null && !this.probedMarkerRowIdAllowed.has(id64)) {
+                if (id64 !== null && !this.okMarkers.has(id64)) {
                     hasUnprobedMarkers = true;
                 }
             };
@@ -2443,7 +2359,7 @@ export class ViewerLayer implements DeepgraphPlot {
             let hasUnprobedLabels = false;
             if (inputRowCount > 0) {
                 for (const lid of this.labelOverlay.collectProbedRowIds()) {
-                    if (!this.probedLabelRowIdAllowed.has(lid)) {
+                    if (!this.okLabels.has(lid)) {
                         hasUnprobedLabels = true;
                         break;
                     }
@@ -2451,7 +2367,7 @@ export class ViewerLayer implements DeepgraphPlot {
             }
 
             if (staleSlots.length > 0 || hasUnprobedMarkers || hasUnprobedLabels) {
-                this.scheduleActiveRowIdProbe(
+                this.schedProbe(
                     staleSlots,
                     hasUnprobedMarkers || hasUnprobedLabels || staleSlots.length > 0
                 );
@@ -2460,7 +2376,7 @@ export class ViewerLayer implements DeepgraphPlot {
             this.renderLoop.markDirty();
         } catch (err) {
             if (seq === this.rowIdFilterSeq) {
-                this.isRowIdFilterInFlight = false;
+                this.filtBusy = false;
             }
             if (!this.destroyed && seq === this.rowIdFilterSeq) {
                 throw err;
@@ -2470,37 +2386,18 @@ export class ViewerLayer implements DeepgraphPlot {
 
     public clearSelection(): void {
         if (this.destroyed) return;
-        if (this.clickAbortController) {
-            this.clickAbortController.abort();
-            this.clickAbortController = null;
+        if (this.egoHCtrl) {
+            this.egoHCtrl.abort();
+            this.egoHCtrl = null;
         }
-        if (this.egoHoverAbortController) {
-            this.egoHoverAbortController.abort();
-            this.egoHoverAbortController = null;
-        }
-        this.highlightOverlay.selectedMarkers = [];
-        this.highlightOverlay.neighborMarkers = [];
         if (
             this.activeHoverWinnerKey?.startsWith('nb:') ||
-            (this.listeners.hover.size === 0 && !(this.resolveEdges && this.resolveEdgesOnHover))
+            (this.listeners.hover.size === 0 && !(this.resolveEdges && this.edgesHover))
         ) {
             this.clearHoverState(false);
         }
-        if (this.egoClickAbortController) {
-            this.egoClickAbortController.abort();
-            this.egoClickAbortController = null;
-        }
-        this.edgeOverlay.clearEgoEdges();
-        this.labelOverlay.clearFocusedNeighborhood();
-        void this.clearEgoFocusIsolation();
-
-        const prev = this.filterResources.currentFilter;
-        if (prev && (prev.rect || prev.lasso)) {
-            const next: DeepgraphFilter = { ...prev };
-            delete next.rect;
-            delete next.lasso;
-            this.filterResources.currentFilter = hasAnyFilterClause(next) ? next : null;
-        }
+        this.resetPinnedSelectionAndEgo(true);
+        this.clearGeomFilter();
         this.renderLoop.markDirty();
     }
 
@@ -2555,9 +2452,9 @@ export class ViewerLayer implements DeepgraphPlot {
         if (
             this.edgeOverlay.staticLayer.rawCount > 0 &&
             this.filterResources.hasUserSlotBitmask &&
-            !this.isRowIdFilterInFlight
+            !this.filtBusy
         ) {
-            this.scheduleActiveRowIdProbe(['static'], false);
+            this.schedProbe(['static'], false);
         }
         this.renderLoop.markDirty();
     }
@@ -2586,14 +2483,14 @@ export class ViewerLayer implements DeepgraphPlot {
     ): void {
         if (this.destroyed) return;
         this.labelOverlay.setLabels(labels, style);
-        this.ensureUnprobedLabelsScheduled();
+        this.schedLblProbe();
         this.renderLoop.markDirty();
     }
 
     public setLabelStyle(style: LabelStyleOptions): void {
         if (this.destroyed) return;
         this.labelOverlay.setStyle(style);
-        this.ensureUnprobedLabelsScheduled();
+        this.schedLblProbe();
         this.renderLoop.markDirty();
     }
 
@@ -2638,72 +2535,53 @@ export class ViewerLayer implements DeepgraphPlot {
         if (nextMode === 'isolate') {
             this.enableRowIdIndex = true;
             this.session?.setRetainRowIds(true);
-            if (
-                this.highlightOverlay.selectedMarkers.length > 0 &&
-                (!this.hasActiveEgoIsolation || prevMode !== 'isolate')
-            ) {
-                const hitLike = this.buildHitFromSelectedMarker(
-                    this.highlightOverlay.selectedMarkers[0]
-                );
+        } else {
+            void this.clearEgoFocusIsolation();
+        }
+        const sel = this.highlightOverlay.selectedMarkers[0];
+        if (sel) {
+            const needIsolate =
+                nextMode === 'isolate' && (!this.hasActiveEgoIsolation || prevMode !== 'isolate');
+            const leaveIsolate = nextMode !== 'isolate' && prevMode === 'isolate';
+            if (needIsolate || leaveIsolate) {
+                const hitLike = this.buildHitFromSelectedMarker(sel);
                 if (this.resolveEdges) {
                     this.triggerEgoEdgeResolution(hitLike, 'click');
-                } else {
+                } else if (needIsolate) {
                     const existingPinned = this.edgeOverlay.pinnedEgoLayer.specs;
                     const egoSpecs =
                         existingPinned.length > 0
                             ? existingPinned
                             : this.edgeOverlay.extractStaticIncidentEdges(hitLike);
-                    if (existingPinned.length === 0) {
-                        this.edgeOverlay.setPinnedEgoEdges(egoSpecs);
-                    }
-                    this.highlightOverlay.neighborMarkers = this.extractNeighborMarkersFromEdges(
-                        hitLike,
-                        egoSpecs
-                    );
-                    this.labelOverlay.setFocusedNeighborhood(hitLike, egoSpecs);
-                    if (this.filterResources.hasUserSlotBitmask && !this.isRowIdFilterInFlight) {
-                        this.scheduleActiveRowIdProbe(['pinnedEgo'], true);
-                    }
-                    const egoIds = this.collectEgoFocusRowIds(hitLike, egoSpecs);
-                    void this.applyEgoFocusIsolation(egoIds);
-                }
-            }
-        } else {
-            void this.clearEgoFocusIsolation();
-            if (prevMode === 'isolate' && this.highlightOverlay.selectedMarkers.length > 0) {
-                const hitLike = this.buildHitFromSelectedMarker(
-                    this.highlightOverlay.selectedMarkers[0]
-                );
-                if (this.resolveEdges) {
-                    this.triggerEgoEdgeResolution(hitLike, 'click');
+                    this.applyPinnedEgoNeighborhood(hitLike, egoSpecs, existingPinned.length === 0);
                 } else {
-                    if (this.egoClickAbortController) {
-                        this.egoClickAbortController.abort();
-                        this.egoClickAbortController = null;
+                    if (this.egoCCtrl) {
+                        this.egoCCtrl.abort();
+                        this.egoCCtrl = null;
                     }
                     this.edgeOverlay.clearPinnedEgoEdges();
                     this.highlightOverlay.neighborMarkers = [];
-                    const staticIncident = this.edgeOverlay.extractStaticIncidentEdges(hitLike);
-                    this.labelOverlay.setFocusedNeighborhood(hitLike, staticIncident);
-                    this.ensureUnprobedLabelsScheduled();
+                    this.labelOverlay.setFocusedNeighborhood(
+                        hitLike,
+                        this.edgeOverlay.extractStaticIncidentEdges(hitLike)
+                    );
+                    this.schedLblProbe();
                 }
             }
         }
         this.renderLoop.markDirty();
     }
 
-    public setEncoding(encoding: DeepgraphEncoding): void {
-        if (!this.session || this.destroyed) return;
-        const prevSpatialX = this.viewState.isSpatialX;
-        const prevSpatialY = this.viewState.isSpatialY;
-        const prevFlip = this.viewState.effectiveFlipY;
-        this.viewState.applyEncoding(
-            encoding,
-            this.session.summary.stats,
-            this.tileStore.categoricalDictionaries
-        );
+    private commitViewStateChange(
+        prevSpatialX: boolean,
+        prevSpatialY: boolean,
+        prevFlip: boolean,
+        forceCache = false
+    ): void {
+        if (!this.session) return;
         this.syncCameraBaseZoom();
         if (
+            forceCache ||
             this.viewState.isSpatialX !== prevSpatialX ||
             this.viewState.isSpatialY !== prevSpatialY ||
             this.viewState.effectiveFlipY !== prevFlip
@@ -2713,6 +2591,17 @@ export class ViewerLayer implements DeepgraphPlot {
         this.viewState.syncToTileStore(this.tileStore, this.session, true);
         this.syncFilterExtraColumns();
         this.renderLoop.markDirty();
+    }
+
+    public setEncoding(encoding: DeepgraphEncoding): void {
+        if (!this.session || this.destroyed) return;
+        const { isSpatialX, isSpatialY, effectiveFlipY } = this.viewState;
+        this.viewState.applyEncoding(
+            encoding,
+            this.session.summary.stats,
+            this.tileStore.categoricalDictionaries
+        );
+        this.commitViewStateChange(isSpatialX, isSpatialY, effectiveFlipY);
     }
 
     public getEncoding(): DeepgraphEncoding {
@@ -2721,26 +2610,19 @@ export class ViewerLayer implements DeepgraphPlot {
 
     public setViewOptions(patch: ViewOptionsPatch): void {
         if (this.destroyed) return;
-        const prevSpatialX = this.viewState.isSpatialX;
-        const prevSpatialY = this.viewState.isSpatialY;
-        const prevFlip = this.viewState.effectiveFlipY;
+        const { isSpatialX, isSpatialY, effectiveFlipY } = this.viewState;
         this.viewState.patch(patch);
         if (!this.session) return;
-        if (
-            patch.detailOffset !== undefined ||
-            this.viewState.isSpatialX !== prevSpatialX ||
-            this.viewState.isSpatialY !== prevSpatialY ||
-            this.viewState.effectiveFlipY !== prevFlip
-        ) {
-            this.session.cacheChanged = true;
-        }
         if (patch.detailOffset !== undefined && Object.keys(patch).length === 1) {
+            this.session.cacheChanged = true;
             return;
         }
-        this.syncCameraBaseZoom();
-        this.viewState.syncToTileStore(this.tileStore, this.session, true);
-        this.syncFilterExtraColumns();
-        this.renderLoop.markDirty();
+        this.commitViewStateChange(
+            isSpatialX,
+            isSpatialY,
+            effectiveFlipY,
+            patch.detailOffset !== undefined
+        );
     }
 
     public getViewState(): ViewStateSnapshot {
@@ -2753,6 +2635,14 @@ export class ViewerLayer implements DeepgraphPlot {
 
     public getCategories(field: string): string[] | undefined {
         return this.tileStore.categoricalDictionaries?.[field];
+    }
+
+    public getCategoryCounts(field: string): Promise<CategoryCountsSummary | null> {
+        if (!this.session || this.destroyed) return Promise.resolve(null);
+        return this.session.getCategoryCounts(
+            field,
+            this.tileStore.categoricalDictionaries?.[field]
+        );
     }
 
     public getCategoryColorHex(index: number): number {
@@ -2771,13 +2661,11 @@ export class ViewerLayer implements DeepgraphPlot {
             return { x: cam.position.x, y: cam.position.y, zoom: cam.zoom };
         }
         const m = this.viewState.resolveAxisMapping(this.session);
-        const xSpanWorld = m.xRange[1] - m.xRange[0];
-        const ySpanWorld = m.yRange[1] - m.yRange[0];
-        const tx = Math.abs(xSpanWorld) < 1e-12 ? 0.5 : (cam.position.x - m.xRange[0]) / xSpanWorld;
-        const ty = Math.abs(ySpanWorld) < 1e-12 ? 0.5 : (cam.position.y - m.yRange[0]) / ySpanWorld;
-        const dataX = m.dataXSpan[0] + tx * (m.dataXSpan[1] - m.dataXSpan[0]);
-        const dataY = m.dataYSpan[0] + ty * (m.dataYSpan[1] - m.dataYSpan[0]);
-        return { x: dataX, y: dataY, zoom: cam.zoom };
+        return {
+            x: remapSpan(cam.position.x, m.xRange, m.dataXSpan),
+            y: remapSpan(cam.position.y, m.yRange, m.dataYSpan),
+            zoom: cam.zoom,
+        };
     }
 
     private computeFitZoom(): number {
@@ -2807,27 +2695,12 @@ export class ViewerLayer implements DeepgraphPlot {
         const cam = this.rendererWrapper.camera;
         this.syncCameraBaseZoom();
 
-        if (this.session) {
-            const m = this.viewState.resolveAxisMapping(this.session);
-            if (viewport.x !== undefined && Number.isFinite(viewport.x)) {
-                const dSpanX = m.dataXSpan[1] - m.dataXSpan[0];
-                const tx = Math.abs(dSpanX) < 1e-12 ? 0.5 : (viewport.x - m.dataXSpan[0]) / dSpanX;
-                const wx = m.xRange[0] + tx * (m.xRange[1] - m.xRange[0]);
-                cam.position.x = wx;
-            }
-            if (viewport.y !== undefined && Number.isFinite(viewport.y)) {
-                const dSpanY = m.dataYSpan[1] - m.dataYSpan[0];
-                const ty = Math.abs(dSpanY) < 1e-12 ? 0.5 : (viewport.y - m.dataYSpan[0]) / dSpanY;
-                const wy = m.yRange[0] + ty * (m.yRange[1] - m.yRange[0]);
-                cam.position.y = wy;
-            }
-        } else {
-            if (viewport.x !== undefined && Number.isFinite(viewport.x)) {
-                cam.position.x = viewport.x;
-            }
-            if (viewport.y !== undefined && Number.isFinite(viewport.y)) {
-                cam.position.y = viewport.y;
-            }
+        const m = this.session ? this.viewState.resolveAxisMapping(this.session) : null;
+        if (viewport.x !== undefined && Number.isFinite(viewport.x)) {
+            cam.position.x = m ? remapSpan(viewport.x, m.dataXSpan, m.xRange) : viewport.x;
+        }
+        if (viewport.y !== undefined && Number.isFinite(viewport.y)) {
+            cam.position.y = m ? remapSpan(viewport.y, m.dataYSpan, m.yRange) : viewport.y;
         }
 
         if (viewport.zoom !== undefined && Number.isFinite(viewport.zoom) && viewport.zoom > 0) {
@@ -2873,7 +2746,7 @@ export class ViewerLayer implements DeepgraphPlot {
         handler: (payload: DeepgraphEventMap[K]) => void
     ): void {
         this.listeners[event].delete(handler);
-        const shouldResolveHoverEdges = Boolean(this.resolveEdges && this.resolveEdgesOnHover);
+        const shouldResolveHoverEdges = Boolean(this.resolveEdges && this.edgesHover);
         if (event === 'hover' && this.listeners.hover.size === 0 && !shouldResolveHoverEdges) {
             this.clearHoverState(false);
         }
@@ -2907,11 +2780,7 @@ export class ViewerLayer implements DeepgraphPlot {
             getLibraryGpuBytes: () =>
                 this.tileStore.getLiveTileGpuBytes() +
                 this.computeRasterizer.getLiveGpuBytes() +
-                this.filterResources.getLiveGpuBytes() +
-                this.pickingLayer.getLiveGpuBytes() +
-                this.edgeOverlay.getLiveGpuBytes() +
-                this.selectionOverlay.getLiveGpuBytes() +
-                this.highlightOverlay.getLiveGpuBytes(),
+                this.extraGpuBytes(),
             getCpuMemoryStats: () => {
                 const base = this.session?.getCpuMemoryStats();
                 if (!base) return null;
@@ -2938,21 +2807,14 @@ export class ViewerLayer implements DeepgraphPlot {
         this.destroyed = true;
         this.loadGeneration++;
         this.rowIdFilterSeq++;
-        this.isRowIdFilterInFlight = false;
-        if (this.activeLoadController) {
-            this.activeLoadController.abort();
-            this.activeLoadController = null;
+        this.filtBusy = false;
+        if (this.ldCtrl) {
+            this.ldCtrl.abort();
+            this.ldCtrl = null;
         }
-        if (this.clickAbortController) {
-            this.clickAbortController.abort();
-            this.clickAbortController = null;
-        }
-        if (this.egoClickAbortController) {
-            this.egoClickAbortController.abort();
-            this.egoClickAbortController = null;
-        }
+        this.cancelClickAndEgo();
         this.clearHoverState(false);
-        this.abortActivePickControllers();
+        this.abortPicks();
         this.renderLoop.stop();
         if (this.device && this.boundUncapturedError) {
             this.device.removeEventListener('uncapturederror', this.boundUncapturedError);
@@ -2970,9 +2832,9 @@ export class ViewerLayer implements DeepgraphPlot {
         this.selectionOverlay.dispose();
         this.highlightOverlay.dispose();
         this.labelOverlay.dispose();
-        this.probedMarkerRowIdAllowed.clear();
-        this.probedLabelRowIdAllowed.clear();
-        this.userRowIdFilterHasAnyIds = false;
+        this.okMarkers.clear();
+        this.okLabels.clear();
+        this.uFiltNonEmpty = false;
         for (const set of Object.values(this.listeners)) {
             set.clear();
         }

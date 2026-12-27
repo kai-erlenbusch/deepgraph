@@ -3,6 +3,7 @@ import type { BoundingBox, DecodedTileRow, TileData } from '../PMTilesClient.ts'
 import type { AnyColorScaleName } from '../core/TileGpuStore.ts';
 import type { ValidatedV02Catalog } from '../workerCodec.ts';
 import type {
+    CategoryCountsSummary,
     DatasetMetadataSummary,
     DeepgraphPreset,
     DeepgraphPresetInput,
@@ -211,31 +212,20 @@ export class DatasetSession {
             tileClient.setCategoryColumns(categories);
             tileClient.setColOrigins(sd.colOrigins);
 
+            const { embeddedView, colOrigins, keepColumns, ...summaryBase } = sd;
             const summary: DatasetMetadataSummary = {
-                format: sd.format,
-                version: sd.version,
-                tiling: sd.tiling,
+                ...summaryBase,
                 isLegacyV00,
-                archiveMaxZoom: sd.archiveMaxZoom,
-                totalRows: sd.totalRows,
-                droppedRows: sd.droppedRows,
-                droppedColumns: sd.droppedColumns,
-                rootBounds: sd.rootBounds,
-                dataBounds: sd.dataBounds,
-                schemaFields: sd.schemaFields,
-                presetName: sd.presetName,
-                stats: sd.stats,
                 categories,
-                pyramidSummary: sd.pyramidSummary,
                 rawMetadata: rawMeta,
             };
 
             return new DatasetSession(
                 tileClient,
                 summary,
-                sd.embeddedView,
-                sd.colOrigins,
-                sd.keepColumns,
+                embeddedView,
+                colOrigins,
+                keepColumns,
                 preset,
                 v02Catalog
             );
@@ -374,6 +364,28 @@ export class DatasetSession {
 
     public enforceCacheLimits(): number {
         return this.tileClient.enforceCacheLimits();
+    }
+
+    public get hasInflightColumnAppends(): boolean {
+        return this.tileClient.hasInflightColumnAppends;
+    }
+
+    public dropEvictedTileColumn(tileKey: string, colName: string): void {
+        this.tileClient.dropEvictedTileColumn(tileKey, colName);
+    }
+
+    public getCategoryCounts(
+        field: string,
+        fallbackCategories?: ReadonlyArray<string>
+    ): Promise<CategoryCountsSummary | null> {
+        const cats = this.summary.categories[field] ?? fallbackCategories;
+        if (!cats || cats.length === 0) return Promise.resolve(null);
+        const st = this.summary.stats[field];
+        const totalCounts =
+            st && st.type === 'categorical' && Array.isArray(st.counts) ? [...st.counts] : null;
+        const totalNullCount =
+            st && typeof st.null_count === 'number' ? st.null_count : null;
+        return this.tileClient.queryCategoryCounts(field, cats, totalCounts, totalNullCount);
     }
 
     public getFetchTelemetry(): {

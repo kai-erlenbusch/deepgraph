@@ -136,7 +136,7 @@ jobs:
           python -m pip install python/dist/pydeepgraph-*.whl
           python -c "import tomllib, pathlib, pydeepgraph; exp = tomllib.loads(pathlib.Path('python/pyproject.toml').read_text())['project']['version']; assert pydeepgraph.__version__ == exp, f'{pydeepgraph.__version__} != {exp}'"
           python -m pytest python/tests -v -W error::UserWarning -W "error::DeprecationWarning:pydeepgraph.*"
-          python -m marimo check python/examples/marimo_lmsys_mosaic.py python/examples/marimo_gaia_1_35b.py
+          python -m marimo check python/examples/marimo_lmsys_mosaic.py python/examples/marimo_research_network.py python/examples/marimo_gaia_1_35b.py
 
       - name: Upload verified Python distributions
         uses: actions/upload-artifact@v4

@@ -14,11 +14,24 @@ import {
     planCoalescedRanges,
 } from '../../src/PMTilesClient.ts';
 import {
+    aggregateGroupsForLoadedTiles,
+    compileSlotBitmaskSlices,
+    compileTileCategoryBitsets,
     decodeRowFromTables,
     extractTileColumnsFromTables,
+    extractTileRowIndexFromTables,
     inspectArchiveMetadata,
+    mergeSpatialSelectionChunksInWorker,
+    parseGroupsLaneTable,
     parseLaneTablesFromPayloads,
+    parseRowIdIterableInWorker,
+    parseTileTablesFromPayloads,
+    queryTileSpatialSelection,
+    safeZstdDecompress,
+    testProbeRowIdsInFilter,
+    type DecodedGroupsTable,
     type WorkerLaneConfig,
+    type WorkerTileRowIndex,
 } from '../../src/workerCodec.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -34,13 +47,43 @@ function installInProcessCodecWorker(): () => void {
 
     (globalThis as any).Worker = class InProcessCodecWorker {
         public onmessage: ((e: { data: any }) => void) | null = null;
+        private schemaBuf: Uint8Array | null = null;
+        private isLegacyV00 = false;
         private laneConfigs: WorkerLaneConfig[] = [];
+        private catDicts: Record<string, string[]> = {};
+        private retainRowIds = false;
         private cachedRow: { key: string; tables: any[] } | null = null;
+        private cachedGroups = new Map<number, DecodedGroupsTable>();
+        private cachedRowIdx = new Map<string, WorkerTileRowIndex>();
+        private hasRowFilt = false;
+        private filtU32: Uint32Array | null = null;
+        private filtU64: BigUint64Array | null = null;
+
+        private parseTables(buffers: any[], laneIndices?: number[]) {
+            if (Array.isArray(laneIndices) && this.laneConfigs.length > 0) {
+                return parseLaneTablesFromPayloads(buffers, laneIndices, this.laneConfigs, zstdDec);
+            }
+            return parseTileTablesFromPayloads(buffers, this.schemaBuf, (raw) =>
+                safeZstdDecompress(raw, zstdDec)
+            );
+        }
 
         postMessage(data: any) {
             queueMicrotask(() => {
                 if (!data || !this.onmessage) return;
+                if (data.action === 'init_schema') {
+                    this.schemaBuf = data.schemaBuffer ? new Uint8Array(data.schemaBuffer) : null;
+                    this.isLegacyV00 = Boolean(data.isLegacyV00);
+                    this.laneConfigs = [];
+                    this.catDicts = {};
+                    this.cachedRow = null;
+                    this.cachedGroups.clear();
+                    this.cachedRowIdx.clear();
+                    return;
+                }
                 if (data.action === 'init_lanes') {
+                    this.schemaBuf = null;
+                    this.isLegacyV00 = false;
                     this.laneConfigs = (data.lanes || []).map((l: any, idx: number) => ({
                         index: idx,
                         name: l.name,
@@ -55,14 +98,32 @@ function installInProcessCodecWorker(): () => void {
                         packing: l.packing,
                         requireChecksum: l.requireChecksum !== false,
                     }));
+                    this.catDicts = {};
                     this.cachedRow = null;
+                    this.cachedGroups.clear();
+                    this.cachedRowIdx.clear();
                     return;
                 }
-                if (data.action === 'init_schema' || data.action === 'set_category_columns' || data.action === 'set_retain_row_ids' || data.action === 'drop_tile') {
+                if (data.action === 'set_category_columns') {
+                    this.catDicts = data.categoryDicts ? { ...data.categoryDicts } : {};
+                    return;
+                }
+                if (data.action === 'set_retain_row_ids') {
+                    this.retainRowIds = Boolean(data.enabled);
+                    return;
+                }
+                if (data.action === 'drop_tile') {
+                    this.cachedRowIdx.delete(data.key);
                     return;
                 }
                 if (data.action === 'clear_row_cache') {
                     this.cachedRow = null;
+                    if (data.clearRowIds) {
+                        this.cachedRowIdx.clear();
+                        this.hasRowFilt = false;
+                        this.filtU32 = null;
+                        this.filtU64 = null;
+                    }
                     return;
                 }
                 if (data.action === 'inspect_archive_metadata') {
@@ -92,6 +153,191 @@ function installInProcessCodecWorker(): () => void {
                     }
                     return;
                 }
+                if (data.action === 'index_tile_rowids') {
+                    try {
+                        let idxEntry = this.cachedRowIdx.get(data.key) ?? null;
+                        if (!idxEntry && Array.isArray(data.buffers)) {
+                            const tables = this.parseTables(data.buffers, data.laneIndices);
+                            idxEntry = extractTileRowIndexFromTables(
+                                tables,
+                                this.catDicts,
+                                this.isLegacyV00
+                            );
+                            if (idxEntry && (this.retainRowIds || this.hasRowFilt)) {
+                                this.cachedRowIdx.set(data.key, idxEntry);
+                            }
+                        }
+                        const slices =
+                            idxEntry && this.hasRowFilt
+                                ? compileSlotBitmaskSlices(idxEntry, this.filtU32, this.filtU64)
+                                : [];
+                        const catBitsets =
+                            idxEntry && this.hasRowFilt
+                                ? compileTileCategoryBitsets(idxEntry, slices)
+                                : undefined;
+                        this.onmessage({
+                            data: {
+                                id: data.id,
+                                action: 'index_tile_rowids',
+                                key: data.key,
+                                slices,
+                                catBitsets,
+                                egoSlices: [],
+                                rowIndexBytes: idxEntry?.byteLength ?? 0,
+                            },
+                        });
+                    } catch (e: any) {
+                        this.onmessage({
+                            data: { id: data.id, action: 'index_tile_rowids', error: e.message },
+                        });
+                    }
+                    return;
+                }
+                if (data.action === 'set_rowid_filter') {
+                    try {
+                        this.hasRowFilt = Boolean(data.hasFilter);
+                        let parsedCount = 0;
+                        let parsedBytes = 0;
+                        let u32Buf = data.u32Buffer instanceof ArrayBuffer ? data.u32Buffer : null;
+                        let u64Buf = data.u64Buffer instanceof ArrayBuffer ? data.u64Buffer : null;
+                        if (this.hasRowFilt && Array.isArray(data.rawItems)) {
+                            const parsed = parseRowIdIterableInWorker(data.rawItems);
+                            if (parsed.rawU32) u32Buf = parsed.rawU32.buffer as ArrayBuffer;
+                            else if (parsed.rawU64) u64Buf = parsed.rawU64.buffer as ArrayBuffer;
+                        }
+                        if (this.hasRowFilt && u32Buf) {
+                            this.filtU32 = new Uint32Array(u32Buf).sort();
+                            parsedCount = this.filtU32.length;
+                            parsedBytes = this.filtU32.byteLength;
+                        } else this.filtU32 = null;
+                        if (this.hasRowFilt && u64Buf) {
+                            this.filtU64 = new BigUint64Array(u64Buf).sort();
+                            parsedCount = this.filtU64.length;
+                            parsedBytes = this.filtU64.byteLength;
+                        } else this.filtU64 = null;
+
+                        let probeMaskBuffer: ArrayBuffer | null = null;
+                        if (this.hasRowFilt && data.probeRowIdsBuffer instanceof ArrayBuffer) {
+                            probeMaskBuffer = testProbeRowIdsInFilter(
+                                new BigUint64Array(data.probeRowIdsBuffer),
+                                this.filtU32,
+                                this.filtU64
+                            ).buffer as ArrayBuffer;
+                        }
+                        const masks: any[] = [];
+                        if (this.hasRowFilt) {
+                            for (const [k, idxEntry] of this.cachedRowIdx.entries()) {
+                                const slices = compileSlotBitmaskSlices(
+                                    idxEntry,
+                                    this.filtU32,
+                                    this.filtU64
+                                );
+                                const catBitsets = compileTileCategoryBitsets(idxEntry, slices);
+                                masks.push({ key: k, slices, ...(catBitsets ? { catBitsets } : {}) });
+                            }
+                        }
+                        this.onmessage({
+                            data: {
+                                id: data.id,
+                                action: 'set_rowid_filter',
+                                masks,
+                                probeMaskBuffer,
+                                hasEffectiveMask: this.hasRowFilt,
+                                hasAnyActiveFilter: this.hasRowFilt,
+                                parsedCount,
+                                parsedBytes,
+                            },
+                        });
+                    } catch (e: any) {
+                        this.onmessage({
+                            data: { id: data.id, action: 'set_rowid_filter', error: e.message },
+                        });
+                    }
+                    return;
+                }
+                if (data.action === 'query_loaded_selection') {
+                    try {
+                        const chunks: BigUint64Array[] = [];
+                        let totalMatched = 0;
+                        for (const [k, idxEntry] of this.cachedRowIdx.entries()) {
+                            if (Array.isArray(data.visibleKeys) && !data.visibleKeys.includes(k)) {
+                                continue;
+                            }
+                            const m = queryTileSpatialSelection(
+                                k,
+                                idxEntry,
+                                data.spec,
+                                this.hasRowFilt,
+                                this.filtU32,
+                                this.filtU64
+                            );
+                            if (m.length > 0) {
+                                totalMatched += m.length;
+                                chunks.push(m);
+                            }
+                        }
+                        const combined = new BigUint64Array(totalMatched);
+                        let off = 0;
+                        for (const c of chunks) {
+                            combined.set(c, off);
+                            off += c.length;
+                        }
+                        this.onmessage({
+                            data: {
+                                id: data.id,
+                                action: 'query_loaded_selection',
+                                idsBuffer: combined.buffer,
+                                totalMatched,
+                            },
+                        });
+                    } catch (e: any) {
+                        this.onmessage({
+                            data: { id: data.id, action: 'query_loaded_selection', error: e.message },
+                        });
+                    }
+                    return;
+                }
+                if (data.action === 'merge_selection_chunks') {
+                    const merged = mergeSpatialSelectionChunksInWorker(data.results || [], data.cap);
+                    this.onmessage({
+                        data: { id: data.id, action: 'merge_selection_chunks', ...merged },
+                    });
+                    return;
+                }
+                if (data.action === 'query_group_counts') {
+                    try {
+                        const laneIndex = Number(data.laneIndex);
+                        let gTable = this.cachedGroups.get(laneIndex);
+                        if (!gTable) {
+                            if (!data.buffer) {
+                                this.onmessage({
+                                    data: { id: data.id, action: 'query_group_counts', cacheMiss: true },
+                                });
+                                return;
+                            }
+                            gTable = parseGroupsLaneTable(
+                                data.buffer,
+                                laneIndex,
+                                this.laneConfigs,
+                                zstdDec
+                            );
+                            this.cachedGroups.set(laneIndex, gTable);
+                        }
+                        const summary = aggregateGroupsForLoadedTiles(
+                            gTable,
+                            Number(data.numCategories ?? 0),
+                            data.loadedTiles || []
+                        );
+                        this.onmessage({
+                            data: { id: data.id, action: 'query_group_counts', ...summary },
+                        });
+                    } catch (e: any) {
+                        this.onmessage({
+                            data: { id: data.id, action: 'query_group_counts', error: e.message },
+                        });
+                    }
+                    return;
+                }
                 if (data.action === 'decode_row') {
                     try {
                         let tables: any[];
@@ -101,12 +347,7 @@ function installInProcessCodecWorker(): () => void {
                             this.onmessage({ data: { id: data.id, action: 'decode_row', cacheMiss: true } });
                             return;
                         } else {
-                            tables = parseLaneTablesFromPayloads(
-                                data.buffers,
-                                data.laneIndices,
-                                this.laneConfigs,
-                                zstdDec
-                            );
+                            tables = this.parseTables(data.buffers, data.laneIndices);
                             if (data.key && tables.length > 0) {
                                 this.cachedRow = { key: data.key, tables };
                             }
@@ -130,26 +371,71 @@ function installInProcessCodecWorker(): () => void {
                     }
                     return;
                 }
-                if (data.action === 'decode') {
+                if (data.action === 'decode_append') {
                     try {
-                        const tables = parseLaneTablesFromPayloads(
-                            data.buffers,
-                            data.laneIndices,
-                            this.laneConfigs,
-                            zstdDec
-                        );
+                        const tables = this.parseTables(data.buffers, data.laneIndices);
                         const ext = extractTileColumnsFromTables(
                             tables,
                             data.requestedColumns,
                             data.pooledColumns,
-                            data.colOrigins
+                            data.colOrigins,
+                            this.catDicts,
+                            false
                         );
+                        this.onmessage({
+                            data: {
+                                action: 'decode_append',
+                                reqId: data.reqId,
+                                key: data.key,
+                                columns: ext.columns,
+                                numRows: ext.numRows,
+                                dictionaries: ext.dictionaries,
+                                decodeMs: 0.1,
+                                wasWarm: true,
+                            },
+                        });
+                    } catch (e: any) {
+                        this.onmessage({
+                            data: {
+                                action: 'decode_append',
+                                reqId: data.reqId,
+                                key: data.key,
+                                error: e.message,
+                            },
+                        });
+                    }
+                    return;
+                }
+                if (data.action === 'decode') {
+                    try {
+                        const tables = this.parseTables(data.buffers, data.laneIndices);
+                        const ext = extractTileColumnsFromTables(
+                            tables,
+                            data.requestedColumns,
+                            data.pooledColumns,
+                            data.colOrigins,
+                            this.catDicts
+                        );
+                        let rowIndexBytes = 0;
+                        if (this.retainRowIds || this.hasRowFilt || data.retainRowIds) {
+                            const idxEntry = extractTileRowIndexFromTables(
+                                tables,
+                                this.catDicts,
+                                this.isLegacyV00
+                            );
+                            if (idxEntry) {
+                                this.cachedRowIdx.set(data.key, idxEntry);
+                                rowIndexBytes = idxEntry.byteLength;
+                            }
+                        }
                         this.onmessage({
                             data: {
                                 reqId: data.reqId,
                                 key: data.key,
                                 columns: ext.columns,
                                 numRows: ext.numRows,
+                                dictionaries: ext.dictionaries,
+                                rowIndexBytes,
                                 decodeMs: 0.1,
                                 wasWarm: true,
                             },
@@ -660,6 +946,245 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
             }
         } finally {
             console.warn = origWarn;
+            restoreWorker();
+        }
+    });
+
+    it('appends missing column lanes blink-free (0 onTileUnloaded, 0 place re-downloads, Z<=2 before Z>=3), lazily indexes row_id on setRowIdFilter, and decodes getCategoryCounts groups lane on real_builder_v02', async () => {
+        const restoreWorker = installInProcessCodecWorker();
+        try {
+            const { DatasetSession } = await import('../../src/lib/DatasetSession.ts');
+            const v02Bytes = fs.readFileSync(
+                path.resolve(__dirname, '..', 'fixtures', 'real_builder_v02.arrowtiles')
+            );
+            const v02Ab = v02Bytes.buffer.slice(
+                v02Bytes.byteOffset,
+                v02Bytes.byteOffset + v02Bytes.byteLength
+            ) as ArrayBuffer;
+
+            // Map every physical byte span in real_builder_v02.arrowtiles to (lane, zTier)
+            const probeDecomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                const code = comp as number;
+                if (comp === Compression.None || code === 1) return ab;
+                if (comp === Compression.Gzip || code === 2) {
+                    return decompressSync(new Uint8Array(ab)).slice().buffer as ArrayBuffer;
+                }
+                const out = zlibAny.zstdDecompressSync(new Uint8Array(ab));
+                return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+            };
+            const probeSrc = {
+                getKey: () => 'probe_commit13_v02',
+                getBytes: async (o: number, l: number) => ({ data: v02Ab.slice(o, o + l) }),
+            };
+            const probeCache = new SharedPromiseCache(128, true, probeDecomp);
+            const probePm = new PMTiles(probeSrc, probeCache, probeDecomp);
+            const hdr = await probePm.getHeader();
+            const meta: any = await probePm.getMetadata();
+            const rootDir = await probeCache.getDirectory(
+                probeSrc,
+                hdr.rootDirectoryOffset,
+                hdr.rootDirectoryLength,
+                hdr
+            );
+            const pieceSpans = rootDir
+                .filter((e) => e.runLength > 0)
+                .map((e) => {
+                    const lane = Math.floor(e.tileId / V02_LANE_STEP);
+                    const tid = e.tileId - lane * V02_LANE_STEP;
+                    return {
+                        lane,
+                        laneName: meta.lanes[lane]?.name ?? `lane_${lane}`,
+                        tid,
+                        isTier0: tid <= 20,
+                        start: hdr.tileDataOffset + e.offset,
+                        end: hdr.tileDataOffset + e.offset + e.length,
+                    };
+                });
+
+            let unloadedCount = 0;
+            const recordedRanges: { start: number; end: number }[] = [];
+            const session = await DatasetSession.open(
+                {
+                    key: 'commit13_v02_stream',
+                    getBytes: async (off, len) => {
+                        recordedRanges.push({ start: off, end: off + len });
+                        return { data: v02Ab.slice(off, off + len) };
+                    },
+                },
+                {
+                    keepColumns: ['val_f32'],
+                    onTileUnloaded: () => {
+                        unloadedCount++;
+                    },
+                }
+            );
+
+            // 1. Frame 1 requests ONLY `xy_u16` (`place`) + `sort_val` (`0` keepColumns `val_f32` downloads!)
+            const valF32Lane = session.v02Catalog!.columnToLane['val_f32'];
+            const placeLane = session.v02Catalog!.placeLaneIndex;
+            const rowIdLane = session.v02Catalog!.rowIdLaneIndex;
+            const sortValLane = session.v02Catalog!.columnToLane['sort_val'];
+
+            recordedRanges.length = 0;
+            session.setRequestedColumns(['xy_u16', 'sort_val']);
+            const frustum = { minX: -10, maxX: 10, minY: -10, maxY: 10 };
+            session.getVisibleTiles(frustum, 3, false, true, true);
+            const deadline = Date.now() + 5000;
+            while ((session.tileClient as any).loadingTiles.size > 0 && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 5));
+            }
+            assert.equal((session.tileClient as any).activeTiles.size, 19);
+            for (const tile of (session.tileClient as any).activeTiles.values()) {
+                session.releaseTileCpuBuffers(tile);
+            }
+
+            const overlapsLane = (r: { start: number; end: number }, targetLane: number) =>
+                pieceSpans.some(
+                    (p) => p.lane === targetLane && r.start < p.end && p.start < r.end
+                );
+            assert.equal(
+                recordedRanges.some((r) => overlapsLane(r, valF32Lane)),
+                false,
+                'keepColumns must NOT download val_f32 on Frame 1'
+            );
+            assert.equal(
+                recordedRanges.some((r) => overlapsLane(r, rowIdLane)),
+                false,
+                'row_id lane must NOT download on Frame 1 when no row_id filter/index is active'
+            );
+
+            // 2. Blink-free incremental column append (`setRequestedColumns(['xy_u16', 'val_f32'])`):
+            // - 0 tiles unloaded
+            // - 0 `place` or `sort_val` bytes re-downloaded
+            // - ONLY `val_f32` lane bytes downloaded, with Z<=2 Tier 0 strictly before Z>=3 Tier 1!
+            recordedRanges.length = 0;
+            session.setRequestedColumns(['xy_u16', 'val_f32']);
+            while (session.hasInflightColumnAppends && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 5));
+            }
+            assert.equal(unloadedCount, 0, 'column append on v0.2 must NEVER unload active tiles');
+            assert.ok(recordedRanges.length >= 2);
+
+            let lastTier0 = -1;
+            let firstTier1 = Infinity;
+            for (let i = 0; i < recordedRanges.length; i++) {
+                const r = recordedRanges[i];
+                assert.equal(overlapsLane(r, placeLane), false, 'must NOT re-download place lane');
+                assert.equal(overlapsLane(r, sortValLane), false, 'must NOT re-download sort_val lane');
+                assert.equal(overlapsLane(r, valF32Lane), true, 'must download missing val_f32 lane');
+                const hitT0 = pieceSpans.some(
+                    (p) => p.lane === valF32Lane && p.isTier0 && r.start < p.end && p.start < r.end
+                );
+                const hitT1 = pieceSpans.some(
+                    (p) => p.lane === valF32Lane && !p.isTier0 && r.start < p.end && p.start < r.end
+                );
+                assert.equal(hitT0 && hitT1, false, 'Tier 0 and Tier 1 appends must never coalesce');
+                if (hitT0) lastTier0 = Math.max(lastTier0, i);
+                if (hitT1) firstTier1 = Math.min(firstTier1, i);
+            }
+            assert.ok(lastTier0 >= 0 && firstTier1 < Infinity && lastTier0 < firstTier1);
+
+            for (const tile of (session.tileClient as any).activeTiles.values()) {
+                assert.equal(tile.needsColumnAppend, true);
+                assert.ok(tile.appendedColumns?.val_f32 instanceof ArrayBuffer);
+                session.releaseTileCpuBuffers(tile);
+                tile.needsColumnAppend = false;
+            }
+
+            // Switching back to a resident column (`sort_val`) and back to `val_f32` downloads 0 bytes!
+            recordedRanges.length = 0;
+            session.setRequestedColumns(['xy_u16', 'sort_val']);
+            session.setRequestedColumns(['xy_u16', 'val_f32']);
+            await new Promise((r) => setTimeout(r, 15));
+            assert.equal(recordedRanges.length, 0, 'switching among resident columns must fetch 0 bytes');
+
+            // 3. Lazy on-demand `row_id` indexing when `setRowIdFilter` is called after Frame 1 (`Trap M-1`)
+            const sampleHit0 = await session.decodeTileRow(
+                0,
+                0,
+                0,
+                0,
+                session.summary.categories,
+                undefined,
+                { mode: 'hover', columns: ['val_f32'], fallbackXY: { xU16: 100, yU16: 100 } }
+            );
+            assert.ok(sampleHit0 !== null);
+            const targetId = sampleHit0!.rowIdBigInt ?? BigInt(sampleHit0!.rowId);
+            // Clear pick cache so setRowIdFilter proves it fetches row_id across all 19 tiles on demand
+            session.tileClient.clearRawPickTileCache(true, false);
+            recordedRanges.length = 0;
+            const filtRes = await session.setRowIdFilter([targetId], new BigUint64Array([targetId, 999999999n]));
+            assert.equal(filtRes.hasEffectiveMask, true);
+            assert.equal(filtRes.inputRowCount, 1);
+            assert.deepEqual(Array.from(filtRes.probeMatches ?? []), [1, 0]);
+            assert.equal(filtRes.masks.size, 19);
+            assert.equal(
+                recordedRanges.some((r) => overlapsLane(r, rowIdLane)),
+                true,
+                'setRowIdFilter must lazily fetch row_id lane on demand'
+            );
+            // Count total set bits across all 19 tile masks: must equal 1 (unique row_id in pyramid!)
+            let setBits = 0;
+            for (const slices of filtRes.masks.values()) {
+                for (const s of slices) {
+                    const u32 = new Uint32Array(s);
+                    for (let w = 0; w < u32.length; w++) {
+                        let v = u32[w];
+                        while (v) {
+                            v &= v - 1;
+                            setBits++;
+                        }
+                    }
+                }
+            }
+            assert.equal(setBits, 1, 'exact 1 row across all 19 tiles must match target row_id');
+
+            // 4. Adjustment 2: `getCategoryCounts('cat_group')` returns whole-table stats.counts AND
+            // off-main-thread decoded per-loaded-tile `"groups"` own-row counts (with 0 tile skipping!)
+            const catCounts = await session.getCategoryCounts('cat_group');
+            assert.ok(catCounts !== null);
+            assert.equal(catCounts!.hasGroupsLane, true);
+            assert.ok(Array.isArray(catCounts!.totalCounts));
+            assert.ok(Array.isArray(catCounts!.loadedCounts));
+            assert.equal(catCounts!.loadedTiles?.length, 19);
+            // Because all 19 tiles of the 240-row archive are loaded, loadedCounts MUST equal totalCounts!
+            assert.deepEqual(catCounts!.loadedCounts, catCounts!.totalCounts);
+            assert.equal(catCounts!.loadedNullCount, catCounts!.totalNullCount);
+            const sumCounts =
+                catCounts!.loadedCounts!.reduce((a, b) => a + b, 0) +
+                (catCounts!.loadedNullCount ?? 0);
+            assert.equal(sumCounts, 240);
+
+            // Second call hits warm cached groups table in worker with 0 additional network Range fetches!
+            recordedRanges.length = 0;
+            const catCountsWarm = await session.getCategoryCounts('cat_group');
+            assert.deepEqual(catCountsWarm, catCounts);
+            assert.equal(recordedRanges.length, 0);
+
+            // Non-existent / non-categorical column returns null cleanly
+            assert.equal(await session.getCategoryCounts('val_f32'), null);
+            assert.equal(await session.getCategoryCounts('does_not_exist'), null);
+            session.destroy();
+
+            // v0.1 fallback check: `real_builder_v01.arrowtiles` has no groups lane -> hasGroupsLane === false
+            const v01Bytes = fs.readFileSync(
+                path.resolve(__dirname, '..', 'fixtures', 'real_builder_v01.arrowtiles')
+            );
+            const v01Ab = v01Bytes.buffer.slice(
+                v01Bytes.byteOffset,
+                v01Bytes.byteOffset + v01Bytes.byteLength
+            ) as ArrayBuffer;
+            const sess01 = await DatasetSession.open({
+                key: 'commit13_v01_fallback',
+                getBytes: async (o, l) => ({ data: v01Ab.slice(o, o + l) }),
+            });
+            const counts01 = await sess01.getCategoryCounts('cat_group');
+            assert.ok(counts01 !== null);
+            assert.equal(counts01!.hasGroupsLane, false);
+            assert.equal(counts01!.loadedCounts, null);
+            assert.equal(counts01!.loadedTiles, null);
+            sess01.destroy();
+        } finally {
             restoreWorker();
         }
     });

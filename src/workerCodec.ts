@@ -1347,7 +1347,7 @@ export function inspectArchiveMetadata(
             schemaBytes = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) schemaBytes[i] = bin.charCodeAt(i);
         } else {
-            schemaBytes = decodeSchemaBase64(rawMeta.arrow_schema, 'metadata.arrow_schema', true);
+            schemaBytes = decodeSchemaBase64(rawMeta.arrow_schema, 'metadata.arrow_schema', false);
         }
     } else if (!isLegacyV00) {
         throw new Error('Missing or empty metadata.arrow_schema in ArrowTiles v0.1 archive');
@@ -1647,7 +1647,8 @@ export function extractTileColumnsFromTables(
     requestedColumns: string[] | undefined,
     pooledColumns?: Record<string, ArrayBuffer>,
     colOrigins?: Record<string, number>,
-    globalCategories?: Record<string, string[]>
+    globalCategories?: Record<string, string[]>,
+    requireXY = true
 ): {
     columns: Record<string, ArrayBuffer>;
     transferables: ArrayBuffer[];
@@ -1694,9 +1695,9 @@ export function extractTileColumnsFromTables(
         return out;
     };
 
-    const xU16 = extractU16Coord('x_u16');
-    const yU16 = extractU16Coord('y_u16');
-    if (!xU16 || !yU16 || xU16.length < numRows || yU16.length < numRows) {
+    const xU16 = requireXY ? extractU16Coord('x_u16') : null;
+    const yU16 = requireXY ? extractU16Coord('y_u16') : null;
+    if (requireXY && (!xU16 || !yU16 || xU16.length < numRows || yU16.length < numRows)) {
         throw new Error('Missing x_u16 or y_u16');
     }
 
@@ -1896,10 +1897,13 @@ export function extractTileColumnsFromTables(
         const pooled = pooledColumns && pooledColumns[col] ? pooledColumns[col] : undefined;
         let buf: ArrayBuffer;
         if (col === 'xy_u16') {
+            if (!xU16 || !yU16) continue;
             buf = getXYU16Col(xU16, yU16, pooled);
         } else if (col === 'x_u16') {
+            if (!xU16) continue;
             buf = getU16Col(xU16, pooled);
         } else if (col === 'y_u16') {
+            if (!yU16) continue;
             buf = getU16Col(yU16, pooled);
         } else {
             buf = getFloat32Col(col, pooled);
@@ -2530,4 +2534,245 @@ export function queryTileSpatialSelection(
     const out = new BigUint64Array(hits.length);
     for (let i = 0; i < hits.length; i++) out[i] = hits[i];
     return out;
+}
+
+export interface DecodedGroupsTable {
+    tiles: BigUint64Array;
+    /** `-1` for NULL, `>= 0` for category code. */
+    codes: Int32Array;
+    counts: Uint32Array;
+    isSortedByTile: boolean;
+}
+
+export function parseGroupsLaneTable(
+    rawBuffer: ArrayBuffer | Uint8Array,
+    laneIndex: number,
+    laneConfigs: ReadonlyArray<WorkerLaneConfig>,
+    rawDecompressFn: (input: Uint8Array) => Uint8Array
+): DecodedGroupsTable {
+    const tables = parseLaneTablesFromPayloads(
+        [rawBuffer],
+        [laneIndex],
+        laneConfigs,
+        rawDecompressFn
+    );
+    if (tables.length === 0 || tables[0].numRows === 0) {
+        return {
+            tiles: new BigUint64Array(0),
+            codes: new Int32Array(0),
+            counts: new Uint32Array(0),
+            isSortedByTile: true,
+        };
+    }
+    const tbl = tables[0];
+    const nRows: number = tbl.numRows;
+    const tileChild = tbl.getChild('tile');
+    const codeChild = tbl.getChild('code');
+    const nChild = tbl.getChild('n');
+    if (!tileChild || !codeChild || !nChild) {
+        throw new Error("Invalid v0.2 'groups' lane table (missing tile, code, or n)");
+    }
+
+    const tiles = new BigUint64Array(nRows);
+    let dst = 0;
+    for (const ch of tileChild.data) {
+        const len = Math.min(ch.length, nRows - dst);
+        if (len <= 0) break;
+        if (ch.values instanceof BigUint64Array) {
+            tiles.set(ch.values.subarray(0, len), dst);
+        } else {
+            for (let i = 0; i < len; i++) tiles[dst + i] = BigInt(ch.at(i) ?? 0);
+        }
+        dst += len;
+    }
+
+    const codes = new Int32Array(nRows);
+    dst = 0;
+    for (const ch of codeChild.data) {
+        const len = Math.min(ch.length, nRows - dst);
+        if (len <= 0) break;
+        const hasNulls = ch.nullCount > 0 && ch.validity != null;
+        const valBitmap: Uint8Array | null = hasNulls ? ch.validity : null;
+        const vals = ch.values;
+        if (vals instanceof Uint8Array || vals instanceof Uint16Array) {
+            for (let i = 0; i < len; i++) {
+                if (hasNulls && (valBitmap![i >> 3] & (1 << (i & 7))) === 0) {
+                    codes[dst + i] = -1;
+                } else {
+                    codes[dst + i] = vals[i];
+                }
+            }
+        } else {
+            for (let i = 0; i < len; i++) {
+                const v = ch.at(i);
+                codes[dst + i] = v === null || v === undefined ? -1 : Number(v);
+            }
+        }
+        dst += len;
+    }
+
+    const counts = new Uint32Array(nRows);
+    dst = 0;
+    for (const ch of nChild.data) {
+        const len = Math.min(ch.length, nRows - dst);
+        if (len <= 0) break;
+        if (ch.values instanceof Uint32Array) {
+            counts.set(ch.values.subarray(0, len), dst);
+        } else {
+            for (let i = 0; i < len; i++) counts[dst + i] = Number(ch.at(i) ?? 0) >>> 0;
+        }
+        dst += len;
+    }
+
+    let isSortedByTile = true;
+    for (let i = 1; i < nRows; i++) {
+        if (tiles[i] < tiles[i - 1]) {
+            isSortedByTile = false;
+            break;
+        }
+    }
+
+    return { tiles, codes, counts, isSortedByTile };
+}
+
+export function aggregateGroupsForLoadedTiles(
+    table: DecodedGroupsTable,
+    numCategories: number,
+    loadedTiles: ReadonlyArray<{ tileKey: string; tileId: number }>
+): {
+    loadedCounts: number[];
+    loadedNullCount: number;
+    loadedTiles: { tileKey: string; tileId: number; counts: number[]; nullCount: number }[];
+} {
+    const kLen = Math.max(0, Math.trunc(numCategories));
+    const loadedCounts = new Array<number>(kLen).fill(0);
+    let loadedNullCount = 0;
+    const nRows = table.tiles.length;
+
+    const lowerBoundTile = (target: bigint): number => {
+        let lo = 0;
+        let hi = nRows;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (table.tiles[mid] < target) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    };
+
+    const outTiles = loadedTiles.map(({ tileKey, tileId }) => {
+        const counts = new Array<number>(kLen).fill(0);
+        let nullCount = 0;
+        const target = BigInt(tileId);
+
+        if (table.isSortedByTile) {
+            let idx = lowerBoundTile(target);
+            while (idx < nRows && table.tiles[idx] === target) {
+                const c = table.codes[idx];
+                const cnt = table.counts[idx];
+                if (c < 0) {
+                    nullCount += cnt;
+                    loadedNullCount += cnt;
+                } else if (c < kLen) {
+                    counts[c] += cnt;
+                    loadedCounts[c] += cnt;
+                }
+                idx++;
+            }
+        } else {
+            for (let idx = 0; idx < nRows; idx++) {
+                if (table.tiles[idx] !== target) continue;
+                const c = table.codes[idx];
+                const cnt = table.counts[idx];
+                if (c < 0) {
+                    nullCount += cnt;
+                    loadedNullCount += cnt;
+                } else if (c < kLen) {
+                    counts[c] += cnt;
+                    loadedCounts[c] += cnt;
+                }
+            }
+        }
+        return { tileKey, tileId, counts, nullCount };
+    });
+
+    return { loadedCounts, loadedNullCount, loadedTiles: outTiles };
+}
+
+export function parseRowIdIterableInWorker(
+    ids: Iterable<number | bigint | string>
+): { rawU32: Uint32Array | null; rawU64: BigUint64Array | null } {
+    let needs64 = false;
+    const nums: number[] = [];
+    const bigs: bigint[] = [];
+    for (const item of ids) {
+        if (typeof item === 'bigint') {
+            bigs.push(BigInt.asUintN(64, item));
+            if (item < 0n || item > 0xffffffffn) needs64 = true;
+        } else if (typeof item === 'string') {
+            const s = item.trim();
+            if (!s) continue;
+            const b = BigInt.asUintN(64, BigInt(s));
+            bigs.push(b);
+            if (b > 0xffffffffn) needs64 = true;
+        } else if (typeof item === 'number' && Number.isFinite(item)) {
+            if (item >= 0 && item <= 0xffffffff && Number.isInteger(item)) nums.push(item >>> 0);
+            else {
+                bigs.push(BigInt.asUintN(64, BigInt(Math.trunc(item))));
+                needs64 = true;
+            }
+        }
+    }
+    if (!needs64 && bigs.length === 0) return { rawU32: new Uint32Array(nums), rawU64: null };
+    if (!needs64) {
+        const out = new Uint32Array(nums.length + bigs.length);
+        for (let i = 0; i < nums.length; i++) out[i] = nums[i];
+        for (let i = 0; i < bigs.length; i++) out[nums.length + i] = Number(bigs[i]);
+        return { rawU32: out, rawU64: null };
+    }
+    const out = new BigUint64Array(nums.length + bigs.length);
+    for (let i = 0; i < nums.length; i++) out[i] = BigInt(nums[i]);
+    for (let i = 0; i < bigs.length; i++) out[nums.length + i] = bigs[i];
+    return { rawU32: null, rawU64: out };
+}
+
+export function mergeSpatialSelectionChunksInWorker(
+    results: ReadonlyArray<{ idsBuffer: ArrayBuffer; totalMatched: number }>,
+    cap: number
+): { rowIds: number[]; rowIdsBigInt: bigint[]; totalMatched: number; truncated: boolean } {
+    const effCap = typeof cap === 'number' && Number.isFinite(cap) && cap >= 0 ? cap : Infinity;
+    let totalMatched = 0;
+    let combinedLen = 0;
+    for (const r of results) {
+        totalMatched += r.totalMatched;
+        combinedLen += Math.floor(r.idsBuffer.byteLength / 8);
+    }
+    if (combinedLen === 0) {
+        return { rowIds: [], rowIdsBigInt: [], totalMatched: 0, truncated: false };
+    }
+    const merged = new BigUint64Array(combinedLen);
+    let offset = 0;
+    for (const r of results) {
+        const view = new BigUint64Array(r.idsBuffer);
+        merged.set(view, offset);
+        offset += view.length;
+    }
+    merged.sort();
+    let uniqueTotal = 0;
+    for (let i = 0; i < merged.length; i++) {
+        if (i === 0 || merged[i] !== merged[i - 1]) uniqueTotal++;
+    }
+    const reportedTotal = Math.max(uniqueTotal, totalMatched);
+    const outLen = Math.min(uniqueTotal, effCap);
+    const rowIds = new Array<number>(outLen);
+    const rowIdsBigInt = new Array<bigint>(outLen);
+    let outIdx = 0;
+    for (let i = 0; i < merged.length && outIdx < outLen; i++) {
+        const v = merged[i];
+        if (i > 0 && v === merged[i - 1]) continue;
+        rowIdsBigInt[outIdx] = v;
+        rowIds[outIdx] = Number(v);
+        outIdx++;
+    }
+    return { rowIds, rowIdsBigInt, totalMatched: reportedTotal, truncated: reportedTotal > outLen };
 }

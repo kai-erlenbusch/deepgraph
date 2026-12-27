@@ -1,5 +1,6 @@
 import { init as initZstd, decompress as zstdDecompress } from '@bokuweb/zstd-wasm';
 import {
+    aggregateGroupsForLoadedTiles,
     compileSlotBitmaskSlices,
     compileTileCategoryBitsets,
     decodeRowFromTables,
@@ -7,12 +8,16 @@ import {
     extractTileRowIndexFromTables,
     inspectArchiveMetadata,
     isKnownV02LaneKind,
+    mergeSpatialSelectionChunksInWorker,
     parseArrowSchemaFields,
+    parseGroupsLaneTable,
     parseLaneTablesFromPayloads,
+    parseRowIdIterableInWorker,
     parseTileTablesFromPayloads,
     queryTileSpatialSelection,
     safeZstdDecompress,
     testProbeRowIdsInFilter,
+    type DecodedGroupsTable,
     type LanePackingMode,
     type V02LaneKind,
     type WorkerLaneConfig,
@@ -37,6 +42,7 @@ let globalSchemaBuffer: Uint8Array | null = null;
 let isLegacyV00 = false;
 let laneConfigs: WorkerLaneConfig[] = [];
 let cachedDecodeRow: { key: string; tables: any[] } | null = null;
+const cachedGroupsTables = new Map<number, DecodedGroupsTable>();
 
 let retainRowIdsEnabled = false;
 let workerCategoryDicts: Record<string, string[]> = {};
@@ -99,6 +105,7 @@ if (isWorkerScope) {
             laneConfigs = [];
             workerCategoryDicts = {};
             cachedDecodeRow = null;
+            cachedGroupsTables.clear();
             cachedTileRowIndex.clear();
             return;
         }
@@ -123,6 +130,7 @@ if (isWorkerScope) {
             });
             workerCategoryDicts = {};
             cachedDecodeRow = null;
+            cachedGroupsTables.clear();
             cachedTileRowIndex.clear();
             return;
         }
@@ -188,17 +196,39 @@ if (isWorkerScope) {
         if (data.action === 'set_rowid_filter') {
             try {
                 hasActiveRowIdFilter = Boolean(data.hasFilter);
-                if (hasActiveRowIdFilter && data.u32Buffer instanceof ArrayBuffer) {
-                    const arr32 = new Uint32Array(data.u32Buffer);
+                let parsedCount = 0;
+                let parsedBytes = 0;
+                let u32Buf: ArrayBuffer | null =
+                    data.u32Buffer instanceof ArrayBuffer ? data.u32Buffer : null;
+                let u64Buf: ArrayBuffer | null =
+                    data.u64Buffer instanceof ArrayBuffer ? data.u64Buffer : null;
+                if (hasActiveRowIdFilter && Array.isArray(data.rawItems)) {
+                    const parsed = parseRowIdIterableInWorker(data.rawItems);
+                    if (parsed.rawU32) {
+                        u32Buf = parsed.rawU32.buffer as ArrayBuffer;
+                        parsedCount = parsed.rawU32.length;
+                        parsedBytes = parsed.rawU32.byteLength;
+                    } else if (parsed.rawU64) {
+                        u64Buf = parsed.rawU64.buffer as ArrayBuffer;
+                        parsedCount = parsed.rawU64.length;
+                        parsedBytes = parsed.rawU64.byteLength;
+                    }
+                }
+                if (hasActiveRowIdFilter && u32Buf) {
+                    const arr32 = new Uint32Array(u32Buf);
                     if (!data.isSorted) arr32.sort();
                     activeFilterU32 = arr32;
+                    parsedCount = arr32.length;
+                    parsedBytes = arr32.byteLength;
                 } else {
                     activeFilterU32 = null;
                 }
-                if (hasActiveRowIdFilter && data.u64Buffer instanceof ArrayBuffer) {
-                    const arr64 = new BigUint64Array(data.u64Buffer);
+                if (hasActiveRowIdFilter && u64Buf) {
+                    const arr64 = new BigUint64Array(u64Buf);
                     if (!data.isSorted) arr64.sort();
                     activeFilterU64 = arr64;
+                    parsedCount = arr64.length;
+                    parsedBytes = arr64.byteLength;
                 } else {
                     activeFilterU64 = null;
                 }
@@ -250,6 +280,8 @@ if (isWorkerScope) {
                         hasEffectiveMask: hasActiveRowIdFilter,
                         hasAnyActiveFilter: hasActiveRowIdFilter || hasActiveEgoFilter,
                         retainedIndexBytes: computeRetainedIndexBytes(),
+                        parsedCount,
+                        parsedBytes,
                     },
                     { transfer: transfers } as any
                 );
@@ -566,6 +598,107 @@ if (isWorkerScope) {
                 self.postMessage({
                     id: data.id,
                     action: 'decode_row',
+                    error: error.stack || error.message || 'Unknown error',
+                });
+            }
+            return;
+        }
+
+        if (data.action === 'merge_selection_chunks') {
+            try {
+                const merged = mergeSpatialSelectionChunksInWorker(
+                    Array.isArray(data.results) ? data.results : [],
+                    data.cap
+                );
+                self.postMessage({
+                    id: data.id,
+                    action: 'merge_selection_chunks',
+                    ...merged,
+                });
+            } catch (error: any) {
+                self.postMessage({
+                    id: data.id,
+                    action: 'merge_selection_chunks',
+                    error: error.message || String(error),
+                });
+            }
+            return;
+        }
+
+        if (data.action === 'query_group_counts') {
+            try {
+                const laneIndex = Number(data.laneIndex);
+                let gTable = cachedGroupsTables.get(laneIndex);
+                if (!gTable) {
+                    if (!data.buffer) {
+                        self.postMessage({
+                            id: data.id,
+                            action: 'query_group_counts',
+                            cacheMiss: true,
+                        });
+                        return;
+                    }
+                    gTable = parseGroupsLaneTable(
+                        data.buffer,
+                        laneIndex,
+                        laneConfigs,
+                        rawZstdDecompress
+                    );
+                    cachedGroupsTables.set(laneIndex, gTable);
+                }
+                const summary = aggregateGroupsForLoadedTiles(
+                    gTable,
+                    Number(data.numCategories ?? 0),
+                    Array.isArray(data.loadedTiles) ? data.loadedTiles : []
+                );
+                self.postMessage({
+                    id: data.id,
+                    action: 'query_group_counts',
+                    ...summary,
+                });
+            } catch (error: any) {
+                self.postMessage({
+                    id: data.id,
+                    action: 'query_group_counts',
+                    error: error.message || String(error),
+                });
+            }
+            return;
+        }
+
+        if (data.action === 'decode_append') {
+            const { reqId, key, buffers, laneIndices, requestedColumns, pooledColumns, colOrigins } =
+                data;
+            if (!key || !buffers) return;
+            const tDecode0 = performance.now();
+            try {
+                const tables = parseWorkerTables(buffers, laneIndices);
+                const extracted = extractTileColumnsFromTables(
+                    tables,
+                    requestedColumns,
+                    pooledColumns,
+                    colOrigins,
+                    workerCategoryDicts,
+                    false
+                );
+                self.postMessage(
+                    {
+                        action: 'decode_append',
+                        reqId,
+                        key,
+                        columns: extracted.columns,
+                        numRows: extracted.numRows,
+                        decodeMs: performance.now() - tDecode0,
+                        wasWarm,
+                        dictionaries: extracted.dictionaries,
+                    },
+                    { transfer: extracted.transferables }
+                );
+            } catch (error: any) {
+                self.postMessage({
+                    action: 'decode_append',
+                    reqId,
+                    key,
                     error: error.stack || error.message || 'Unknown error',
                 });
             }

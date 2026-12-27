@@ -665,4 +665,143 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             }
         }
     });
+
+    it('enforces VRAM-only keepColumns, blink-free column append (preserving spawnTime & sXY), and pendingLanes anti-blank hold in TileGpuStore on v0.2 lanes archives', async () => {
+        const prevUsage = (globalThis as any).GPUBufferUsage;
+        if (!prevUsage) {
+            (globalThis as any).GPUBufferUsage = { STORAGE: 128, COPY_DST: 8, COPY_SRC: 4 };
+        }
+        try {
+            const { TileGpuStore } = await import('../../src/core/TileGpuStore.ts');
+            const destroyedLabels: string[] = [];
+            const fakeDevice: any = {
+                createBuffer: ({ size, label }: { size: number; label: string }) => ({
+                    size,
+                    label,
+                    destroy() {
+                        destroyedLabels.push(label);
+                    },
+                }),
+                queue: { writeBuffer() {} },
+            };
+            const store = new TileGpuStore(fakeDevice, { minX: -1, maxX: 1, minY: -1, maxY: 1 }, 8);
+            const evictedCols: [string, string][] = [];
+            store.onColumnEvictedFromSlot = (tileKey, colName) => {
+                evictedCols.push([tileKey, colName]);
+            };
+
+            // 1. In v0.2 lanes mode, keepColumns is a VRAM retention policy ONLY — never requested on Frame 1!
+            store.setArchiveMode(true, ['sort_val', 'val_f32', 'val_f64', 'cat_group']);
+            store.setKeepColumns(['val_f32']);
+            store.updateEncoding(
+                {
+                    x: { field: 'x_u16', transform: 'linear', domain: [0, 1], range: [-1, 1] },
+                    y: { field: 'y_u16', transform: 'linear', domain: [0, 1], range: [1, -1] },
+                    color: { field: 'sort_val', range: 'viridis', domain: [0, 1] },
+                    size: { field: 'x_u16', domain: [0, 1], range: [1, 3], zoomReveal: null },
+                },
+                false
+            );
+            assert.deepEqual(store.getActiveColumns().sort(), ['sort_val', 'xy_u16']);
+            assert.equal(store.getActiveColumns().includes('val_f32'), false);
+
+            // Upload initial tile 0/0/0 with xy_u16 + sort_val
+            const xyBuf = new Uint32Array([0x00010002, 0x00030004, 0x00050006, 0x00070008]).buffer;
+            const sortBuf = new Float32Array([0.1, 0.2, 0.3, 0.4]).buffer;
+            const tile: any = {
+                key: '0/0/0',
+                numRows: 4,
+                needsUpdate: true,
+                columns: { xy_u16: xyBuf, sort_val: sortBuf },
+            };
+            store.updateVisibleTiles([tile]);
+            const slotIdx = store.tileKeyToSlot.get('0/0/0')!;
+            const slot = store.slots[slotIdx]!;
+            assert.equal(slot.visible, true);
+            const initialSpawnTime = slot.spawnTime;
+            const initialSampleXY = slot.sXY;
+            assert.ok(initialSampleXY !== null);
+
+            // 2. Requesting an uncached column (`val_f32`) while tile 0/0/0 is visible holds drawn config
+            // in `pendingLanes` so the shader never flashes blank or reads missing/garbage buffers!
+            const reqAfterSwitch = store.updateEncoding(
+                {
+                    ...store.currentConfig,
+                    color: { field: 'val_f32', range: 'plasma', domain: [0, 10] },
+                },
+                false
+            );
+            assert.equal(store.hasPendingLanesState, true);
+            assert.equal(
+                store.currentConfig.color.field,
+                'sort_val',
+                'drawn config must remain on sort_val while val_f32 lane is in flight'
+            );
+            assert.equal(reqAfterSwitch.includes('val_f32'), true);
+            assert.equal(reqAfterSwitch.includes('sort_val'), true);
+
+            // Mid-flight frame tick keeps slot visible with old config
+            store.updateVisibleTiles([tile]);
+            assert.equal(slot.visible, true);
+            assert.equal(store.hasPendingLanesState, true);
+
+            // 3. Deliver `val_f32` incrementally via `needsColumnAppend`:
+            // preserves `slot.spawnTime` (0 fade blink!) and `slot.sXY`, promotes `pendingLanes`,
+            // and destroys unkept `sort_val` while keeping `val_f32` (`keepColumns`)!
+            tile.appendedColumns = { val_f32: new Float32Array([1, 2, 3, 4]).buffer };
+            tile.needsColumnAppend = true;
+            store.updateVisibleTiles([tile]);
+
+            assert.equal(store.hasPendingLanesState, false);
+            assert.equal(store.currentConfig.color.field, 'val_f32');
+            assert.equal(slot.spawnTime, initialSpawnTime, 'spawnTime must NOT reset on column append');
+            assert.equal(slot.sXY, initialSampleXY, 'samplePackedXY must NOT be reallocated on column append');
+            assert.equal(slot.buffers.has('val_f32'), true);
+            assert.equal(
+                slot.buffers.has('sort_val'),
+                false,
+                'unkept inactive sort_val buffer must be pruned & destroyed once val_f32 promotes'
+            );
+            assert.deepEqual(evictedCols, [['0/0/0', 'sort_val']]);
+            assert.ok(destroyedLabels.includes('TileSlot_0/0/0_sort_val'));
+
+            // 4. Switch to `cat_group` and append it: `val_f32` MUST stay in VRAM because it is in `keepColumns`!
+            store.updateEncoding(
+                {
+                    ...store.currentConfig,
+                    color: { field: 'cat_group', range: 'viridis', domain: [0, 3] },
+                },
+                false
+            );
+            assert.equal(store.hasPendingLanesState, true);
+            tile.appendedColumns = { cat_group: new Float32Array([0, 1, 2, 0]).buffer };
+            tile.needsColumnAppend = true;
+            store.updateVisibleTiles([tile]);
+
+            assert.equal(store.hasPendingLanesState, false);
+            assert.equal(store.currentConfig.color.field, 'cat_group');
+            assert.equal(slot.buffers.has('cat_group'), true);
+            assert.equal(
+                slot.buffers.has('val_f32'),
+                true,
+                'keepColumns column val_f32 must remain cached in slot.buffers across view switch'
+            );
+
+            // Switching back to kept `val_f32` promotes IMMEDIATELY with `0` pendingLanes hold!
+            store.updateEncoding(
+                {
+                    ...store.currentConfig,
+                    color: { field: 'val_f32', range: 'plasma', domain: [0, 10] },
+                },
+                false
+            );
+            assert.equal(store.hasPendingLanesState, false);
+            assert.equal(store.currentConfig.color.field, 'val_f32');
+
+            store.dispose();
+        } finally {
+            if (prevUsage === undefined) delete (globalThis as any).GPUBufferUsage;
+            else (globalThis as any).GPUBufferUsage = prevUsage;
+        }
+    });
 });
