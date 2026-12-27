@@ -399,4 +399,136 @@ test.describe('Phase 8 — Built `dist/index.js` Single-HTML Embed & Public-API 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('Minified `dist/index.js` + `dist/assets/pmtiles.worker-*.js` bundled via downstream Vite app renders `.arrowtiles v0.2`, picks points & tears down cleanly on Intel iGPU', async ({
+    page,
+  }) => {
+    test.setTimeout(60000);
+    const osMod = await import('node:os');
+    const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), 'dg-built-lib-e2e-'));
+    try {
+      const nmRoot = path.join(tmpDir, 'node_modules');
+      fs.mkdirSync(nmRoot, { recursive: true });
+      fs.symlinkSync(rootDir, path.join(nmRoot, 'deepgraph'), 'junction');
+      for (const dep of ['pmtiles', 'p-queue', 'fflate', '@uwdata/flechette', '@uwdata/wk-geojson', '@bokuweb/zstd-wasm']) {
+        const srcDep = path.join(rootDir, 'node_modules', dep);
+        if (fs.existsSync(srcDep)) {
+          const dstDep = path.join(nmRoot, dep);
+          fs.mkdirSync(path.dirname(dstDep), { recursive: true });
+          fs.symlinkSync(srcDep, dstDep, 'junction');
+        }
+      }
+      fs.writeFileSync(
+        path.join(tmpDir, 'package.json'),
+        JSON.stringify({ name: 'dg-built-index-e2e', private: true, type: 'module' }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'main.js'),
+        `import { Deepgraph } from 'deepgraph';\nwindow.__BuiltDeepgraph = Deepgraph;\n`,
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'index.html'),
+        `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#111"><div id="stage" style="width:640px;height:400px"></div><script type="module" src="/main.js"></script></body></html>`,
+        'utf8'
+      );
+      const viteCli = path.join(rootDir, 'node_modules', 'vite', 'bin', 'vite.js');
+      execSync(`"${process.execPath}" "${viteCli}" build --base ./ --outDir out --logLevel error`, {
+        cwd: tmpDir,
+        stdio: 'inherit',
+      });
+
+      const outDir = path.join(tmpDir, 'out');
+      const v02Bytes = fs.readFileSync(path.join(rootDir, 'tests', 'fixtures', 'real_builder_v02.arrowtiles'));
+      const v02B64 = v02Bytes.toString('base64');
+
+      await page.route('**/__built_consumer/**', async (route) => {
+        const rel = new URL(route.request().url()).pathname.replace(/^.*\/__built_consumer\//, '') || 'index.html';
+        const target = path.resolve(outDir, rel);
+        if (!target.startsWith(outDir) || !fs.existsSync(target)) {
+          await route.fulfill({ status: 404, body: 'Not found' });
+          return;
+        }
+        const ct = target.endsWith('.html')
+          ? 'text/html; charset=utf-8'
+          : target.endsWith('.js')
+            ? 'text/javascript; charset=utf-8'
+            : 'application/octet-stream';
+        await route.fulfill({ status: 200, contentType: ct, body: fs.readFileSync(target) });
+      });
+
+      const pageErrors: string[] = [];
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+
+      await page.goto('/__built_consumer/index.html', { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean((window as any).__BuiltDeepgraph?.create));
+
+      const builtRes = await page.evaluate(
+        async ({ b64, pref }) => {
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const ab = bytes.buffer;
+
+          const Deepgraph = (window as any).__BuiltDeepgraph;
+          const stage = document.getElementById('stage')!;
+          const plot = await Deepgraph.create(stage, {
+            url: {
+              key: 'mem://built-index-v02',
+              getBytes: async (o: number, l: number) => ({ data: ab.slice(o, o + l) }),
+            },
+            powerPreference: pref,
+            detailOffset: 3,
+            hoverFields: ['val_i16', 'cat_group'],
+            encoding: {
+              color: 'sort_val',
+              size: { field: 'val_f32', range: [3.0, 5.0] },
+              aggregation: 'points',
+              pointShape: 'disc',
+            },
+          });
+
+          await new Promise<void>((resolve) => {
+            const off = plot.on('telemetry', (snap: any) => {
+              if (snap.activePoints === 240) {
+                off();
+                resolve();
+              }
+            });
+          });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+          const counts = await plot.getCategoryCounts('cat_group');
+          let pickedKeys: string[] = [];
+          for (let y = 80; y <= 320 && pickedKeys.length === 0; y += 20) {
+            for (let x = 100; x <= 540; x += 20) {
+              const hit = await plot.pickAt(x, y);
+              if (hit) {
+                pickedKeys = Object.keys(hit.attributes).sort();
+                break;
+              }
+            }
+          }
+          const hoverCfg = plot.getHoverFields();
+          plot.destroy();
+          return {
+            hasGroupsLane: counts?.hasGroupsLane ?? false,
+            pickedKeys,
+            hoverCfg,
+            canvasesLeft: stage.querySelectorAll('canvas').length,
+          };
+        },
+        { b64: v02B64, pref: expectedPowerPref }
+      );
+
+      expect(builtRes.hasGroupsLane).toBe(true);
+      expect(builtRes.pickedKeys.length).toBe(5);
+      expect(builtRes.hoverCfg).toEqual(['val_i16', 'cat_group']);
+      expect(builtRes.canvasesLeft).toBe(0);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

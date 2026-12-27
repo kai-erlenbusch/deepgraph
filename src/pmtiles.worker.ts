@@ -61,6 +61,16 @@ function computeRetainedIndexBytes(): number {
     return total;
 }
 
+function indexHasAllCategoryDicts(idxEntry: WorkerTileRowIndex | null): boolean {
+    if (!idxEntry) return false;
+    const catNames = Object.keys(workerCategoryDicts);
+    if (catNames.length === 0) return true;
+    for (let i = 0; i < catNames.length; i++) {
+        if (!idxEntry.catCodes?.[catNames[i]]) return false;
+    }
+    return true;
+}
+
 async function ensureZstdReady(): Promise<boolean> {
     const wasWarm = zstdReady;
     if (!zstdInitPromise) {
@@ -464,9 +474,12 @@ if (isWorkerScope) {
 
         if (data.action === 'index_tile_rowids') {
             try {
-                const { id, key, buffers, laneIndices } = data;
+                const { id, key, buffers, laneIndices, forceReindex, needCategories } = data;
                 let idxEntry = cachedTileRowIndex.get(key) ?? null;
-                if (!idxEntry && Array.isArray(buffers)) {
+                const needsUpgrade =
+                    Boolean(forceReindex) ||
+                    (Boolean(needCategories) && !indexHasAllCategoryDicts(idxEntry));
+                if ((!idxEntry || needsUpgrade) && Array.isArray(buffers)) {
                     const tables = parseWorkerTables(buffers, laneIndices);
                     idxEntry = extractTileRowIndexFromTables(
                         tables,
@@ -502,6 +515,7 @@ if (isWorkerScope) {
                         catBitsets,
                         egoSlices,
                         rowIndexBytes: idxEntry?.byteLength ?? 0,
+                        rowIndexHasAllCats: indexHasAllCategoryDicts(idxEntry),
                     },
                     { transfer: [...slices, ...egoSlices] } as any
                 );
@@ -725,12 +739,15 @@ if (isWorkerScope) {
             let rowMaskCatBitsets: Record<string, Uint32Array> | undefined;
             let egoRowMaskSlices: ArrayBuffer[] | undefined;
             let rowIndexBytes = 0;
-            if (
-                retainRowIdsEnabled ||
-                hasActiveRowIdFilter ||
-                hasActiveEgoFilter ||
-                data.retainRowIds
-            ) {
+            let rowIndexHasAllCats = false;
+            const shouldIndexOnDecode =
+                laneConfigs.length > 0
+                    ? hasActiveRowIdFilter || hasActiveEgoFilter || Boolean(data.retainRowIds)
+                    : retainRowIdsEnabled ||
+                      hasActiveRowIdFilter ||
+                      hasActiveEgoFilter ||
+                      Boolean(data.retainRowIds);
+            if (shouldIndexOnDecode) {
                 const idxEntry = extractTileRowIndexFromTables(
                     tables,
                     workerCategoryDicts,
@@ -739,6 +756,7 @@ if (isWorkerScope) {
                 if (idxEntry) {
                     cachedTileRowIndex.set(key, idxEntry);
                     rowIndexBytes = idxEntry.byteLength;
+                    rowIndexHasAllCats = indexHasAllCategoryDicts(idxEntry);
                     if (hasActiveRowIdFilter) {
                         rowMaskSlices = compileSlotBitmaskSlices(
                             idxEntry,
@@ -777,6 +795,7 @@ if (isWorkerScope) {
                     rowMaskCatBitsets,
                     egoRowMaskSlices,
                     rowIndexBytes,
+                    rowIndexHasAllCats,
                 },
                 { transfer: extracted.transferables }
             );

@@ -135,7 +135,9 @@ async function locatePieceInDir(
         const entry = findTile(dir, pieceId);
         if (!entry) return null;
         if (entry.runLength > 0) {
-            return { offset: header.tileDataOffset + entry.offset, length: entry.length };
+            return entry.length > 0
+                ? { offset: header.tileDataOffset + entry.offset, length: entry.length }
+                : null;
         }
         dirOff = header.leafDirectoryOffset + entry.offset;
         dirLen = entry.length;
@@ -367,11 +369,17 @@ export class PMTilesClient {
     public onTileLoaded: ((tile: TileData) => void) | null = null;
     public onTileUnloaded: ((tileId: string) => void) | null = null;
     public onDictionariesLoaded: ((dictionaries: Record<string, string[]>) => void) | null = null;
+    public onError: ((err: Error) => void) | null = null;
+    private emittedZeroTilesError = false;
     private loadingTiles = new Set<string>();
     private currentlyVisibleIds = new Set<string>();
     private lastSeenTimestamp = new Map<string, number>();
     private knownEmptyTiles = new Set<string>();
     private backoff = new Map<string, { attempts: number; nextRetryAt: number }>();
+    private colBackoff = new Map<
+        string,
+        { attempts: number; nextRetryAt: number; lastError: Error }
+    >();
     private deadTiles = new Set<string>();
     private retryTimers = new Set<ReturnType<typeof setTimeout>>();
     private maxCacheSize: number;
@@ -405,13 +413,15 @@ export class PMTilesClient {
     >();
     private retainRowIds = false;
     private hasActiveRowIdFilter = false;
-    private hasEgoFilt = false;
-    private uFiltGen = 0;
-    private eFiltGen = 0;
-    private filtQ: Promise<void> = Promise.resolve();
-    private filtBytes = 0;
-    private idxKeys = new Set<string>();
-    private idxBytes = new Map<string, number>();
+    private hasActiveEgoFilter = false;
+    private userFilterGeneration = 0;
+    private egoFilterGeneration = 0;
+    private filterOpQueue: Promise<void> = Promise.resolve();
+    private retainedFilterBytes = 0;
+    private indexedRowIdTileKeys = new Set<string>();
+    private indexedCatTileKeys = new Set<string>();
+    private inflightTileIndex = new Map<string, { promise: Promise<void>; withCats: boolean }>();
+    private tileRowIndexBytes = new Map<string, number>();
     private pickCache = new Map<string, { buffer: ArrayBuffer; byteLength: number }>();
     private pickCacheBytes = 0;
     private workerRowKey = new Map<Worker, string>();
@@ -594,6 +604,8 @@ export class PMTilesClient {
         this.tileCols.clear();
         for (const a of this.appendCtrls.values()) a.ctrl.abort();
         this.appendCtrls.clear();
+        this.colBackoff.clear();
+        this.emittedZeroTilesError = false;
         this.placeLane = -1;
         this.rowIdLane = -1;
         this.allColLanes = [];
@@ -741,8 +753,64 @@ export class PMTilesClient {
         return this.v02Lanes !== null;
     }
 
+    public get hasPendingColumnAppends(): boolean {
+        if (this.appendCtrls.size > 0) return true;
+        if (!this.v02Lanes) return false;
+        for (const key of this.currentlyVisibleIds) {
+            if (this.loadingTiles.has(key)) return true;
+            if (!this.activeTiles.has(key)) continue;
+            const resident = this.tileCols.get(key);
+            for (const col of this.requestedColumns) {
+                if (
+                    col === 'xy_u16' ||
+                    col === 'x_u16' ||
+                    col === 'y_u16' ||
+                    !this.colToLane.has(col) ||
+                    resident?.has(col)
+                ) {
+                    continue;
+                }
+                const bo = this.colBackoff.get(`${key}\0${col}`);
+                if (!bo || bo.attempts < MAX_TILE_FAILURE_ATTEMPTS) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public get hasInflightColumnAppends(): boolean {
-        return this.appendCtrls.size > 0;
+        return this.hasPendingColumnAppends;
+    }
+
+    public resetFailedColumns(cols?: ReadonlyArray<string>): void {
+        if (!cols) {
+            this.colBackoff.clear();
+            return;
+        }
+        const target = new Set(cols);
+        for (const bKey of Array.from(this.colBackoff.keys())) {
+            const sep = bKey.indexOf('\0');
+            if (sep >= 0 && target.has(bKey.slice(sep + 1))) {
+                this.colBackoff.delete(bKey);
+            }
+        }
+    }
+
+    public getLastColumnLoadError(cols: ReadonlyArray<string>): Error {
+        for (const col of cols) {
+            for (const [bKey, bo] of this.colBackoff.entries()) {
+                if (bKey.endsWith(`\0${col}`) && bo.lastError) {
+                    return new Error(
+                        `Failed to load column '${col}' across visible tiles: ${bo.lastError.message}`
+                    );
+                }
+            }
+        }
+        const label =
+            cols.filter((c) => c !== 'xy_u16' && c !== 'x_u16' && c !== 'y_u16').join(', ') ||
+            'requested columns';
+        return new Error(`Failed to load column '${label}' across visible tiles.`);
     }
 
     public dropEvictedTileColumn(tileKey: string, colName: string): void {
@@ -750,7 +818,7 @@ export class PMTilesClient {
         const tile = this.activeTiles.get(tileKey);
         const pendingBuf = tile?.appendedColumns?.[colName];
         if (tile && pendingBuf) {
-            this.recCols({ [colName]: pendingBuf });
+            this.recycleColumnBuffers({ [colName]: pendingBuf });
             delete tile.appendedColumns![colName];
             if (Object.keys(tile.appendedColumns!).length === 0) {
                 delete tile.appendedColumns;
@@ -868,18 +936,29 @@ export class PMTilesClient {
         return entry.buffer;
     }
 
+    private evictPickPiece(tileKey: string, laneIndex: number): void {
+        const pieceKey = `${tileKey}:${laneIndex}`;
+        const evicted = this.pickCache.get(pieceKey);
+        if (evicted) {
+            this.pickCache.delete(pieceKey);
+            this.pickCacheBytes = Math.max(0, this.pickCacheBytes - evicted.byteLength);
+        }
+    }
+
     public clearRawPickTileCache(notifyWorkers = true, clearRowIds = false): void {
         this.pickCache.clear();
         this.pickCacheBytes = 0;
         this.workerRowKey.clear();
         if (clearRowIds) {
-            this.uFiltGen++;
-            this.eFiltGen++;
-            this.idxKeys.clear();
-            this.idxBytes.clear();
+            this.userFilterGeneration++;
+            this.egoFilterGeneration++;
+            this.indexedRowIdTileKeys.clear();
+            this.indexedCatTileKeys.clear();
+            this.inflightTileIndex.clear();
+            this.tileRowIndexBytes.clear();
             this.hasActiveRowIdFilter = false;
-            this.hasEgoFilt = false;
-            this.filtBytes = 0;
+            this.hasActiveEgoFilter = false;
+            this.retainedFilterBytes = 0;
         }
         for (const inflight of this.inflightPieces.values()) {
             inflight.controller.abort();
@@ -892,10 +971,17 @@ export class PMTilesClient {
         }
     }
 
-    private dropWTile(key: string): void {
-        if (!this.idxKeys.has(key) && !this.idxBytes.has(key)) return;
-        this.idxKeys.delete(key);
-        this.idxBytes.delete(key);
+    private dropWorkerTileIndex(key: string): void {
+        if (
+            !this.indexedRowIdTileKeys.has(key) &&
+            !this.indexedCatTileKeys.has(key) &&
+            !this.tileRowIndexBytes.has(key)
+        ) {
+            return;
+        }
+        this.indexedRowIdTileKeys.delete(key);
+        this.indexedCatTileKeys.delete(key);
+        this.tileRowIndexBytes.delete(key);
         for (const worker of this.allWorkers) {
             worker.postMessage({ action: 'drop_tile', key });
         }
@@ -904,9 +990,10 @@ export class PMTilesClient {
     public setRetainRowIds(enabled: boolean): void {
         if (this.destroyed || this.retainRowIds === enabled) return;
         this.retainRowIds = enabled;
-        if (!enabled && !this.hasActiveRowIdFilter && !this.hasEgoFilt) {
-            this.idxKeys.clear();
-            this.idxBytes.clear();
+        if (!enabled && !this.hasActiveRowIdFilter && !this.hasActiveEgoFilter) {
+            this.indexedRowIdTileKeys.clear();
+            this.indexedCatTileKeys.clear();
+            this.tileRowIndexBytes.clear();
         }
         for (const worker of this.allWorkers) {
             worker.postMessage({ action: 'set_retain_row_ids', enabled });
@@ -921,7 +1008,11 @@ export class PMTilesClient {
                 categoryDicts[colName] = dict;
             }
         }
-        this.catCols = Object.keys(categoryDicts);
+        const nextCatCols = Object.keys(categoryDicts);
+        if (nextCatCols.some((c) => !this.catCols.includes(c))) {
+            this.indexedCatTileKeys.clear();
+        }
+        this.catCols = nextCatCols;
         for (const worker of this.allWorkers) {
             worker.postMessage({ action: 'set_category_columns', categoryDicts });
         }
@@ -1069,104 +1160,166 @@ export class PMTilesClient {
         return Array.from(set).sort((a, b) => a - b);
     }
 
-    private indexLanes(): number[] {
+    private indexLanes(needCategories: boolean): number[] {
         const set = new Set<number>();
         if (this.placeLane >= 0) set.add(this.placeLane);
         if (this.rowIdLane >= 0) set.add(this.rowIdLane);
-        return this.colsToLanes(this.catCols, set);
-    }
-
-    private loadLanes(): number[] {
-        const set = new Set<number>();
-        if (this.placeLane >= 0) set.add(this.placeLane);
-        this.colsToLanes(this.requestedColumns, set);
-        if (this.retainRowIds || this.hasActiveRowIdFilter || this.hasEgoFilt) {
-            if (this.rowIdLane >= 0) set.add(this.rowIdLane);
-            if (this.hasActiveRowIdFilter) this.colsToLanes(this.catCols, set);
+        if (needCategories) {
+            this.colsToLanes(this.catCols, set);
         }
         return Array.from(set).sort((a, b) => a - b);
     }
 
-    private hasUnidx(): boolean {
+    private loadLanes(
+        cols: ReadonlyArray<string> = this.requestedColumns,
+        withRowFilter = this.hasActiveRowIdFilter,
+        withEgoFilter = this.hasActiveEgoFilter
+    ): number[] {
+        const set = new Set<number>();
+        if (this.placeLane >= 0) set.add(this.placeLane);
+        this.colsToLanes(cols, set);
+        if (withRowFilter || withEgoFilter) {
+            if (this.rowIdLane >= 0) set.add(this.rowIdLane);
+            if (withRowFilter) this.colsToLanes(this.catCols, set);
+        }
+        return Array.from(set).sort((a, b) => a - b);
+    }
+
+    private isTileIndexed(key: string, needCategories: boolean): boolean {
+        if (!this.indexedRowIdTileKeys.has(key)) return false;
+        if (needCategories && this.catCols.length > 0 && !this.indexedCatTileKeys.has(key)) {
+            return false;
+        }
+        return true;
+    }
+
+    private hasUnindexedActiveTiles(needCategories: boolean): boolean {
         for (const k of this.activeTiles.keys()) {
-            if (!this.idxKeys.has(k)) return true;
+            if (!this.isTileIndexed(k, needCategories)) return true;
         }
         return false;
     }
 
-    private async ensureIdx(): Promise<void> {
+    private async indexSingleTile(key: string, needCategories: boolean): Promise<void> {
+        while (!this.destroyed && this.activeTiles.has(key)) {
+            const wantCats = needCategories && this.catCols.length > 0;
+            if (this.isTileIndexed(key, wantCats)) return;
+
+            const existing = this.inflightTileIndex.get(key);
+            if (existing) {
+                await existing.promise;
+                if (!wantCats || existing.withCats) {
+                    if (this.isTileIndexed(key, wantCats)) return;
+                }
+                continue;
+            }
+
+            const forceReindex = wantCats && this.indexedRowIdTileKeys.has(key);
+            const jobPromise = (async () => {
+                const { z, tileId } = parseKeyTileId(key);
+                const laneIndices = this.v02Lanes ? this.indexLanes(wantCats) : undefined;
+                const rawSlices = await this.requestPieces(
+                    z,
+                    tileId,
+                    key,
+                    laneIndices ?? [0],
+                    z <= 2 ? 400 : 200,
+                    undefined,
+                    true,
+                    true
+                );
+                if (
+                    !rawSlices ||
+                    rawSlices.every((s) => !s) ||
+                    this.destroyed ||
+                    !this.activeTiles.has(key)
+                ) {
+                    return;
+                }
+
+                const { copies, transfers } = prepareSliceTransfers(rawSlices);
+                const res = await this.sendRpc(
+                    {
+                        action: 'index_tile_rowids',
+                        key,
+                        buffers: copies,
+                        laneIndices,
+                        forceReindex,
+                        needCategories: wantCats,
+                    },
+                    transfers
+                );
+                if (this.destroyed) return;
+                if (this.activeTiles.has(key)) {
+                    this.indexedRowIdTileKeys.add(key);
+                    if (!this.v02Lanes || wantCats || Boolean(res.rowIndexHasAllCats)) {
+                        this.indexedCatTileKeys.add(key);
+                    }
+                    if (typeof res.rowIndexBytes === 'number' && res.rowIndexBytes > 0) {
+                        this.tileRowIndexBytes.set(key, res.rowIndexBytes);
+                    }
+                    const tile = this.activeTiles.get(key);
+                    if (tile) {
+                        if (
+                            this.hasActiveRowIdFilter &&
+                            Array.isArray(res.slices) &&
+                            res.slices.length > 0
+                        ) {
+                            tile.rowMaskSlices = res.slices;
+                            if (res.catBitsets) tile.rowMaskCatBitsets = res.catBitsets;
+                        }
+                        if (
+                            this.hasActiveEgoFilter &&
+                            Array.isArray(res.egoSlices) &&
+                            res.egoSlices.length > 0
+                        ) {
+                            tile.egoRowMaskSlices = res.egoSlices;
+                        }
+                    }
+                } else {
+                    this.dropWorkerTileIndex(key);
+                }
+            })();
+
+            const entry = { promise: jobPromise, withCats: wantCats };
+            this.inflightTileIndex.set(key, entry);
+            try {
+                await jobPromise;
+            } finally {
+                if (this.inflightTileIndex.get(key) === entry) {
+                    this.inflightTileIndex.delete(key);
+                }
+            }
+            return;
+        }
+    }
+
+    private async ensureActiveTilesIndexed(needCategories: boolean): Promise<void> {
         if (this.destroyed) return;
-        const missingKeys: string[] = [];
+        const wantCats = needCategories && this.catCols.length > 0;
+        const targetKeys: string[] = [];
         for (const key of this.activeTiles.keys()) {
-            if (!this.idxKeys.has(key)) {
-                missingKeys.push(key);
+            if (!this.isTileIndexed(key, wantCats) || this.inflightTileIndex.has(key)) {
+                targetKeys.push(key);
             }
         }
-        if (missingKeys.length === 0) return;
+        if (targetKeys.length === 0) return;
 
-        const concurrency = Math.max(1, Math.min(6, missingKeys.length));
+        const concurrency = Math.max(1, Math.min(6, targetKeys.length));
         let cursor = 0;
         await Promise.all(
             Array.from({ length: concurrency }, async () => {
-                while (cursor < missingKeys.length && !this.destroyed) {
-                    const key = missingKeys[cursor++];
-                    if (!this.activeTiles.has(key)) continue;
-                    const { z, tileId } = parseKeyTileId(key);
-                    const laneIndices = this.v02Lanes ? this.indexLanes() : undefined;
-                    const rawSlices = await this.requestPieces(
-                        z,
-                        tileId,
-                        key,
-                        laneIndices ?? [0],
-                        z <= 2 ? 400 : 200,
-                        undefined,
-                        true,
-                        true
-                    );
-                    if (!rawSlices || rawSlices.every((s) => !s) || this.destroyed || !this.activeTiles.has(key)) {
-                        continue;
-                    }
-
-                    const { copies, transfers } = prepareSliceTransfers(rawSlices);
-                    const res = await this.sendRpc(
-                        { action: 'index_tile_rowids', key, buffers: copies, laneIndices },
-                        transfers
-                    );
-                    if (this.destroyed) break;
-                    if (this.activeTiles.has(key)) {
-                        this.idxKeys.add(key);
-                        if (typeof res.rowIndexBytes === 'number' && res.rowIndexBytes > 0) {
-                            this.idxBytes.set(key, res.rowIndexBytes);
-                        }
-                        const t = this.activeTiles.get(key);
-                        if (t) {
-                            if (
-                                this.hasActiveRowIdFilter &&
-                                Array.isArray(res.slices) &&
-                                res.slices.length > 0
-                            ) {
-                                t.rowMaskSlices = res.slices;
-                                if (res.catBitsets) t.rowMaskCatBitsets = res.catBitsets;
-                            }
-                            if (
-                                this.hasEgoFilt &&
-                                Array.isArray(res.egoSlices) &&
-                                res.egoSlices.length > 0
-                            ) {
-                                t.egoRowMaskSlices = res.egoSlices;
-                            }
-                        }
-                    } else {
-                        this.dropWTile(key);
-                    }
+                while (cursor < targetKeys.length && !this.destroyed) {
+                    const key = targetKeys[cursor++];
+                    await this.indexSingleTile(key, wantCats);
                 }
             })
         );
     }
 
-    private enqFilt<T>(fn: () => Promise<T>): Promise<T> {
-        const run = this.filtQ.then(fn, fn);
-        this.filtQ = run.then(
+    private enqueueFilterOp<T>(fn: () => Promise<T>): Promise<T> {
+        const run = this.filterOpQueue.then(fn, fn);
+        this.filterOpQueue = run.then(
             () => undefined,
             () => undefined
         );
@@ -1202,17 +1355,17 @@ export class PMTilesClient {
                 inputRowCount: 0,
             });
         }
-        const myGen = ++this.uFiltGen;
+        const myGen = ++this.userFilterGeneration;
         if (ids === null) {
             this.hasActiveRowIdFilter = false;
             this.clearMasks(false);
         }
-        return this.enqFilt(() =>
+        return this.enqueueFilterOp(() =>
             this.execRowIdFilter(false, ids, probeRowIds, myGen)
         );
     }
 
-    private async clrWFilt(
+    private async clearWorkerFilter(
         action: 'set_rowid_filter' | 'set_ego_rowid_filter'
     ): Promise<boolean> {
         const responses = await Promise.all(
@@ -1238,7 +1391,7 @@ export class PMTilesClient {
         const action = isEgo ? 'set_ego_rowid_filter' : 'set_rowid_filter';
         const isStale = () =>
             this.destroyed ||
-            myGen !== (isEgo ? this.eFiltGen : this.uFiltGen);
+            myGen !== (isEgo ? this.egoFilterGeneration : this.userFilterGeneration);
         const emptyRes = () => ({
             masks: result,
             catBitsets,
@@ -1249,38 +1402,40 @@ export class PMTilesClient {
         if (isStale()) return emptyRes();
 
         if (ids === null) {
-            if (isEgo) this.hasEgoFilt = false;
+            if (isEgo) this.hasActiveEgoFilter = false;
             else {
                 this.hasActiveRowIdFilter = false;
-                this.filtBytes = 0;
+                this.retainedFilterBytes = 0;
             }
             this.clearMasks(isEgo);
-            const hasAny = await this.clrWFilt(action);
+            const hasAny = await this.clearWorkerFilter(action);
             if (isStale()) return emptyRes();
             this.clearMasks(isEgo);
             if (
                 !hasAny &&
                 !this.retainRowIds &&
                 !this.hasActiveRowIdFilter &&
-                !this.hasEgoFilt
+                !this.hasActiveEgoFilter
             ) {
-                this.idxKeys.clear();
-                this.idxBytes.clear();
+                this.indexedRowIdTileKeys.clear();
+                this.indexedCatTileKeys.clear();
+                this.tileRowIndexBytes.clear();
             }
             return emptyRes();
         }
 
+        const needCats = !isEgo && this.catCols.length > 0;
         const rawU32 = !isEgo && ids instanceof Uint32Array ? ids : null;
         const rawU64 = ids instanceof BigUint64Array ? ids : null;
         const rawItems = !rawU32 && !rawU64 ? Array.from(ids) : null;
         let inputRowCount = rawU32?.length ?? rawU64?.length ?? 0;
         this.setRetainRowIds(true);
-        await this.ensureIdx();
+        await this.ensureActiveTilesIndexed(needCats);
         if (isStale()) return emptyRes();
-        if (isEgo) this.hasEgoFilt = true;
+        if (isEgo) this.hasActiveEgoFilter = true;
         else {
             this.hasActiveRowIdFilter = true;
-            this.filtBytes =
+            this.retainedFilterBytes =
                 (rawU32?.byteLength ?? rawU64?.byteLength ?? 0) * this.allWorkers.length;
         }
 
@@ -1315,7 +1470,7 @@ export class PMTilesClient {
                         inputRowCount = res.parsedCount;
                     }
                     if (typeof res.parsedBytes === 'number' && rawItems) {
-                        this.filtBytes = res.parsedBytes * this.allWorkers.length;
+                        this.retainedFilterBytes = res.parsedBytes * this.allWorkers.length;
                     }
                     if (res.probeMaskBuffer instanceof ArrayBuffer) {
                         probeMatches = new Uint8Array(res.probeMaskBuffer);
@@ -1345,8 +1500,8 @@ export class PMTilesClient {
                 }
             }
         }
-        if (this.hasUnidx()) {
-            await this.ensureIdx();
+        if (this.hasUnindexedActiveTiles(needCats)) {
+            await this.ensureActiveTilesIndexed(needCats);
             if (isStale()) return emptyRes();
             for (const [k, tile] of this.activeTiles.entries()) {
                 const slices = isEgo ? tile.egoRowMaskSlices : tile.rowMaskSlices;
@@ -1372,12 +1527,12 @@ export class PMTilesClient {
         if (this.destroyed) {
             return Promise.resolve({ masks: new Map(), hasEffectiveMask: false });
         }
-        const myGen = ++this.eFiltGen;
+        const myGen = ++this.egoFilterGeneration;
         if (egoIds === null) {
-            this.hasEgoFilt = false;
+            this.hasActiveEgoFilter = false;
             this.clearMasks(true);
         }
-        return this.enqFilt(() => this.execRowIdFilter(true, egoIds, null, myGen));
+        return this.enqueueFilterOp(() => this.execRowIdFilter(true, egoIds, null, myGen));
     }
 
     /**
@@ -1429,7 +1584,7 @@ export class PMTilesClient {
         if (cap === 0) return emptySel(true);
 
         this.setRetainRowIds(true);
-        await this.ensureIdx();
+        await this.ensureActiveTilesIndexed(false);
         if (this.destroyed) return emptySel();
 
         const visibleKeys = Array.from(this.currentlyVisibleIds);
@@ -1468,7 +1623,7 @@ export class PMTilesClient {
         this.colOrigins = { ...origins };
     }
 
-    private recCols(columns: Record<string, ArrayBuffer> | undefined): void {
+    private recycleColumnBuffers(columns: Record<string, ArrayBuffer> | undefined): void {
         if (!columns) return;
         let currentPoolBytes = 0;
         for (const arr of this.colPool.values()) {
@@ -1498,11 +1653,11 @@ export class PMTilesClient {
      */
     public releaseTileCpuBuffers(tile: TileData): void {
         if (tile.columns) {
-            this.recCols(tile.columns);
+            this.recycleColumnBuffers(tile.columns);
             tile.columns = {};
         }
         if (tile.appendedColumns) {
-            this.recCols(tile.appendedColumns);
+            this.recycleColumnBuffers(tile.appendedColumns);
             delete tile.appendedColumns;
         }
         delete tile.rowMaskSlices;
@@ -1550,7 +1705,7 @@ export class PMTilesClient {
             }
         }
         let workerRowIndexBytes = 0;
-        for (const b of this.idxBytes.values()) {
+        for (const b of this.tileRowIndexBytes.values()) {
             workerRowIndexBytes += b;
         }
         return {
@@ -1569,19 +1724,19 @@ export class PMTilesClient {
                 pooledColumnBytes +
                 this.pickCacheBytes +
                 workerRowIndexBytes +
-                this.filtBytes,
+                this.retainedFilterBytes,
         };
     }
 
-    private recAborted(payload: any) {
+    private recycleAbortedTask(payload: any) {
         if (payload?.pooledColumns) {
-            this.recCols(payload.pooledColumns);
+            this.recycleColumnBuffers(payload.pooledColumns);
         }
     }
 
     private dispatchToWorker(payload: any, transfer: any[], abortSignal?: AbortSignal) {
         if (this.destroyed || abortSignal?.aborted) {
-            this.recAborted(payload);
+            this.recycleAbortedTask(payload);
             return;
         }
         const worker = this.idleWorkers.shift();
@@ -1602,12 +1757,12 @@ export class PMTilesClient {
         }
     }
 
-    private pumpW(worker: Worker) {
+    private pumpWorkerQueue(worker: Worker) {
         if (this.destroyed) return;
         while (this.pendingTasks.length > 0) {
             const task = this.pendingTasks.shift()!;
             if (task.abortSignal?.aborted) {
-                this.recAborted(task.payload);
+                this.recycleAbortedTask(task.payload);
                 continue;
             }
             if (task.payload.reqId) {
@@ -1623,23 +1778,55 @@ export class PMTilesClient {
     private dropTile(key: string): void {
         const tile = this.activeTiles.get(key);
         if (tile) {
-            this.recCols(tile.columns);
-            this.recCols(tile.appendedColumns);
+            this.recycleColumnBuffers(tile.columns);
+            this.recycleColumnBuffers(tile.appendedColumns);
             tile.columns = {};
             delete tile.appendedColumns;
         }
         this.appendCtrls.get(key)?.ctrl.abort();
         this.appendCtrls.delete(key);
         this.tileCols.delete(key);
-        this.dropWTile(key);
+        const keyPrefix = `${key}\0`;
+        for (const bKey of Array.from(this.colBackoff.keys())) {
+            if (bKey.startsWith(keyPrefix)) this.colBackoff.delete(bKey);
+        }
+        this.dropWorkerTileIndex(key);
         this.activeTiles.delete(key);
         this.lastSeenTimestamp.delete(key);
     }
 
-    public setRequestedColumns(cols: string[]) {
+    private pruneInactiveColumnState(nextSet: Set<string>, resetExhausted = false): void {
+        for (const pooledCol of Array.from(this.colPool.keys())) {
+            if (!nextSet.has(pooledCol)) {
+                this.colPool.delete(pooledCol);
+            }
+        }
+        for (const bKey of Array.from(this.colBackoff.keys())) {
+            const sep = bKey.indexOf('\0');
+            const col = sep >= 0 ? bKey.slice(sep + 1) : '';
+            if (!nextSet.has(col)) {
+                this.colBackoff.delete(bKey);
+            } else if (
+                resetExhausted &&
+                (this.colBackoff.get(bKey)?.attempts ?? 0) >= MAX_TILE_FAILURE_ATTEMPTS
+            ) {
+                this.colBackoff.delete(bKey);
+            }
+        }
+    }
+
+    public setRequestedColumns(cols: string[], resetExhaustedFailures = false) {
         const normalized = cols.includes('xy_u16') ? [...cols] : ['xy_u16', ...cols];
+        const nextSet = new Set(normalized);
         if (this.v02Lanes && (this.activeTiles.size > 0 || this.loadingTiles.size > 0)) {
+            this.pruneInactiveColumnState(nextSet, resetExhaustedFailures);
             this.requestedColumns = normalized;
+            for (const [key, entry] of Array.from(this.appendCtrls.entries())) {
+                if (!this.currentlyVisibleIds.has(key) || !this.activeTiles.has(key)) {
+                    entry.ctrl.abort();
+                    this.appendCtrls.delete(key);
+                }
+            }
             let rank = this.currentlyVisibleIds.size;
             for (const key of this.currentlyVisibleIds) {
                 if (this.activeTiles.has(key)) {
@@ -1665,15 +1852,11 @@ export class PMTilesClient {
         }
 
         // Prune buffer pools for columns that are no longer active when resetting tiles
-        const nextSet = new Set(normalized);
-        for (const pooledCol of Array.from(this.colPool.keys())) {
-            if (!nextSet.has(pooledCol)) {
-                this.colPool.delete(pooledCol);
-            }
-        }
+        this.pruneInactiveColumnState(nextSet, true);
 
         // F-09: Notify GPU store to unload every active tile BEFORE recycling/clearing buffers!
         this.requestedColumns = normalized;
+        this.emittedZeroTilesError = false;
         if (this.onTileUnloaded) {
             for (const key of this.activeTiles.keys()) {
                 this.onTileUnloaded(key);
@@ -1684,24 +1867,119 @@ export class PMTilesClient {
             this.dropTile(key);
         }
         this.backoff.clear();
+        this.colBackoff.clear();
         this.cacheChanged = true;
         this.loadingTiles.clear();
         this.abortPendingWork();
         this.clearRawPickTileCache(true, false);
     }
 
+    private recordTileColumnFailure(
+        key: string,
+        cols: ReadonlyArray<string>,
+        rawErr: unknown
+    ): void {
+        if (this.destroyed || cols.length === 0) return;
+        const err = rawErr instanceof Error ? rawErr : new Error(String(rawErr));
+        let minDelayMs = Infinity;
+        let maxAttempts = 0;
+        const now = performance.now();
+        for (const col of cols) {
+            const bKey = `${key}\0${col}`;
+            const prev = this.colBackoff.get(bKey);
+            const attempts = (prev?.attempts ?? 0) + 1;
+            if (attempts > maxAttempts) maxAttempts = attempts;
+            if (attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
+                this.colBackoff.set(bKey, {
+                    attempts,
+                    nextRetryAt: Infinity,
+                    lastError: err,
+                });
+            } else {
+                const delayMs = Math.min(
+                    16_000,
+                    BASE_RETRY_DELAY_MS * Math.pow(2, attempts - 1)
+                );
+                if (delayMs < minDelayMs) minDelayMs = delayMs;
+                this.colBackoff.set(bKey, {
+                    attempts,
+                    nextRetryAt: now + delayMs,
+                    lastError: err,
+                });
+            }
+        }
+        const colLabel = cols.join(', ');
+        if (maxAttempts >= MAX_TILE_FAILURE_ATTEMPTS) {
+            console.warn(
+                `[ArrowTiles] Column '${colLabel}' on tile ${key} failed ${maxAttempts} times; skipping column on this tile:`,
+                err
+            );
+            this.cacheChanged = true;
+        } else {
+            console.warn(
+                `[ArrowTiles] Transient failure loading column '${colLabel}' on tile ${key} (attempt ${maxAttempts}/${MAX_TILE_FAILURE_ATTEMPTS}, retry in ${minDelayMs}ms):`,
+                err
+            );
+            const timer = setTimeout(() => {
+                this.retryTimers.delete(timer);
+                if (!this.destroyed) {
+                    this.cacheChanged = true;
+                }
+            }, minDelayMs);
+            this.retryTimers.add(timer);
+        }
+    }
+
+    private attachDecodedAppendColumns(
+        key: string,
+        newCols: Record<string, ArrayBuffer>
+    ): void {
+        const tile = this.activeTiles.get(key);
+        if (!tile) {
+            this.recycleColumnBuffers(newCols);
+            return;
+        }
+        let resSet = this.tileCols.get(key);
+        if (!resSet) {
+            resSet = new Set<string>();
+            this.tileCols.set(key, resSet);
+        }
+        for (const col of Object.keys(newCols)) {
+            resSet.add(col);
+            this.colBackoff.delete(`${key}\0${col}`);
+        }
+        if (!tile.uploadedToGpu && tile.needsUpdate) {
+            tile.columns = { ...tile.columns, ...newCols };
+        } else {
+            tile.appendedColumns = { ...(tile.appendedColumns ?? {}), ...newCols };
+            tile.needsColumnAppend = true;
+        }
+        this.cacheChanged = true;
+        if (this.onTileLoaded) this.onTileLoaded(tile);
+    }
+
     private ensureTileColumns(key: string, priority: number): void {
         if (this.destroyed || !this.v02Lanes || !this.activeTiles.has(key)) return;
         const resident = this.tileCols.get(key);
-        const missing = this.requestedColumns.filter(
-            (c) =>
-                c !== 'xy_u16' &&
-                c !== 'x_u16' &&
-                c !== 'y_u16' &&
-                this.colToLane.has(c) &&
-                !resident?.has(c)
-        );
-        if (missing.length === 0) {
+        const now = performance.now();
+        const missingReady: string[] = [];
+        for (const c of this.requestedColumns) {
+            if (
+                c === 'xy_u16' ||
+                c === 'x_u16' ||
+                c === 'y_u16' ||
+                !this.colToLane.has(c) ||
+                resident?.has(c)
+            ) {
+                continue;
+            }
+            const bo = this.colBackoff.get(`${key}\0${c}`);
+            if (bo && (bo.attempts >= MAX_TILE_FAILURE_ATTEMPTS || now < bo.nextRetryAt)) {
+                continue;
+            }
+            missingReady.push(c);
+        }
+        if (missingReady.length === 0) {
             const old = this.appendCtrls.get(key);
             if (old) {
                 old.ctrl.abort();
@@ -1709,7 +1987,7 @@ export class PMTilesClient {
             }
             return;
         }
-        const sig = missing.slice().sort().join(',');
+        const sig = missingReady.slice().sort().join(',');
         const cur = this.appendCtrls.get(key);
         if (cur && cur.sig === sig) return;
         if (cur) {
@@ -1719,57 +1997,173 @@ export class PMTilesClient {
 
         const ctrl = new AbortController();
         this.appendCtrls.set(key, { ctrl, sig });
-        const laneIndices = this.colsToLanes(missing);
+        const laneToCols = new Map<number, string[]>();
+        for (const col of missingReady) {
+            const lIdx = this.colToLane.get(col)!;
+            let list = laneToCols.get(lIdx);
+            if (!list) {
+                list = [];
+                laneToCols.set(lIdx, list);
+            }
+            list.push(col);
+        }
+        const laneIndices = Array.from(laneToCols.keys()).sort((a, b) => a - b);
         const { z, tileId } = parseKeyTileId(key);
         const t0 = performance.now();
         const wasWarm = this.directoryWarm;
 
         void (async () => {
             try {
-                const payloads = await this.requestPieces(
-                    z,
-                    tileId,
-                    key,
-                    laneIndices,
-                    priority,
-                    ctrl.signal,
-                    true,
-                    true
+                const settled = await Promise.allSettled(
+                    laneIndices.map((lIdx) =>
+                        this.fetchSingleV02Piece(
+                            z,
+                            tileId,
+                            lIdx,
+                            key,
+                            priority,
+                            ctrl.signal,
+                            true,
+                            true
+                        )
+                    )
                 );
                 if (this.destroyed || ctrl.signal.aborted || !this.activeTiles.has(key)) return;
-                if (payloads.every((p) => !p)) return;
-                const newCols = (await this.parseInW(
-                    key,
-                    payloads,
-                    t0,
-                    performance.now(),
-                    wasWarm,
-                    ctrl.signal,
-                    laneIndices,
-                    missing,
-                    true
-                )) as unknown as Record<string, ArrayBuffer>;
-                if (this.destroyed || ctrl.signal.aborted || !this.activeTiles.has(key)) {
-                    this.recCols(newCols);
-                    return;
+
+                const readyLanes: { laneIdx: number; buf: ArrayBuffer; cols: string[] }[] = [];
+                for (let i = 0; i < laneIndices.length; i++) {
+                    const lIdx = laneIndices[i];
+                    const colsForLane = laneToCols.get(lIdx)!;
+                    const outcome = settled[i];
+                    if (outcome.status === 'rejected') {
+                        if (outcome.reason?.name === 'AbortError' || ctrl.signal.aborted) {
+                            return;
+                        }
+                        this.evictPickPiece(key, lIdx);
+                        this.recordTileColumnFailure(key, colsForLane, outcome.reason);
+                    } else if (!outcome.value) {
+                        const laneName = this.v02Lanes?.[lIdx]?.name ?? String(lIdx);
+                        this.recordTileColumnFailure(
+                            key,
+                            colsForLane,
+                            new Error(
+                                `ArrowTiles v0.2 tile ${key} is missing piece for column '${colsForLane.join(', ')}' (lane '${laneName}')`
+                            )
+                        );
+                    } else {
+                        readyLanes.push({
+                            laneIdx: lIdx,
+                            buf: outcome.value,
+                            cols: colsForLane,
+                        });
+                    }
                 }
-                const tile = this.activeTiles.get(key)!;
-                let resSet = this.tileCols.get(key);
-                if (!resSet) {
-                    resSet = new Set<string>();
-                    this.tileCols.set(key, resSet);
-                }
-                for (const c of Object.keys(newCols)) resSet.add(c);
-                if (!tile.uploadedToGpu && tile.needsUpdate) {
-                    tile.columns = { ...tile.columns, ...newCols };
+                if (readyLanes.length === 0) return;
+
+                const tNetEnd = performance.now();
+                if (readyLanes.length === 1) {
+                    const fl = readyLanes[0];
+                    try {
+                        const newCols = (await this.parseInWorker(
+                            key,
+                            [fl.buf],
+                            t0,
+                            tNetEnd,
+                            wasWarm,
+                            ctrl.signal,
+                            [fl.laneIdx],
+                            fl.cols,
+                            true
+                        )) as unknown as Record<string, ArrayBuffer>;
+                        if (this.destroyed || ctrl.signal.aborted || !this.activeTiles.has(key)) {
+                            this.recycleColumnBuffers(newCols);
+                            return;
+                        }
+                        this.attachDecodedAppendColumns(key, newCols);
+                    } catch (err: any) {
+                        if (
+                            this.destroyed ||
+                            ctrl.signal.aborted ||
+                            err?.name === 'AbortError'
+                        ) {
+                            return;
+                        }
+                        this.evictPickPiece(key, fl.laneIdx);
+                        this.recordTileColumnFailure(key, fl.cols, err);
+                    }
                 } else {
-                    tile.appendedColumns = { ...(tile.appendedColumns ?? {}), ...newCols };
-                    tile.needsColumnAppend = true;
+                    const batchLanes = readyLanes.map((r) => r.laneIdx);
+                    const batchBufs = readyLanes.map((r) => r.buf);
+                    const batchCols = readyLanes.flatMap((r) => r.cols);
+                    try {
+                        const newCols = (await this.parseInWorker(
+                            key,
+                            batchBufs,
+                            t0,
+                            tNetEnd,
+                            wasWarm,
+                            ctrl.signal,
+                            batchLanes,
+                            batchCols,
+                            true
+                        )) as unknown as Record<string, ArrayBuffer>;
+                        if (this.destroyed || ctrl.signal.aborted || !this.activeTiles.has(key)) {
+                            this.recycleColumnBuffers(newCols);
+                            return;
+                        }
+                        this.attachDecodedAppendColumns(key, newCols);
+                    } catch (batchErr: any) {
+                        if (
+                            this.destroyed ||
+                            ctrl.signal.aborted ||
+                            batchErr?.name === 'AbortError'
+                        ) {
+                            return;
+                        }
+                        // Isolate which lane(s) in the multi-lane append failed so healthy lanes still upload
+                        for (const fl of readyLanes) {
+                            if (
+                                this.destroyed ||
+                                ctrl.signal.aborted ||
+                                !this.activeTiles.has(key)
+                            ) {
+                                return;
+                            }
+                            try {
+                                const singleCols = (await this.parseInWorker(
+                                    key,
+                                    [fl.buf],
+                                    t0,
+                                    performance.now(),
+                                    wasWarm,
+                                    ctrl.signal,
+                                    [fl.laneIdx],
+                                    fl.cols,
+                                    true
+                                )) as unknown as Record<string, ArrayBuffer>;
+                                if (
+                                    this.destroyed ||
+                                    ctrl.signal.aborted ||
+                                    !this.activeTiles.has(key)
+                                ) {
+                                    this.recycleColumnBuffers(singleCols);
+                                    return;
+                                }
+                                this.attachDecodedAppendColumns(key, singleCols);
+                            } catch (singleErr: any) {
+                                if (
+                                    this.destroyed ||
+                                    ctrl.signal.aborted ||
+                                    singleErr?.name === 'AbortError'
+                                ) {
+                                    return;
+                                }
+                                this.evictPickPiece(key, fl.laneIdx);
+                                this.recordTileColumnFailure(key, fl.cols, singleErr);
+                            }
+                        }
+                    }
                 }
-                this.cacheChanged = true;
-                if (this.onTileLoaded) this.onTileLoaded(tile);
-            } catch {
-                // Ignore expected abort or transient piece failure
             } finally {
                 if (this.appendCtrls.get(key)?.ctrl === ctrl) {
                     this.appendCtrls.delete(key);
@@ -1790,7 +2184,7 @@ export class PMTilesClient {
         signal?: AbortSignal,
         options?: {
             mode?: 'hover' | 'full';
-            columns?: ReadonlyArray<string>;
+            columns?: ReadonlyArray<string> | 'all';
             fallbackXY?: { xU16: number; yU16: number };
         }
     ): Promise<DecodedTileRow | null> {
@@ -1801,8 +2195,8 @@ export class PMTilesClient {
         let laneIndices: number[] | undefined;
         let fullWorkerCacheKey: string | undefined;
         if (this.v02Lanes) {
-            const isHover = options?.mode === 'hover';
-            if (isHover) {
+            const isScopedHover = options?.mode === 'hover' && options.columns !== 'all';
+            if (isScopedHover) {
                 const set = new Set<number>();
                 if (this.rowIdLane >= 0) set.add(this.rowIdLane);
                 if (
@@ -1874,7 +2268,14 @@ export class PMTilesClient {
             transfers,
             undefined,
             signal
-        );
+        ).catch((err) => {
+            if (err?.name !== 'AbortError' && !signal?.aborted) {
+                for (const lIdx of laneIndices ?? [0]) {
+                    this.evictPickPiece(tileKey, lIdx);
+                }
+            }
+            throw err;
+        });
     }
 
     public destroy() {
@@ -1898,6 +2299,7 @@ export class PMTilesClient {
         this.loadingTiles.clear();
         this.colPool.clear();
         this.backoff.clear();
+        this.colBackoff.clear();
         this.deadTiles.clear();
     }
 
@@ -1916,6 +2318,17 @@ export class PMTilesClient {
             data.action === 'get_schema' ||
             data.action === 'inspect_archive_metadata'
         ) {
+            if (
+                data.action === 'index_tile_rowids' &&
+                !data.error &&
+                typeof data.key === 'string'
+            ) {
+                for (const w of this.allWorkers) {
+                    if (w !== worker) {
+                        w.postMessage({ action: 'drop_tile', key: data.key });
+                    }
+                }
+            }
             const resolver = this.rowDecodeResolvers.get(data.id);
             if (resolver) {
                 this.rowDecodeResolvers.delete(data.id);
@@ -1929,7 +2342,7 @@ export class PMTilesClient {
                 data.action === 'get_schema' ||
                 data.action === 'inspect_archive_metadata'
             ) {
-                this.pumpW(worker);
+                this.pumpWorkerQueue(worker);
             }
             return;
         }
@@ -1950,9 +2363,9 @@ export class PMTilesClient {
                     req.resolve(data.columns);
                 }
             } else {
-                this.recCols(data.columns);
+                this.recycleColumnBuffers(data.columns);
             }
-            this.pumpW(worker);
+            this.pumpWorkerQueue(worker);
             return;
         }
 
@@ -1982,7 +2395,7 @@ export class PMTilesClient {
                     } as DecodedTileRow);
                 }
             }
-            this.pumpW(worker);
+            this.pumpWorkerQueue(worker);
             return;
         }
 
@@ -2004,8 +2417,11 @@ export class PMTilesClient {
                     this.onDictionariesLoaded(data.dictionaries);
                 }
                 if (typeof data.rowIndexBytes === 'number' && data.rowIndexBytes > 0) {
-                    this.idxKeys.add(data.key);
-                    this.idxBytes.set(data.key, data.rowIndexBytes);
+                    this.indexedRowIdTileKeys.add(data.key);
+                    if (!this.v02Lanes || Boolean(data.rowIndexHasAllCats)) {
+                        this.indexedCatTileKeys.add(data.key);
+                    }
+                    this.tileRowIndexBytes.set(data.key, data.rowIndexBytes);
                     for (const w of this.allWorkers) {
                         if (w !== worker) {
                             w.postMessage({ action: 'drop_tile', key: data.key });
@@ -2028,7 +2444,7 @@ export class PMTilesClient {
                                   : {}),
                           }
                         : {}),
-                    ...(this.hasEgoFilt &&
+                    ...(this.hasActiveEgoFilter &&
                     Array.isArray(data.egoRowMaskSlices) &&
                     data.egoRowMaskSlices.length > 0
                         ? { egoRowMaskSlices: data.egoRowMaskSlices }
@@ -2065,11 +2481,11 @@ export class PMTilesClient {
             // Request was aborted before worker responded — drop any cached row index on that worker
             if (typeof data.key === 'string') {
                 worker.postMessage({ action: 'drop_tile', key: data.key });
-                this.dropWTile(data.key);
+                this.dropWorkerTileIndex(data.key);
             }
-            this.recCols(data.columns);
+            this.recycleColumnBuffers(data.columns);
         }
-        this.pumpW(worker);
+        this.pumpWorkerQueue(worker);
     }
 
     private visibleTilesBuf: TileData[] = [];
@@ -2246,7 +2662,7 @@ export class PMTilesClient {
         return evicted;
     }
 
-    private parseInW(
+    private parseInWorker(
         key: string,
         dataArray: (Uint8Array | ArrayBuffer | null)[],
         t0: number,
@@ -2255,7 +2671,8 @@ export class PMTilesClient {
         signal: AbortSignal,
         laneIndices?: ReadonlyArray<number>,
         explicitCols?: ReadonlyArray<string>,
-        isAppend = false
+        isAppend = false,
+        retainRowIdsOverride?: boolean
     ): Promise<TileData> {
         return new Promise((resolve, reject) => {
             const reqId = `req_${++this.nextReqId}`;
@@ -2315,6 +2732,16 @@ export class PMTilesClient {
                 }
             }
 
+            const shouldRetainRowIds =
+                !isAppend &&
+                (retainRowIdsOverride !== undefined
+                    ? retainRowIdsOverride
+                    : this.v02Lanes
+                      ? this.hasActiveRowIdFilter || this.hasActiveEgoFilter
+                      : this.retainRowIds ||
+                        this.hasActiveRowIdFilter ||
+                        this.hasActiveEgoFilter);
+
             const payload = {
                 action: isAppend ? 'decode_append' : 'decode',
                 reqId,
@@ -2324,14 +2751,24 @@ export class PMTilesClient {
                 requestedColumns: colsToDecode,
                 pooledColumns,
                 colOrigins: this.colOrigins,
-                retainRowIds:
-                    !isAppend &&
-                    (this.retainRowIds ||
-                        this.hasActiveRowIdFilter ||
-                        this.hasEgoFilt),
+                retainRowIds: shouldRetainRowIds,
             };
             this.dispatchToWorker(payload, transferables, signal);
         });
+    }
+
+    private commitLoadedTile(key: string, tileData: TileData, priority: number): void {
+        this.backoff.delete(key);
+        this.emittedZeroTilesError = false;
+        this.activeTiles.set(key, tileData);
+        if (this.v02Lanes) {
+            this.tileCols.set(key, new Set(Object.keys(tileData.columns)));
+            if (this.currentlyVisibleIds.has(key)) {
+                this.ensureTileColumns(key, priority);
+            }
+        }
+        this.cacheChanged = true;
+        if (this.onTileLoaded) this.onTileLoaded(tileData);
     }
 
     private async loadTile(
@@ -2355,49 +2792,272 @@ export class PMTilesClient {
             const wasDirectoryWarm = this.directoryWarm;
             const t0 = performance.now();
             const colsSnap = [...this.requestedColumns];
-            const laneIndices = this.v02Lanes ? this.loadLanes() : undefined;
-            const payloads = await this.requestPieces(
-                z,
-                zxyToTileId(z, x, y),
-                key,
-                laneIndices ?? [0],
-                priority,
-                abortController.signal,
-                true,
-                true
+            const tileId = zxyToTileId(z, x, y);
+
+            if (!this.v02Lanes) {
+                const payloads = await this.requestPieces(
+                    z,
+                    tileId,
+                    key,
+                    [0],
+                    priority,
+                    abortController.signal,
+                    true,
+                    true
+                );
+                if (this.destroyed || abortController.signal.aborted) return;
+                const tNetEnd = performance.now();
+                if (payloads[0]) {
+                    let tileData: TileData;
+                    try {
+                        tileData = await this.parseInWorker(
+                            key,
+                            payloads,
+                            t0,
+                            tNetEnd,
+                            wasDirectoryWarm,
+                            abortController.signal,
+                            undefined,
+                            colsSnap,
+                            false
+                        );
+                    } catch (err: any) {
+                        if (err?.name !== 'AbortError' && !abortController.signal.aborted) {
+                            this.evictPickPiece(key, 0);
+                        }
+                        throw err;
+                    }
+                    if (this.destroyed || abortController.signal.aborted) {
+                        this.recycleColumnBuffers(tileData.columns);
+                        return;
+                    }
+                    this.commitLoadedTile(key, tileData, priority);
+                } else {
+                    this.backoff.delete(key);
+                    this.knownEmptyTiles.add(key);
+                }
+                return;
+            }
+
+            // v0.2 lanes path:
+            // - Genuinely empty tile iff every requested piece is null (`knownEmptyTiles`)
+            // - Missing piece in directory (some null, some non-null) -> failed tile with warning!
+            // - Network / decode failure on an attribute lane while `placeLane` (`xy_u16`) succeeded ->
+            //   keep `xy_u16` alive in `activeTiles` and count failure per (tile, column) in `colBackoff`!
+            const withRowFilter = this.hasActiveRowIdFilter;
+            const withEgoFilter = this.hasActiveEgoFilter;
+            const laneIndices = this.loadLanes(colsSnap, withRowFilter, withEgoFilter);
+            const settled = await Promise.allSettled(
+                laneIndices.map((lIdx) =>
+                    this.fetchSingleV02Piece(
+                        z,
+                        tileId,
+                        lIdx,
+                        key,
+                        priority,
+                        abortController.signal,
+                        true,
+                        true
+                    )
+                )
             );
             if (this.destroyed || abortController.signal.aborted) return;
             const tNetEnd = performance.now();
-            if (payloads[0]) {
-                const tileData = await this.parseInW(
-                    key,
-                    payloads,
-                    t0,
-                    tNetEnd,
-                    wasDirectoryWarm,
-                    abortController.signal,
-                    laneIndices,
-                    colsSnap,
-                    false
+
+            const hasRejection = settled.some((r) => r.status === 'rejected');
+            if (!hasRejection) {
+                const payloads = settled.map(
+                    (r) => (r as PromiseFulfilledResult<ArrayBuffer | null>).value
                 );
-                if (this.destroyed || abortController.signal.aborted) {
-                    this.recCols(tileData.columns);
+                if (payloads.every((p) => !p)) {
+                    this.backoff.delete(key);
+                    this.knownEmptyTiles.add(key);
                     return;
                 }
-                this.backoff.delete(key);
-                this.activeTiles.set(key, tileData);
-                if (this.v02Lanes) {
-                    this.tileCols.set(key, new Set(Object.keys(tileData.columns)));
-                    if (this.currentlyVisibleIds.has(key)) {
-                        this.ensureTileColumns(key, priority);
+                const missingIdx = payloads.findIndex((p) => !p);
+                if (missingIdx >= 0) {
+                    const mLane = laneIndices[missingIdx];
+                    const mName = this.v02Lanes[mLane]?.name ?? String(mLane);
+                    throw new Error(
+                        `ArrowTiles v0.2 tile ${key} is missing piece for lane '${mName}'`
+                    );
+                }
+                let tileData: TileData;
+                try {
+                    tileData = await this.parseInWorker(
+                        key,
+                        payloads,
+                        t0,
+                        tNetEnd,
+                        wasDirectoryWarm,
+                        abortController.signal,
+                        laneIndices,
+                        colsSnap,
+                        false,
+                        withRowFilter || withEgoFilter
+                    );
+                } catch (decodeErr: any) {
+                    if (
+                        this.destroyed ||
+                        abortController.signal.aborted ||
+                        decodeErr?.name === 'AbortError'
+                    ) {
+                        return;
+                    }
+                    const placePos = laneIndices.indexOf(this.placeLane);
+                    if (placePos < 0 || laneIndices.length <= 1) {
+                        for (const lIdx of laneIndices) this.evictPickPiece(key, lIdx);
+                        throw decodeErr;
+                    }
+                    // Test whether `placeLane` itself is intact so an attribute-only corrupt piece
+                    // never poisons `deadTiles` for this tile!
+                    let baseTile: TileData;
+                    try {
+                        baseTile = await this.parseInWorker(
+                            key,
+                            [payloads[placePos]],
+                            t0,
+                            tNetEnd,
+                            wasDirectoryWarm,
+                            abortController.signal,
+                            [this.placeLane],
+                            ['xy_u16'],
+                            false,
+                            false
+                        );
+                    } catch (placeErr: any) {
+                        for (const lIdx of laneIndices) this.evictPickPiece(key, lIdx);
+                        throw placeErr;
+                    }
+                    if (this.destroyed || abortController.signal.aborted) {
+                        this.recycleColumnBuffers(baseTile.columns);
+                        return;
+                    }
+                    for (let i = 0; i < laneIndices.length; i++) {
+                        const lIdx = laneIndices[i];
+                        if (lIdx === this.placeLane) continue;
+                        const laneCols = colsSnap.filter(
+                            (c) =>
+                                c !== 'xy_u16' &&
+                                c !== 'x_u16' &&
+                                c !== 'y_u16' &&
+                                this.colToLane.get(c) === lIdx
+                        );
+                        if (laneCols.length === 0) {
+                            this.evictPickPiece(key, lIdx);
+                            continue;
+                        }
+                        try {
+                            const extraCols = (await this.parseInWorker(
+                                key,
+                                [payloads[i]],
+                                t0,
+                                performance.now(),
+                                wasDirectoryWarm,
+                                abortController.signal,
+                                [lIdx],
+                                laneCols,
+                                true
+                            )) as unknown as Record<string, ArrayBuffer>;
+                            if (this.destroyed || abortController.signal.aborted) {
+                                this.recycleColumnBuffers(baseTile.columns);
+                                this.recycleColumnBuffers(extraCols);
+                                return;
+                            }
+                            baseTile.columns = { ...baseTile.columns, ...extraCols };
+                        } catch (laneErr: any) {
+                            if (
+                                this.destroyed ||
+                                abortController.signal.aborted ||
+                                laneErr?.name === 'AbortError'
+                            ) {
+                                this.recycleColumnBuffers(baseTile.columns);
+                                return;
+                            }
+                            this.evictPickPiece(key, lIdx);
+                            this.recordTileColumnFailure(key, laneCols, laneErr);
+                        }
+                    }
+                    this.commitLoadedTile(key, baseTile, priority);
+                    return;
+                }
+                if (this.destroyed || abortController.signal.aborted) {
+                    this.recycleColumnBuffers(tileData.columns);
+                    return;
+                }
+                this.commitLoadedTile(key, tileData, priority);
+                return;
+            }
+
+            // At least one lane fetch rejected: check if any was an abort, or if `placeLane` itself failed
+            for (const r of settled) {
+                if (r.status === 'rejected' && r.reason?.name === 'AbortError') return;
+            }
+            const placePos = laneIndices.indexOf(this.placeLane);
+            if (placePos < 0 || settled[placePos].status === 'rejected') {
+                const errReason =
+                    placePos >= 0 && settled[placePos].status === 'rejected'
+                        ? (settled[placePos] as PromiseRejectedResult).reason
+                        : (settled.find((r) => r.status === 'rejected') as PromiseRejectedResult)
+                              .reason;
+                throw errReason;
+            }
+            const placeBuf = (settled[placePos] as PromiseFulfilledResult<ArrayBuffer | null>)
+                .value;
+            if (!placeBuf) {
+                const hasAnyPresent = settled.some(
+                    (r) => r.status === 'fulfilled' && Boolean(r.value)
+                );
+                if (!hasAnyPresent) {
+                    this.backoff.delete(key);
+                    this.knownEmptyTiles.add(key);
+                    return;
+                }
+                const placeName = this.v02Lanes[this.placeLane]?.name ?? String(this.placeLane);
+                throw new Error(
+                    `ArrowTiles v0.2 tile ${key} is missing piece for lane '${placeName}'`
+                );
+            }
+
+            // `placeLane` succeeded while one or more attribute lanes rejected:
+            // commit `xy_u16` to `activeTiles` and record per-(tile, column) failures!
+            const baseTile = await this.parseInWorker(
+                key,
+                [placeBuf],
+                t0,
+                tNetEnd,
+                wasDirectoryWarm,
+                abortController.signal,
+                [this.placeLane],
+                ['xy_u16'],
+                false,
+                false
+            );
+            if (this.destroyed || abortController.signal.aborted) {
+                this.recycleColumnBuffers(baseTile.columns);
+                return;
+            }
+            for (let i = 0; i < laneIndices.length; i++) {
+                if (settled[i].status === 'rejected') {
+                    const failedLane = laneIndices[i];
+                    this.evictPickPiece(key, failedLane);
+                    const failedCols = colsSnap.filter(
+                        (c) =>
+                            c !== 'xy_u16' &&
+                            c !== 'x_u16' &&
+                            c !== 'y_u16' &&
+                            this.colToLane.get(c) === failedLane
+                    );
+                    if (failedCols.length > 0) {
+                        this.recordTileColumnFailure(
+                            key,
+                            failedCols,
+                            (settled[i] as PromiseRejectedResult).reason
+                        );
                     }
                 }
-                this.cacheChanged = true;
-                if (this.onTileLoaded) this.onTileLoaded(tileData);
-            } else {
-                this.backoff.delete(key);
-                this.knownEmptyTiles.add(key);
             }
+            this.commitLoadedTile(key, baseTile, priority);
         } catch (e: any) {
             if (this.destroyed || e?.name === 'AbortError' || abortController.signal.aborted) {
                 return;
@@ -2433,6 +3093,30 @@ export class PMTilesClient {
             if (this.loadCtrls.get(key) === abortController) {
                 this.loadingTiles.delete(key);
                 this.loadCtrls.delete(key);
+            }
+            if (
+                !this.destroyed &&
+                !this.emittedZeroTilesError &&
+                this.activeTiles.size === 0 &&
+                this.loadingTiles.size === 0 &&
+                this.retryTimers.size === 0 &&
+                this.currentlyVisibleIds.size > 0
+            ) {
+                let allVisibleDead = true;
+                for (const visKey of this.currentlyVisibleIds) {
+                    if (!this.deadTiles.has(visKey)) {
+                        allVisibleDead = false;
+                        break;
+                    }
+                }
+                if (allVisibleDead) {
+                    this.emittedZeroTilesError = true;
+                    this.onError?.(
+                        new Error(
+                            `Failed to load any visible tiles after ${MAX_TILE_FAILURE_ATTEMPTS} attempts.`
+                        )
+                    );
+                }
             }
         }
     }
@@ -2570,10 +3254,14 @@ async function execPieceTier(
         });
 
         await Promise.all(tasks);
-        if (sawEtag && retry.length > 0 && !c.destroyed) {
-            cache.invalidate(src);
-            c.fastFetch?.invalidateLeafCache();
-            await execPieceTier(c, cache, src, retry, isTier0, 1);
+        if (sawEtag && retry.length > 0) {
+            if (c.destroyed) {
+                for (const t of retry) t.reject(abortErr());
+            } else {
+                cache.invalidate(src);
+                c.fastFetch?.invalidateLeafCache();
+                await execPieceTier(c, cache, src, retry, isTier0, 1);
+            }
         }
     };
 

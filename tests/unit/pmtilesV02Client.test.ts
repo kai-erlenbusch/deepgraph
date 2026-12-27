@@ -59,6 +59,13 @@ function installInProcessCodecWorker(): () => void {
         private filtU32: Uint32Array | null = null;
         private filtU64: BigUint64Array | null = null;
 
+        private hasAllCatDicts(idxEntry: WorkerTileRowIndex | null): boolean {
+            if (!idxEntry) return false;
+            const catNames = Object.keys(this.catDicts);
+            if (catNames.length === 0) return true;
+            return catNames.every((c) => Boolean(idxEntry.catCodes?.[c]));
+        }
+
         private parseTables(buffers: any[], laneIndices?: number[]) {
             if (Array.isArray(laneIndices) && this.laneConfigs.length > 0) {
                 return parseLaneTablesFromPayloads(buffers, laneIndices, this.laneConfigs, zstdDec);
@@ -156,7 +163,10 @@ function installInProcessCodecWorker(): () => void {
                 if (data.action === 'index_tile_rowids') {
                     try {
                         let idxEntry = this.cachedRowIdx.get(data.key) ?? null;
-                        if (!idxEntry && Array.isArray(data.buffers)) {
+                        const needsUpgrade =
+                            Boolean(data.forceReindex) ||
+                            (Boolean(data.needCategories) && !this.hasAllCatDicts(idxEntry));
+                        if ((!idxEntry || needsUpgrade) && Array.isArray(data.buffers)) {
                             const tables = this.parseTables(data.buffers, data.laneIndices);
                             idxEntry = extractTileRowIndexFromTables(
                                 tables,
@@ -184,6 +194,7 @@ function installInProcessCodecWorker(): () => void {
                                 catBitsets,
                                 egoSlices: [],
                                 rowIndexBytes: idxEntry?.byteLength ?? 0,
+                                rowIndexHasAllCats: this.hasAllCatDicts(idxEntry),
                             },
                         });
                     } catch (e: any) {
@@ -417,7 +428,14 @@ function installInProcessCodecWorker(): () => void {
                             this.catDicts
                         );
                         let rowIndexBytes = 0;
-                        if (this.retainRowIds || this.hasRowFilt || data.retainRowIds) {
+                        let rowIndexHasAllCats = false;
+                        let rowMaskSlices: ArrayBuffer[] | undefined;
+                        let rowMaskCatBitsets: Record<string, Uint32Array> | undefined;
+                        const shouldIndexOnDecode =
+                            this.laneConfigs.length > 0
+                                ? this.hasRowFilt || Boolean(data.retainRowIds)
+                                : this.retainRowIds || this.hasRowFilt || Boolean(data.retainRowIds);
+                        if (shouldIndexOnDecode) {
                             const idxEntry = extractTileRowIndexFromTables(
                                 tables,
                                 this.catDicts,
@@ -426,6 +444,18 @@ function installInProcessCodecWorker(): () => void {
                             if (idxEntry) {
                                 this.cachedRowIdx.set(data.key, idxEntry);
                                 rowIndexBytes = idxEntry.byteLength;
+                                rowIndexHasAllCats = this.hasAllCatDicts(idxEntry);
+                                if (this.hasRowFilt) {
+                                    rowMaskSlices = compileSlotBitmaskSlices(
+                                        idxEntry,
+                                        this.filtU32,
+                                        this.filtU64
+                                    );
+                                    rowMaskCatBitsets = compileTileCategoryBitsets(
+                                        idxEntry,
+                                        rowMaskSlices
+                                    );
+                                }
                             }
                         }
                         this.onmessage({
@@ -435,7 +465,10 @@ function installInProcessCodecWorker(): () => void {
                                 columns: ext.columns,
                                 numRows: ext.numRows,
                                 dictionaries: ext.dictionaries,
+                                rowMaskSlices,
+                                rowMaskCatBitsets,
                                 rowIndexBytes,
+                                rowIndexHasAllCats,
                                 decodeMs: 0.1,
                                 wasWarm: true,
                             },
@@ -1388,6 +1421,474 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
 
             midClient.destroy();
         } finally {
+            restoreWorker();
+        }
+    });
+
+    it('skips Frame-1 row_id downloads on v0.2 even with retainRowIds=true, upgrades row_id-only indexes with categories on setRowIdFilter, and prevents double-counting on concurrent selection calls in v0.1 and v0.2', async () => {
+        const restoreWorker = installInProcessCodecWorker();
+        try {
+            const { DatasetSession } = await import('../../src/lib/DatasetSession.ts');
+            const v01Buf = fs.readFileSync(
+                path.resolve(__dirname, '..', 'fixtures', 'real_builder_v01.arrowtiles')
+            );
+            const v02Buf = fs.readFileSync(
+                path.resolve(__dirname, '..', 'fixtures', 'real_builder_v02.arrowtiles')
+            );
+            const v01Ab = v01Buf.buffer.slice(
+                v01Buf.byteOffset,
+                v01Buf.byteOffset + v01Buf.byteLength
+            ) as ArrayBuffer;
+            const v02Ab = v02Buf.buffer.slice(
+                v02Buf.byteOffset,
+                v02Buf.byteOffset + v02Buf.byteLength
+            ) as ArrayBuffer;
+
+            // Locate v0.2 row_id lane byte spans so we can prove Frame 1 downloads 0 row_id bytes!
+            const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                const code = comp as number;
+                if (comp === Compression.None || code === 1) return ab;
+                if (comp === Compression.Gzip || code === 2) {
+                    return decompressSync(new Uint8Array(ab)).slice().buffer as ArrayBuffer;
+                }
+                const out = zlibAny.zstdDecompressSync(new Uint8Array(ab));
+                return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+            };
+            const pm = new PMTiles(
+                { getKey: () => 'v02_dir_inspect', getBytes: async (o, l) => ({ data: v02Ab.slice(o, o + l) }) },
+                new SharedPromiseCache(64, true, decomp),
+                decomp
+            );
+            const hdr = await pm.getHeader();
+            const meta: any = await pm.getMetadata();
+            const rowIdLaneIdx = meta.lanes.findIndex(
+                (l: any) => l.kind === 'columns' && l.name === 'row_id'
+            );
+            assert.ok(rowIdLaneIdx >= 0);
+            const cache = new SharedPromiseCache(64, true, decomp);
+            const rowIdSpans: { start: number; end: number }[] = [];
+            const walk = async (off: number, len: number) => {
+                if (!len || len <= 0) return;
+                const entries = await cache.getDirectory(
+                    { getKey: () => 'v02_dir_inspect', getBytes: async (o, l) => ({ data: v02Ab.slice(o, o + l) }) },
+                    off,
+                    len,
+                    hdr
+                );
+                for (const e of entries) {
+                    if (e.runLength > 0) {
+                        const lane = Math.floor(e.tileId / V02_LANE_STEP);
+                        if (lane === rowIdLaneIdx) {
+                            rowIdSpans.push({
+                                start: hdr.tileDataOffset + e.offset,
+                                end: hdr.tileDataOffset + e.offset + e.length,
+                            });
+                        }
+                    } else {
+                        await walk(hdr.leafDirectoryOffset + e.offset, e.length);
+                    }
+                }
+            };
+            await walk(hdr.rootDirectoryOffset, hdr.rootDirectoryLength);
+            assert.ok(rowIdSpans.length > 0);
+            const touchesRowId = (reqs: { start: number; end: number }[]) =>
+                reqs.some((r) => rowIdSpans.some((s) => r.start < s.end && s.start < r.end));
+
+            const waitLoaded = async (
+                sess: Awaited<ReturnType<typeof DatasetSession.open>>,
+                z: number
+            ) => {
+                const box = sess.summary.rootBounds;
+                sess.getVisibleTiles(box, z, false, true, true);
+                const deadline = Date.now() + 3000;
+                while ((sess.tileClient as any).loadingTiles.size > 0 && Date.now() < deadline) {
+                    await new Promise((r) => setTimeout(r, 5));
+                }
+                return sess.getVisibleTiles(box, z, false, true, true);
+            };
+
+            const collectActiveCatCodes = (catBitsets: Map<string, Record<string, Uint32Array>>) => {
+                const out: Record<string, number[]> = {};
+                for (const tileMap of catBitsets.values()) {
+                    for (const [col, words] of Object.entries(tileMap)) {
+                        const set = new Set<number>(out[col] ?? []);
+                        for (let wIdx = 0; wIdx < words.length; wIdx++) {
+                            let w = words[wIdx];
+                            while (w !== 0) {
+                                const lsb = w & -w;
+                                set.add((wIdx << 5) + (31 - Math.clz32(lsb)));
+                                w ^= lsb;
+                            }
+                        }
+                        out[col] = Array.from(set).sort((a, b) => a - b);
+                    }
+                }
+                return out;
+            };
+
+            // Pick a deterministic subset of row_ids across all loaded tiles (`Z=0..3` = all 240 rows!)
+            const refV01 = await DatasetSession.open({
+                key: 'ref_v01_cats',
+                getBytes: async (o, l) => ({ data: v01Ab.slice(o, o + l) }),
+            });
+            refV01.setRequestedColumns(['xy_u16', 'val_f32']);
+            const allV01Tiles = await waitLoaded(refV01, 3);
+            const expectedTotalRows = allV01Tiles.reduce(
+                (sum: number, t: { numRows: number }) => sum + t.numRows,
+                0
+            );
+            assert.equal(expectedTotalRows, 240);
+            const db = refV01.summary.dataBounds!;
+            const fullRect = {
+                minX: db.min_x - 1,
+                maxX: db.max_x + 1,
+                minY: db.min_y - 1,
+                maxY: db.max_y + 1,
+            };
+            // Item 4 on v0.1: Two concurrent selection calls at once on cold unindexed tiles + a 3rd call after!
+            const [v01SelA, v01SelB] = await Promise.all([
+                refV01.queryLoadedSpatialSelection({ rect: fullRect, effectiveFlipY: false }),
+                refV01.queryLoadedSpatialSelection({ rect: fullRect, effectiveFlipY: false }),
+            ]);
+            const v01SelAfter = await refV01.queryLoadedSpatialSelection({
+                rect: fullRect,
+                effectiveFlipY: false,
+            });
+            assert.equal(v01SelA.totalMatched, 240, 'v0.1 concurrent selection A must not double-count');
+            assert.equal(v01SelB.totalMatched, 240, 'v0.1 concurrent selection B must not double-count');
+            assert.equal(v01SelAfter.totalMatched, 240, 'v0.1 subsequent selection must remain exact');
+            assert.equal(new Set(v01SelA.rowIds).size, 240);
+
+            const filterIds = v01SelA.rowIds.filter((_, idx) => idx % 3 === 0);
+            const v01Filt = await refV01.setRowIdFilter(filterIds);
+            const expectedCats = collectActiveCatCodes(v01Filt.catBitsets);
+            assert.ok((expectedCats.cat_group?.length ?? 0) > 0);
+            refV01.destroy();
+
+            // Item 3A: v0.2 with `setRetainRowIds(true)` ON FROM THE START (`pydeepgraph` path):
+            // 1) First picture downloads ZERO row_id bytes!
+            // 2) After zooming to deeper tiles, `setRowIdFilter(filterIds)` produces exact v0.1 categories!
+            const reqsStartOn: { start: number; end: number }[] = [];
+            const v02StartOn = await DatasetSession.open({
+                key: 'v02_retain_start_on',
+                getBytes: async (o, l) => {
+                    reqsStartOn.push({ start: o, end: o + l });
+                    return { data: v02Ab.slice(o, o + l) };
+                },
+            });
+            v02StartOn.setRetainRowIds(true);
+            v02StartOn.setRequestedColumns(['xy_u16', 'val_f32']); // numeric column only (no cat_group!)
+            reqsStartOn.length = 0;
+            await waitLoaded(v02StartOn, 1);
+            assert.equal(
+                touchesRowId(reqsStartOn),
+                false,
+                'First picture on v0.2 must download ZERO row_id bytes even when retainRowIds is on from the start'
+            );
+            await waitLoaded(v02StartOn, 3);
+            assert.equal(touchesRowId(reqsStartOn), false);
+
+            const v02FiltStartOn = await v02StartOn.setRowIdFilter(filterIds);
+            assert.deepEqual(
+                collectActiveCatCodes(v02FiltStartOn.catBitsets),
+                expectedCats,
+                'v0.2 with row index on from start must match v0.1 categories identically'
+            );
+            v02StartOn.destroy();
+
+            // Item 3B + Item 4 on v0.2: `retainRowIds` OFF at start, switched on first by TWO concurrent
+            // spatial selection calls at Z=1 (indexing Z=0..1 tiles WITHOUT categories), then zoomed to Z=2,
+            // then `setRowIdFilter(filterIds)` upgrades Z=0..1 indexes and indexes Z=2 with categories!
+            const v02Later = await DatasetSession.open({
+                key: 'v02_retain_switched_later',
+                getBytes: async (o, l) => ({ data: v02Ab.slice(o, o + l) }),
+            });
+            v02Later.setRequestedColumns(['xy_u16', 'val_f32']);
+            const z1Tiles = await waitLoaded(v02Later, 1);
+            const expectedZ1Rows = z1Tiles.reduce(
+                (sum: number, t: { numRows: number }) => sum + t.numRows,
+                0
+            );
+
+            const [v02Sel1, v02Sel2] = await Promise.all([
+                v02Later.queryLoadedSpatialSelection({ rect: fullRect, effectiveFlipY: false }),
+                v02Later.queryLoadedSpatialSelection({ rect: fullRect, effectiveFlipY: false }),
+            ]);
+            const v02Sel3 = await v02Later.queryLoadedSpatialSelection({
+                rect: fullRect,
+                effectiveFlipY: false,
+            });
+            assert.equal(v02Sel1.totalMatched, expectedZ1Rows, 'v0.2 concurrent selection 1 must not double-count');
+            assert.equal(v02Sel2.totalMatched, expectedZ1Rows, 'v0.2 concurrent selection 2 must not double-count');
+            assert.equal(v02Sel3.totalMatched, expectedZ1Rows, 'v0.2 subsequent selection must remain exact');
+            assert.equal(new Set(v02Sel1.rowIds).size, expectedZ1Rows);
+
+            // Zoom to Z=3 to load remaining tiles, then apply row filter -> must upgrade Z=0..1 tiles to include cat_group!
+            await waitLoaded(v02Later, 3);
+            const v02FiltLater = await v02Later.setRowIdFilter(filterIds);
+            assert.deepEqual(
+                collectActiveCatCodes(v02FiltLater.catBitsets),
+                expectedCats,
+                'v0.2 with row index switched on via brush before zoom must re-index with categories to match v0.1'
+            );
+            v02Later.destroy();
+        } finally {
+            restoreWorker();
+        }
+    });
+
+    it('counts failed column tries per (tile, column) up to 4 with growing pauses (never deadTiles), handles 500/404/damaged piece, and treats missing v0.2 pieces as failed tiles with warnings', async () => {
+        const restoreWorker = installInProcessCodecWorker();
+        const origWarn = console.warn;
+        const warnings: string[] = [];
+        console.warn = (...args: any[]) => {
+            warnings.push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(' '));
+        };
+        try {
+            const v02Buf = fs.readFileSync(
+                path.resolve(__dirname, '..', 'fixtures', 'real_builder_v02.arrowtiles')
+            );
+            const v02Ab = v02Buf.buffer.slice(
+                v02Buf.byteOffset,
+                v02Buf.byteOffset + v02Buf.byteLength
+            ) as ArrayBuffer;
+            const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                const code = comp as number;
+                if (comp === Compression.None || code === 1) return ab;
+                if (comp === Compression.Gzip || code === 2) {
+                    return decompressSync(new Uint8Array(ab)).slice().buffer as ArrayBuffer;
+                }
+                const out = zlibAny.zstdDecompressSync(new Uint8Array(ab));
+                return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+            };
+            const pm = new PMTiles(
+                { getKey: () => 'v02_fail_inspect', getBytes: async (o, l) => ({ data: v02Ab.slice(o, o + l) }) },
+                new SharedPromiseCache(64, true, decomp),
+                decomp
+            );
+            const hdr = await pm.getHeader();
+            const meta: any = await pm.getMetadata();
+            const cache = new SharedPromiseCache(64, true, decomp);
+            const pieces: { lane: number; tileId: number; start: number; end: number }[] = [];
+            const walk = async (off: number, len: number) => {
+                if (!len || len <= 0) return;
+                const entries = await cache.getDirectory(
+                    { getKey: () => 'v02_fail_inspect', getBytes: async (o, l) => ({ data: v02Ab.slice(o, o + l) }) },
+                    off,
+                    len,
+                    hdr
+                );
+                for (const e of entries) {
+                    if (e.runLength > 0) {
+                        const lane = Math.floor(e.tileId / V02_LANE_STEP);
+                        pieces.push({
+                            lane,
+                            tileId: e.tileId - lane * V02_LANE_STEP,
+                            start: hdr.tileDataOffset + e.offset,
+                            end: hdr.tileDataOffset + e.offset + e.length,
+                        });
+                    } else {
+                        await walk(hdr.leafDirectoryOffset + e.offset, e.length);
+                    }
+                }
+            };
+            await walk(hdr.rootDirectoryOffset, hdr.rootDirectoryLength);
+
+            const laneValF32 = meta.lanes.findIndex((l: any) => l.name === 'val_f32');
+            const laneValI16 = meta.lanes.findIndex((l: any) => l.name === 'val_i16');
+            const rootValF32Piece = pieces.find((p) => p.lane === laneValF32 && p.tileId === 0)!;
+            assert.ok(rootValF32Piece);
+
+            let faultMode: 'none' | '500' | '404' | 'damaged_root' = 'none';
+            const badAttemptTimes: number[] = [];
+
+            const client = new PMTilesClient(
+                {
+                    key: 'v02_col_backoff_unit',
+                    getBytes: async (off, len) => {
+                        const end = off + len;
+                        const hitsRootValF32 =
+                            off < rootValF32Piece.end && rootValF32Piece.start < end;
+                        if (faultMode !== 'none' && hitsRootValF32) {
+                            badAttemptTimes.push(performance.now());
+                            if (faultMode === '500') {
+                                throw new Error('HTTP 500 Internal Server Error');
+                            }
+                            if (faultMode === '404') {
+                                throw new Error('HTTP 404 Not Found');
+                            }
+                            if (faultMode === 'damaged_root') {
+                                const slice = new Uint8Array(v02Ab.slice(off, end));
+                                const relEnd = Math.min(slice.length, rootValF32Piece.end - off);
+                                // Corrupt last byte (XXH64 content checksum) of root tile's val_f32 piece ONLY!
+                                slice[relEnd - 1] ^= 0xff;
+                                return { data: slice.buffer as ArrayBuffer };
+                            }
+                        }
+                        return { data: v02Ab.slice(off, end) };
+                    },
+                },
+                [],
+                { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+            );
+            await client.getHeaderAndMetadata();
+            const insp = await client.inspectMetadataInWorker(meta, meta.stats);
+            client.configureV02Lanes({
+                lanes: insp.v02Catalog!.lanes,
+                columnToLane: insp.v02Catalog!.columnToLane,
+                placeLaneIndex: insp.v02Catalog!.placeLaneIndex,
+                rowIdLaneIndex: insp.v02Catalog!.rowIdLaneIndex,
+                groupsColumnToLane: insp.v02Catalog!.groupsColumnToLane,
+                archiveMaxZoom: hdr.maxZoom,
+                rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+            });
+
+            const box = { minX: -1, maxX: 1, minY: -1, maxY: 1 };
+            client.setRequestedColumns(['xy_u16', 'sort_val']);
+            client.getVisibleTiles(box, 1, false, true, true);
+            const dl0 = Date.now() + 3000;
+            while ((client as any).loadingTiles.size > 0 && Date.now() < dl0) {
+                await new Promise((r) => setTimeout(r, 10));
+            }
+            const loadedAtZ1 = client.getVisibleTiles(box, 1, false, true, true);
+            assert.ok(loadedAtZ1.length >= 2, 'Z=0..1 should load multiple tiles');
+
+            // 1. Damaged piece on tile 0/0/0 for `val_f32` while Z=1 tiles succeed:
+            faultMode = 'damaged_root';
+            warnings.length = 0;
+            badAttemptTimes.length = 0;
+            client.setRequestedColumns(['xy_u16', 'val_f32']);
+
+            const retryDeadline = Date.now() + 6000;
+            while (client.hasPendingColumnAppends && Date.now() < retryDeadline) {
+                if (client.cacheChanged) {
+                    client.cacheChanged = false;
+                    client.getVisibleTiles(box, 1, false, true, true);
+                }
+                await new Promise((r) => setTimeout(r, 30));
+            }
+
+            assert.equal(badAttemptTimes.length, 4, 'must try at most 4 times for (0/0/0, val_f32)');
+            const d1 = badAttemptTimes[1] - badAttemptTimes[0];
+            const d2 = badAttemptTimes[2] - badAttemptTimes[1];
+            const d3 = badAttemptTimes[3] - badAttemptTimes[2];
+            assert.ok(d1 >= 420 && d2 > d1 && d3 > d2, `expected growing pauses (~500 < ~1000 < ~2000ms), got ${d1.toFixed(0)}, ${d2.toFixed(0)}, ${d3.toFixed(0)}`);
+            assert.equal((client as any).deadTiles.size, 0, 'column failure must NEVER add tile to deadTiles');
+            assert.equal(
+                warnings.some((w) => w.includes('0/0/0') && w.includes('val_f32')),
+                true,
+                'warning must name both tile 0/0/0 and column val_f32'
+            );
+            // All OTHER Z=1 tiles loaded `val_f32` cleanly!
+            for (const t of loadedAtZ1) {
+                if (t.key !== '0/0/0') {
+                    assert.equal((client as any).tileCols.get(t.key)?.has('val_f32'), true);
+                }
+            }
+            // Extra getVisibleTiles polls after exhaustion issue ZERO more requests!
+            client.getVisibleTiles(box, 1, false, true, true);
+            await new Promise((r) => setTimeout(r, 100));
+            assert.equal(badAttemptTimes.length, 4);
+
+            // 2. Switch to another column (`val_i16`): tile `0/0/0` is STILL alive and loads `val_i16`!
+            assert.ok(laneValI16 >= 0);
+            client.setRequestedColumns(['xy_u16', 'val_i16']);
+            const dl2 = Date.now() + 3000;
+            while (client.hasPendingColumnAppends && Date.now() < dl2) {
+                await new Promise((r) => setTimeout(r, 15));
+            }
+            assert.equal((client as any).tileCols.get('0/0/0')?.has('val_i16'), true);
+
+            // 3. Clear fault and pick `val_f32` again later -> `0/0/0` tries `val_f32` again and succeeds!
+            faultMode = 'none';
+            badAttemptTimes.length = 0;
+            client.setRequestedColumns(['xy_u16', 'val_f32']);
+            const dl3 = Date.now() + 3000;
+            while (client.hasPendingColumnAppends && Date.now() < dl3) {
+                await new Promise((r) => setTimeout(r, 15));
+            }
+            assert.equal((client as any).tileCols.get('0/0/0')?.has('val_f32'), true);
+
+            client.destroy();
+
+            // 4. Item 6: Missing piece in v0.2 directory (null payload on one lane while another lane exists)
+            // -> treated as a failed tile with a warning (never silent NaN or silent knownEmptyTiles!)
+            for (const dropLane of [insp.v02Catalog!.placeLaneIndex, laneValF32]) {
+                warnings.length = 0;
+                const missingClient = new PMTilesClient(
+                    {
+                        key: `v02_missing_lane_${dropLane}`,
+                        getBytes: async (o, l) => ({ data: v02Ab.slice(o, o + l) }),
+                    },
+                    [],
+                    { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+                );
+                await missingClient.getHeaderAndMetadata();
+                missingClient.configureV02Lanes({
+                    lanes: insp.v02Catalog!.lanes,
+                    columnToLane: insp.v02Catalog!.columnToLane,
+                    placeLaneIndex: insp.v02Catalog!.placeLaneIndex,
+                    rowIdLaneIndex: insp.v02Catalog!.rowIdLaneIndex,
+                    groupsColumnToLane: insp.v02Catalog!.groupsColumnToLane,
+                    archiveMaxZoom: hdr.maxZoom,
+                    rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                });
+                const origFetch = missingClient.fetchSingleV02Piece.bind(missingClient);
+                missingClient.fetchSingleV02Piece = ((
+                    z: number,
+                    tId: number,
+                    lIdx: number,
+                    ...rest: any[]
+                ) => {
+                    if (tId === 0 && lIdx === dropLane) return Promise.resolve(null);
+                    return (origFetch as any)(z, tId, lIdx, ...rest);
+                }) as any;
+
+                missingClient.setRequestedColumns(['xy_u16', 'val_f32']);
+                missingClient.getVisibleTiles(box, 0, false, true, true);
+                const dlM = Date.now() + 2000;
+                while ((missingClient as any).loadingTiles.size > 0 && Date.now() < dlM) {
+                    await new Promise((r) => setTimeout(r, 10));
+                }
+                assert.equal(
+                    (missingClient as any).knownEmptyTiles.has('0/0/0'),
+                    false,
+                    `missing lane ${dropLane} piece must NOT misclassify tile as knownEmptyTiles`
+                );
+                assert.equal(
+                    (missingClient as any).activeTiles.has('0/0/0'),
+                    false,
+                    `missing lane ${dropLane} piece must NOT silently admit poison/NaN tile`
+                );
+                assert.equal(
+                    warnings.some((w) => w.includes('0/0/0') && w.includes('missing piece')),
+                    true,
+                    `missing lane ${dropLane} piece must emit warning naming tile 0/0/0`
+                );
+                missingClient.destroy();
+            }
+
+            // Also verify `parseLaneTablesFromPayloads` throws directly on null/empty `"columns"` buffer
+            assert.throws(
+                () =>
+                    parseLaneTablesFromPayloads(
+                        [null],
+                        [laneValF32],
+                        insp.v02Catalog!.lanes.map((l) => ({
+                            index: l.index,
+                            name: l.name,
+                            kind: l.kind,
+                            isKnown: l.isKnown,
+                            schemaBytes: l.schemaBytes,
+                            packing: l.packing,
+                            requireChecksum: true,
+                        })),
+                        (b) => new Uint8Array(zlibAny.zstdDecompressSync(b))
+                    ),
+                /missing or empty/i
+            );
+        } finally {
+            console.warn = origWarn;
             restoreWorker();
         }
     });

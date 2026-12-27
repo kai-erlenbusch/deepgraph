@@ -66,6 +66,7 @@ export class DatasetSession {
             signal?: AbortSignal;
             onDictionariesLoaded?: (dicts: Record<string, string[]>) => void;
             onTileUnloaded?: (tileId: string) => void;
+            onError?: (err: Error) => void;
         } = {}
     ): Promise<DatasetSession> {
         const {
@@ -77,6 +78,7 @@ export class DatasetSession {
             signal,
             onDictionariesLoaded,
             onTileUnloaded,
+            onError,
         } = options;
 
         if (signal?.aborted) {
@@ -208,6 +210,9 @@ export class DatasetSession {
             if (onTileUnloaded) {
                 tileClient.onTileUnloaded = onTileUnloaded;
             }
+            if (onError) {
+                tileClient.onError = onError;
+            }
 
             tileClient.setCategoryColumns(categories);
             tileClient.setColOrigins(sd.colOrigins);
@@ -266,8 +271,16 @@ export class DatasetSession {
         this.tileClient.cacheChanged = val;
     }
 
-    public setRequestedColumns(cols: string[]): void {
-        this.tileClient.setRequestedColumns(cols);
+    public setRequestedColumns(cols: string[], resetExhaustedFailures = false): void {
+        this.tileClient.setRequestedColumns(cols, resetExhaustedFailures);
+    }
+
+    public resetFailedColumns(cols?: ReadonlyArray<string>): void {
+        this.tileClient.resetFailedColumns(cols);
+    }
+
+    public getLastColumnLoadError(cols: ReadonlyArray<string>): Error {
+        return this.tileClient.getLastColumnLoadError(cols);
     }
 
     public setRetainRowIds(enabled: boolean): void {
@@ -339,7 +352,7 @@ export class DatasetSession {
         signal?: AbortSignal,
         options?: {
             mode?: 'hover' | 'full';
-            columns?: ReadonlyArray<string>;
+            columns?: ReadonlyArray<string> | 'all';
             fallbackXY?: { xU16: number; yU16: number };
         }
     ): Promise<DecodedTileRow | null> {
@@ -364,6 +377,10 @@ export class DatasetSession {
 
     public enforceCacheLimits(): number {
         return this.tileClient.enforceCacheLimits();
+    }
+
+    public get hasPendingColumnAppends(): boolean {
+        return this.tileClient.hasPendingColumnAppends;
     }
 
     public get hasInflightColumnAppends(): boolean {

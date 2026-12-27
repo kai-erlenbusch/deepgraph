@@ -37,6 +37,9 @@ export default defineConfig({
             fileName: () => 'index.js',
         },
         rollupOptions: {
+            output: {
+                minify: true,
+            },
             external: [
                 'pmtiles',
                 'p-queue',

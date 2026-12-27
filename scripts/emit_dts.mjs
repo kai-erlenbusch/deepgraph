@@ -113,7 +113,7 @@ if (!fs.existsSync(distMosaicPath) || !fs.existsSync(distMosaicDtsPath)) {
 
 function findBareImports(jsCode) {
     const matches = [];
-    const importRe = /(?:^|[;\n])\s*import\s+(?:[^'"]+?\s+from\s+)?['"]([^'"]+)['"]/g;
+    const importRe = /(?:^|[;\n])\s*import\s*(?:[^'"]*?\bfrom\s*)?['"]([^'"]+)['"]/g;
     let m;
     while ((m = importRe.exec(jsCode)) !== null) {
         const spec = m[1];
@@ -239,8 +239,8 @@ for (const jsPath of jsFiles) {
 
 console.log(
     `[emit_dts] Emitted & verified ${dtsFiles.length} clean .d.ts files, externalized dist/index.js (${(
-        Buffer.byteLength(indexJs, 'utf8') / 1024
-    ).toFixed(1)} KiB, externals=${JSON.stringify(indexBareImports)}), self-contained dist/standalone.js (${(
+        indexRawBytes / 1024
+    ).toFixed(1)} KiB raw / ${(indexGzipBytes / 1024).toFixed(2)} KiB gz [${indexRawBytes} B / ${indexGzipBytes} B], externals=${JSON.stringify(indexBareImports)}), self-contained dist/standalone.js (${(
         Buffer.byteLength(standaloneJs, 'utf8') / 1024
     ).toFixed(1)} KiB), and ${workerFiles.length} self-contained worker chunk(s).`
 );

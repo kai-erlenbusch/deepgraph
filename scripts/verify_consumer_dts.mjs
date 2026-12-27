@@ -73,6 +73,7 @@ import {
     type EdgeLayerPlacement,
     type EdgeSpec,
     type EgoFocusMode,
+    type HoverFieldsOption,
     type InteractionMode,
     type LabelSpec,
     type LabelStyleOptions,
@@ -172,6 +173,7 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
         focusUnselectedOpacity: 0.14,
         labels,
         labelStyle,
+        hoverFields: ['model', 'language'],
         resolveEdges: async (hit) => [
             {
                 source: { x: hit.spatialX, y: hit.spatialY },
@@ -201,6 +203,12 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     plot.setEgoFocusMode('arcs', { focusUnselectedOpacity: 0.12 });
     plot.setLabels(labels, { maxVisible: 16 });
     plot.setLabelStyle({ fontSizePx: 12 });
+    const hoverOpt: HoverFieldsOption = 'all';
+    plot.setHoverFields(hoverOpt);
+    const curHoverFields = plot.getHoverFields();
+    void curHoverFields;
+    const catCounts = await plot.getCategoryCounts('model');
+    void catCounts;
     const meta: DatasetMetadataSummary | null = plot.getMetadata();
     void meta;
     const canGpu: boolean = plot.canApplyFilterOnGpu(filt);

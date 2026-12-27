@@ -40,10 +40,9 @@ export function pcgHash01(vIn: number): number {
     return res / 4294967295.0;
 }
 
-export const ease3 = (t: number): number => t * t * (3.0 - 2.0 * t);
-
 export function smoothstep01(edge0: number, edge1: number, x: number): number {
-    return ease3(Math.max(0.0, Math.min(1.0, (x - edge0) / Math.max(1e-6, edge1 - edge0))));
+    const t = Math.max(0.0, Math.min(1.0, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
+    return t * t * (3.0 - 2.0 * t);
 }
 
 export function computeRtcAxis(
@@ -170,14 +169,22 @@ export function resolveBackgroundRgb(
         : [17.0 / 255.0, 17.0 / 255.0, 17.0 / 255.0];
 }
 
-const pair2 = (p: readonly [number, number]): [number, number] => [Number(p[0]), Number(p[1])];
+function cloneNumberPair(pair: readonly [number, number]): [number, number] {
+    return [Number(pair[0]), Number(pair[1])];
+}
 
 export function cloneZoomReveal(zr: ZoomRevealSpec | null | undefined): ZoomRevealSpec | null {
     if (!zr) return null;
-    if (Array.isArray(zr)) return pair2(zr);
+    if (Array.isArray(zr)) return cloneNumberPair(zr);
     return {
-        thresholds: pair2(zr.thresholds),
-        ...(zr.logZoomStops ? { logZoomStops: zr.logZoomStops.map(Number) as [number, number] | [number, number, number] } : {}),
+        thresholds: cloneNumberPair(zr.thresholds),
+        ...(zr.logZoomStops
+            ? {
+                  logZoomStops: zr.logZoomStops.map(Number) as
+                      | [number, number]
+                      | [number, number, number],
+              }
+            : {}),
         ...(zr.midProgress !== undefined ? { midProgress: Number(zr.midProgress) } : {}),
         ...(zr.feather !== undefined ? { feather: Number(zr.feather) } : {}),
     };
@@ -187,47 +194,51 @@ export function cloneOpticalTone(
     ot: OpticalToneMapping | null | undefined
 ): OpticalToneMapping | null {
     if (!ot) return null;
-    const oc = ot.overviewContrast;
-    const dh = ot.deepHighlightBoost;
-    const ae = ot.autoExposure;
+    const overviewContrast = ot.overviewContrast;
+    const deepHighlightBoost = ot.deepHighlightBoost;
+    const autoExposure = ot.autoExposure;
     return {
-        ...(oc
+        ...(overviewContrast
             ? {
                   overviewContrast: {
-                      logZoomFade: pair2(oc.logZoomFade),
-                      sizeRamp: pair2(oc.sizeRamp),
-                      sizeGain: pair2(oc.sizeGain),
-                      opacityRamp: pair2(oc.opacityRamp),
-                      opacityGain: pair2(oc.opacityGain),
+                      logZoomFade: cloneNumberPair(overviewContrast.logZoomFade),
+                      sizeRamp: cloneNumberPair(overviewContrast.sizeRamp),
+                      sizeGain: cloneNumberPair(overviewContrast.sizeGain),
+                      opacityRamp: cloneNumberPair(overviewContrast.opacityRamp),
+                      opacityGain: cloneNumberPair(overviewContrast.opacityGain),
                   },
               }
             : {}),
-        ...(dh
+        ...(deepHighlightBoost
             ? {
                   deepHighlightBoost: {
-                      logZoomRange: pair2(dh.logZoomRange),
-                      minT: Number(dh.minT),
-                      slope: Number(dh.slope),
+                      logZoomRange: cloneNumberPair(deepHighlightBoost.logZoomRange),
+                      minT: Number(deepHighlightBoost.minT),
+                      slope: Number(deepHighlightBoost.slope),
                   },
               }
             : {}),
-        ...(ae
+        ...(autoExposure
             ? {
                   autoExposure: {
-                      ...(ae.midZoomDip
+                      ...(autoExposure.midZoomDip
                           ? {
                                 midZoomDip: {
-                                    logZoomRange: pair2(ae.midZoomDip.logZoomRange),
-                                    minExposure: Number(ae.midZoomDip.minExposure),
+                                    logZoomRange: cloneNumberPair(
+                                        autoExposure.midZoomDip.logZoomRange
+                                    ),
+                                    minExposure: Number(autoExposure.midZoomDip.minExposure),
                                 },
                             }
                           : {}),
-                      ...(ae.deepLifts
+                      ...(autoExposure.deepLifts
                           ? {
-                                deepLifts: ae.deepLifts.map((l) => ({
-                                    logZoomRange: pair2(l.logZoomRange),
-                                    gain: Number(l.gain),
-                                    ...(l.power !== undefined ? { power: Number(l.power) } : {}),
+                                deepLifts: autoExposure.deepLifts.map((lift) => ({
+                                    logZoomRange: cloneNumberPair(lift.logZoomRange),
+                                    gain: Number(lift.gain),
+                                    ...(lift.power !== undefined
+                                        ? { power: Number(lift.power) }
+                                        : {}),
                                 })),
                             }
                           : {}),
@@ -367,17 +378,18 @@ export interface GpuTileSlot {
     key: string;
     totalRows: number;
     activeRows: number;
+    inView: boolean;
     visible: boolean;
     tileOffsetX: number; // Float64 exact [0..1)
     tileOffsetY: number; // Float64 exact [0..1)
     tileScale: number;   // Float64 exact 2^-z
     spawnTime: number;
     buffers: Map<string, GPUBuffer>;
-    sCnt: number;
-    sRev: number;
-    sIdx: Uint32Array | null;
-    sXY: Uint32Array | null;
-    sCols: Map<string, Float32Array>;
+    sampleCount: number;
+    sampleRevision: number;
+    sampleRowIndices: Uint32Array | null;
+    samplePackedXY: Uint32Array | null;
+    sampleColumns: Map<string, Float32Array>;
 }
 
 /**
@@ -473,19 +485,17 @@ export class TileGpuStore {
     public currentDiscScaleFactor = 1.0;
     public lastTargetDiscScaleFactor = 1.0;
     public lastEstimatedUnscaledDiscPixels = 0;
-    private ds = {
-        k: '',
-        hk: '',
-        hist: false,
-        cx: 0,
-        cy: 0,
-        lz: 0,
-        s0: 1.0,
-        t0: 0,
-        gen: 0,
-        diams: new Float32Array(MAX_TILE_SAMPLE_ROWS * 64),
-        weights: new Float32Array(MAX_TILE_SAMPLE_ROWS * 64),
-    };
+    private lastDiscBudgetKey = '';
+    private lastDiscHardSnapKey = '';
+    private hasDiscBudgetHistory = false;
+    private lastDiscCamX = 0;
+    private lastDiscCamY = 0;
+    private lastDiscLogZoom = 0;
+    private discSettleStartScale = 1.0;
+    private discSettleStartMs = 0;
+    private tileClearGeneration = 0;
+    private scratchSampleDiams = new Float32Array(MAX_TILE_SAMPLE_ROWS * 64);
+    private scratchSampleWeights = new Float32Array(MAX_TILE_SAMPLE_ROWS * 64);
     public lightBackground = false;
     public backgroundColorHex: number | null = null;
     public invertColorScale = false;
@@ -506,15 +516,15 @@ export class TileGpuStore {
     public categoricalDictionaries: Record<string, string[]> = {};
     public colOrigins: Record<string, number> = {};
     public isLanesMode = false;
-    private validCols = new Set<string>();
+    private validSchemaColumns = new Set<string>();
     private keepColumns: string[] = [];
     private pendingLanes: {
-        cfg: InternalEncodingConfig | null;
-        anim: boolean;
-        vis: Record<string, any> | null;
-        extra1: string;
-        extra2: string;
-        reqCols: string[];
+        targetConfig: InternalEncodingConfig | null;
+        animateAxes: boolean;
+        visualPatch: Record<string, any> | null;
+        extraFilterField1: string;
+        extraFilterField2: string;
+        requiredColumns: string[];
     } | null = null;
     public categoricalPalette: readonly number[] = DEFAULT_CATEGORICAL_PALETTE;
     public customColorStops: number[] = [];
@@ -523,6 +533,8 @@ export class TileGpuStore {
     private onReleaseCpuTileBuffers?: (tile: TileData) => void;
     public onColumnEvictedFromSlot?: (tileKey: string, colName: string) => void;
     public onPendingLanesPromoted?: () => void;
+    public onPendingLanesFailed?: (failedColumns: string[]) => void;
+    public onRequestedColumnsChanged?: (cols: string[]) => void;
     public onSlotBindingsInvalidated?: (slot: number) => void;
     public onSlotDisposed?: (slot: number) => void;
     public onSlotMaskUploaded?: (
@@ -589,13 +601,13 @@ export class TileGpuStore {
         this.colOrigins = {};
         this.keepColumns = [];
         this.isLanesMode = false;
-        this.validCols.clear();
+        this.validSchemaColumns.clear();
         this.pendingLanes = null;
     }
 
     public setArchiveMode(isLanes: boolean, schemaFields: ReadonlyArray<string>): void {
         this.isLanesMode = isLanes;
-        this.validCols = new Set(schemaFields);
+        this.validSchemaColumns = new Set(schemaFields);
     }
 
     public get hasPendingLanesState(): boolean {
@@ -603,12 +615,12 @@ export class TileGpuStore {
     }
 
     public get pendingTargetConfig(): InternalEncodingConfig | null {
-        return this.pendingLanes?.cfg ?? null;
+        return this.pendingLanes?.targetConfig ?? null;
     }
 
-    private isRealCol(f: string | undefined): f is string {
-        if (!f || f === 'x_u16' || f === 'y_u16' || f === 'xy_u16') return false;
-        return this.validCols.size > 0 ? this.validCols.has(f) : true;
+    private isPayloadColumn(field: string | undefined): field is string {
+        if (!field || field === 'x_u16' || field === 'y_u16' || field === 'xy_u16') return false;
+        return this.validSchemaColumns.size > 0 ? this.validSchemaColumns.has(field) : true;
     }
 
     public setKeepColumns(cols: ReadonlyArray<string>): void {
@@ -625,12 +637,16 @@ export class TileGpuStore {
 
     public getActiveColumns(config: InternalEncodingConfig = this.currentConfig): string[] {
         const cols = new Set<string>(['xy_u16']);
-        for (const c of this.collectRequiredCols(config, this.filterExtraField1, this.filterExtraField2)) {
+        for (const c of this.collectRequiredColumns(
+            config,
+            this.filterExtraField1,
+            this.filterExtraField2
+        )) {
             cols.add(c);
         }
         if (!this.isLanesMode) {
             for (const c of this.keepColumns) {
-                if (this.isRealCol(c)) cols.add(c);
+                if (this.isPayloadColumn(c)) cols.add(c);
             }
         }
         return Array.from(cols);
@@ -640,25 +656,25 @@ export class TileGpuStore {
         const base = this.getActiveColumns(this.currentConfig);
         if (!this.pendingLanes) return base;
         const union = new Set<string>(base);
-        for (const c of this.pendingLanes.reqCols) union.add(c);
+        for (const c of this.pendingLanes.requiredColumns) union.add(c);
         return Array.from(union);
     }
 
-    private collectRequiredCols(
-        cfg: InternalEncodingConfig,
-        extra1: string,
-        extra2: string
+    private collectRequiredColumns(
+        config: InternalEncodingConfig,
+        extraFilter1: string,
+        extraFilter2: string
     ): string[] {
         const out = new Set<string>();
-        const add = (f: string | undefined) => {
-            if (this.isRealCol(f)) out.add(f);
+        const add = (field: string | undefined) => {
+            if (this.isPayloadColumn(field)) out.add(field);
         };
-        add(cfg.x.field);
-        add(cfg.y.field);
-        add(cfg.color.field);
-        add(cfg.size.field);
-        add(extra1);
-        add(extra2);
+        add(config.x.field);
+        add(config.y.field);
+        add(config.color.field);
+        add(config.size.field);
+        add(extraFilter1);
+        add(extraFilter2);
         if (this.isTransitioning) {
             add(this.previousConfig.x.field);
             add(this.previousConfig.y.field);
@@ -670,55 +686,77 @@ export class TileGpuStore {
         return Array.from(out);
     }
 
-    private visibleSlotsNeedColumns(reqCols: ReadonlyArray<string>): boolean {
-        if (!this.isLanesMode || reqCols.length === 0) return false;
-        let hasVisible = false;
+    private visibleSlotsNeedColumns(requiredColumns: ReadonlyArray<string>): boolean {
+        if (!this.isLanesMode || requiredColumns.length === 0) return false;
         for (let i = 0; i < this.maxSlots; i++) {
-            const s = this.slots[i];
-            if (!s || !s.visible || s.activeRows <= 0) continue;
-            hasVisible = true;
-            for (let k = 0; k < reqCols.length; k++) {
-                if (!s.buffers.has(reqCols[k])) return true;
+            const slot = this.slots[i];
+            if (!slot || !(slot.inView ?? slot.visible) || slot.activeRows <= 0) continue;
+            for (let k = 0; k < requiredColumns.length; k++) {
+                if (!slot.buffers.has(requiredColumns[k])) return true;
             }
         }
-        return hasVisible ? false : false;
+        return false;
     }
 
-    private applyVisPatch(vis: Record<string, any> | null | undefined): void {
-        if (!vis) return;
-        const { opticalTone: ot, ...rest } = vis;
+    private applyVisualPatch(visualPatch: Record<string, any> | null | undefined): void {
+        if (!visualPatch) return;
+        const { opticalTone, ...rest } = visualPatch;
         Object.assign(this, rest);
-        if ('opticalTone' in vis) this.setOpticalTone(ot);
+        if ('opticalTone' in visualPatch) this.setOpticalTone(opticalTone);
     }
 
-    public setFilterExtraColumns(next1: string, next2: string): { changed: boolean; cols: string[] } {
-        const cur1 = this.pendingLanes ? this.pendingLanes.extra1 : this.filterExtraField1;
-        const cur2 = this.pendingLanes ? this.pendingLanes.extra2 : this.filterExtraField2;
-        const changed = cur1 !== next1 || cur2 !== next2;
+    public setFilterExtraColumns(
+        nextExtra1: string,
+        nextExtra2: string
+    ): { changed: boolean; cols: string[] } {
+        const currentExtra1 = this.pendingLanes
+            ? this.pendingLanes.extraFilterField1
+            : this.filterExtraField1;
+        const currentExtra2 = this.pendingLanes
+            ? this.pendingLanes.extraFilterField2
+            : this.filterExtraField2;
+        const changed = currentExtra1 !== nextExtra1 || currentExtra2 !== nextExtra2;
         if (!changed && !this.pendingLanes) {
             return { changed: false, cols: this.getRequestedColumns() };
         }
-        const targetCfg = this.pendingLanes?.cfg ?? this.currentConfig;
-        const reqCols = this.collectRequiredCols(targetCfg, next1, next2);
-        if (this.visibleSlotsNeedColumns(reqCols)) {
+        const targetConfig = this.pendingLanes?.targetConfig ?? this.currentConfig;
+        const requiredColumns = this.collectRequiredColumns(
+            targetConfig,
+            nextExtra1,
+            nextExtra2
+        );
+        if (this.visibleSlotsNeedColumns(requiredColumns)) {
             this.pendingLanes = {
-                cfg: this.pendingLanes?.cfg ?? null,
-                anim: this.pendingLanes?.anim ?? true,
-                vis: this.pendingLanes?.vis ?? null,
-                extra1: next1,
-                extra2: next2,
-                reqCols,
+                targetConfig: this.pendingLanes?.targetConfig ?? null,
+                animateAxes: this.pendingLanes?.animateAxes ?? true,
+                visualPatch: this.pendingLanes?.visualPatch ?? null,
+                extraFilterField1: nextExtra1,
+                extraFilterField2: nextExtra2,
+                requiredColumns,
             };
             return { changed: true, cols: this.getRequestedColumns() };
         }
-        const p = this.pendingLanes;
+        const previousPending = this.pendingLanes;
         this.pendingLanes = null;
-        this.filterExtraField1 = next1;
-        this.filterExtraField2 = next2;
-        if (p?.cfg) this.updateEncoding(p.cfg, p.anim, p.vis ?? undefined, true);
-        else this.hideSlotsMissingAxes();
+        this.filterExtraField1 = nextExtra1;
+        this.filterExtraField2 = nextExtra2;
+        if (previousPending?.targetConfig) {
+            this.updateEncoding(
+                previousPending.targetConfig,
+                previousPending.animateAxes,
+                previousPending.visualPatch ?? undefined,
+                true
+            );
+        } else {
+            this.hideSlotsMissingAxes();
+        }
         this.pruneUnusedColumnBuffers();
-        return { changed: true, cols: this.getRequestedColumns() };
+        if (previousPending) {
+            this.onPendingLanesPromoted?.();
+        }
+        const cols = this.getRequestedColumns();
+        this.onRequestedColumnsChanged?.(cols);
+        return { changed: true, cols };
     }
 
     public pruneUnusedColumnBuffers(): void {
@@ -728,10 +766,10 @@ export class TileGpuStore {
         const keep = new Set<string>(this.getActiveColumns(this.currentConfig));
         for (let i = 0; i < this.keepColumns.length; i++) {
             const c = this.keepColumns[i];
-            if (this.isRealCol(c)) keep.add(c);
+            if (this.isPayloadColumn(c)) keep.add(c);
         }
-        for (let sIdx = 0; sIdx < this.maxSlots; sIdx++) {
-            const slot = this.slots[sIdx];
+        for (let slotIdx = 0; slotIdx < this.maxSlots; slotIdx++) {
+            const slot = this.slots[slotIdx];
             if (!slot) continue;
             let invalidated = false;
             for (const [colName, buf] of Array.from(slot.buffers.entries())) {
@@ -739,13 +777,13 @@ export class TileGpuStore {
                 if (this.debugSkipBufferDestroy) this.debugSkippedBuffers.push(buf);
                 else buf.destroy();
                 slot.buffers.delete(colName);
-                slot.sCols.delete(colName);
-                slot.sRev = (slot.sRev + 1) >>> 0;
+                slot.sampleColumns.delete(colName);
+                slot.sampleRevision = (slot.sampleRevision + 1) >>> 0;
                 this.onColumnEvictedFromSlot?.(slot.key, colName);
                 invalidated = true;
             }
             if (invalidated && this.onSlotBindingsInvalidated) {
-                this.onSlotBindingsInvalidated(sIdx);
+                this.onSlotBindingsInvalidated(slotIdx);
             }
         }
     }
@@ -801,12 +839,14 @@ export class TileGpuStore {
                 this.transitionT = nextP * nextP * (3.0 - 2.0 * nextP);
                 this.onQueuedAxesApplied?.();
                 this.hideSlotsMissingAxes();
+                this.onRequestedColumnsChanged?.(this.getRequestedColumns());
             } else {
                 this.isTransitioning = false;
                 this.transitionT = 1.0;
                 this.transitionDurationMs = AXIS_MOVE_MS;
                 this.previousConfig = this.currentConfig;
                 this.pruneUnusedColumnBuffers();
+                this.onRequestedColumnsChanged?.(this.getRequestedColumns());
                 break;
             }
         }
@@ -821,8 +861,8 @@ export class TileGpuStore {
     public hideSlotsMissingAxes(): void {
         for (let i = 0; i < this.maxSlots; i++) {
             const s = this.slots[i];
-            if (s && s.visible && !this.isSlotReadyForCurrentAxes(s)) {
-                s.visible = false;
+            if (s) {
+                s.visible = (s.inView ?? s.visible) ? this.isSlotReadyForCurrentAxes(s) : false;
             }
         }
     }
@@ -834,25 +874,29 @@ export class TileGpuStore {
         skipPendingCheck = false
     ): string[] {
         if (!skipPendingCheck && this.isLanesMode) {
-            const e1 = this.pendingLanes ? this.pendingLanes.extra1 : this.filterExtraField1;
-            const e2 = this.pendingLanes ? this.pendingLanes.extra2 : this.filterExtraField2;
-            const reqCols = this.collectRequiredCols(nextConfig, e1, e2);
-            if (this.visibleSlotsNeedColumns(reqCols)) {
+            const extra1 = this.pendingLanes
+                ? this.pendingLanes.extraFilterField1
+                : this.filterExtraField1;
+            const extra2 = this.pendingLanes
+                ? this.pendingLanes.extraFilterField2
+                : this.filterExtraField2;
+            const requiredColumns = this.collectRequiredColumns(nextConfig, extra1, extra2);
+            if (this.visibleSlotsNeedColumns(requiredColumns)) {
                 this.pendingLanes = {
-                    cfg: nextConfig,
-                    anim: animateAxes,
-                    vis: visualPatch ?? null,
-                    extra1: e1,
-                    extra2: e2,
-                    reqCols,
+                    targetConfig: nextConfig,
+                    animateAxes,
+                    visualPatch: visualPatch ?? null,
+                    extraFilterField1: extra1,
+                    extraFilterField2: extra2,
+                    requiredColumns,
                 };
                 return this.getRequestedColumns();
             }
             this.pendingLanes = null;
-            this.filterExtraField1 = e1;
-            this.filterExtraField2 = e2;
+            this.filterExtraField1 = extra1;
+            this.filterExtraField2 = extra2;
         }
-        this.applyVisPatch(visualPatch);
+        this.applyVisualPatch(visualPatch);
         const nowMs = performance.now();
         this.advanceCompletedTransitions(nowMs);
 
@@ -958,8 +1002,8 @@ export class TileGpuStore {
 
     private isSlotReadyForCurrentAxes(slot: GpuTileSlot): boolean {
         if (slot.activeRows <= 0 || !slot.buffers.has('xy_u16')) return false;
-        const hasCol = (f: string | undefined): boolean =>
-            !this.isRealCol(f) || slot.buffers.has(f);
+        const hasCol = (field: string | undefined): boolean =>
+            !this.isPayloadColumn(field) || slot.buffers.has(field);
         if (!hasCol(this.currentConfig.x.field) || !hasCol(this.currentConfig.y.field)) {
             return false;
         }
@@ -1073,13 +1117,14 @@ export class TileGpuStore {
     }
 
     public getRetainedCpuBytes(): number {
-        let bytes = this.ds.diams.byteLength + this.ds.weights.byteLength;
+        let bytes =
+            this.scratchSampleDiams.byteLength + this.scratchSampleWeights.byteLength;
         for (let i = 0; i < this.maxSlots; i++) {
-            const s = this.slots[i];
-            if (!s) continue;
-            if (s.sIdx) bytes += s.sIdx.byteLength;
-            if (s.sXY) bytes += s.sXY.byteLength;
-            for (const col of s.sCols.values()) {
+            const slot = this.slots[i];
+            if (!slot) continue;
+            if (slot.sampleRowIndices) bytes += slot.sampleRowIndices.byteLength;
+            if (slot.samplePackedXY) bytes += slot.samplePackedXY.byteLength;
+            for (const col of slot.sampleColumns.values()) {
                 bytes += col.byteLength;
             }
         }
@@ -1123,30 +1168,34 @@ export class TileGpuStore {
         }
 
         const elemCount = Math.floor(alignedWriteBytes / 4);
-        if (slot.sCnt > 0 && slot.sIdx && elemCount > 0) {
-            const indices = slot.sIdx;
-            const sLen = slot.sCnt;
+        if (slot.sampleCount > 0 && slot.sampleRowIndices && elemCount > 0) {
+            const indices = slot.sampleRowIndices;
+            const sampleLen = slot.sampleCount;
             if (colName === 'xy_u16') {
                 const srcU32 = new Uint32Array(cpuBuf, 0, elemCount);
                 const outXY =
-                    slot.sXY && slot.sXY.length === sLen ? slot.sXY : new Uint32Array(sLen);
-                for (let k = 0; k < sLen; k++) {
+                    slot.samplePackedXY && slot.samplePackedXY.length === sampleLen
+                        ? slot.samplePackedXY
+                        : new Uint32Array(sampleLen);
+                for (let k = 0; k < sampleLen; k++) {
                     const idx = indices[k];
                     outXY[k] = idx < elemCount ? srcU32[idx] : 0;
                 }
-                slot.sXY = outXY;
+                slot.samplePackedXY = outXY;
             } else {
                 const srcF32 = new Float32Array(cpuBuf, 0, elemCount);
-                const existing = slot.sCols.get(colName);
+                const existing = slot.sampleColumns.get(colName);
                 const outCol =
-                    existing && existing.length === sLen ? existing : new Float32Array(sLen);
-                for (let k = 0; k < sLen; k++) {
+                    existing && existing.length === sampleLen
+                        ? existing
+                        : new Float32Array(sampleLen);
+                for (let k = 0; k < sampleLen; k++) {
                     const idx = indices[k];
                     outCol[k] = idx < elemCount ? srcF32[idx] : Number.NaN;
                 }
-                slot.sCols.set(colName, outCol);
+                slot.sampleColumns.set(colName, outCol);
             }
-            slot.sRev = (slot.sRev + 1) >>> 0;
+            slot.sampleRevision = (slot.sampleRevision + 1) >>> 0;
         }
     }
 
@@ -1154,26 +1203,26 @@ export class TileGpuStore {
         const n = Math.max(0, Math.trunc(numRows));
         const targetCount = Math.min(MAX_TILE_SAMPLE_ROWS, n);
         if (
-            slot.sCnt === targetCount &&
-            slot.sIdx &&
-            slot.sIdx.length === targetCount &&
+            slot.sampleCount === targetCount &&
+            slot.sampleRowIndices &&
+            slot.sampleRowIndices.length === targetCount &&
             slot.totalRows === n
         ) {
             return;
         }
-        slot.sCnt = targetCount;
-        slot.sXY = null;
-        slot.sCols.clear();
+        slot.sampleCount = targetCount;
+        slot.samplePackedXY = null;
+        slot.sampleColumns.clear();
         if (targetCount <= 0) {
-            slot.sIdx = null;
+            slot.sampleRowIndices = null;
             return;
         }
         const indices = new Uint32Array(targetCount);
         for (let k = 0; k < targetCount; k++) {
             indices[k] = Math.min(n - 1, Math.floor(((k + 0.5) * n) / targetCount));
         }
-        slot.sIdx = indices;
-        slot.sRev = (slot.sRev + 1) >>> 0;
+        slot.sampleRowIndices = indices;
+        slot.sampleRevision = (slot.sampleRevision + 1) >>> 0;
     }
 
     /**
@@ -1191,7 +1240,10 @@ export class TileGpuStore {
         // Mark all slots invisible first; only currently visible tiles are dispatched this frame
         for (let i = 0; i < this.maxSlots; i++) {
             const s = this.slots[i];
-            if (s) s.visible = false;
+            if (s) {
+                s.inView = false;
+                s.visible = false;
+            }
         }
 
         let uploadedThisFrame = 0;
@@ -1200,7 +1252,7 @@ export class TileGpuStore {
         if (laneRetainSet) {
             laneRetainSet.add('xy_u16');
             for (const c of this.keepColumns) {
-                if (this.isRealCol(c)) laneRetainSet.add(c);
+                if (this.isPayloadColumn(c)) laneRetainSet.add(c);
             }
         }
 
@@ -1212,9 +1264,9 @@ export class TileGpuStore {
 
             if (needsUpload && uploadedThisFrame >= 2 && performance.now() - frameStart > 8.0) {
                 if (slotIdx !== undefined && this.slots[slotIdx]) {
-                    this.slots[slotIdx]!.visible = this.isSlotReadyForCurrentAxes(
-                        this.slots[slotIdx]!
-                    );
+                    const existingSlot = this.slots[slotIdx]!;
+                    existingSlot.inView = true;
+                    existingSlot.visible = this.isSlotReadyForCurrentAxes(existingSlot);
                 }
                 hasPendingUpdates = true;
                 continue;
@@ -1227,23 +1279,25 @@ export class TileGpuStore {
                     key: tile.key,
                     totalRows: 0,
                     activeRows: 0,
+                    inView: true,
                     visible: false,
                     tileOffsetX: 0,
                     tileOffsetY: 0,
                     tileScale: 1,
                     spawnTime: 0,
                     buffers: new Map(),
-                    sCnt: 0,
-                    sRev: 0,
-                    sIdx: null,
-                    sXY: null,
-                    sCols: new Map(),
+                    sampleCount: 0,
+                    sampleRevision: 0,
+                    sampleRowIndices: null,
+                    samplePackedXY: null,
+                    sampleColumns: new Map(),
                 };
                 this.tileKeyToSlot.set(tile.key, slotIdx);
                 tile.needsUpdate = true;
             }
 
             const slot = this.slots[slotIdx]!;
+            slot.inView = true;
             const uploadColMap = (
                 map: Record<string, ArrayBuffer> | undefined,
                 rows: number,
@@ -1325,35 +1379,52 @@ export class TileGpuStore {
         }
 
         if (this.pendingLanes) {
-            const reqCols = this.pendingLanes.reqCols;
+            const requiredColumns = this.pendingLanes.requiredColumns;
             let allReady = true;
+            let readySlotCount = 0;
+            let nonEmptySlotCount = 0;
             for (const tile of visibleTiles) {
-                const sIdx = this.tileKeyToSlot.get(tile.key);
-                const s = sIdx !== undefined ? this.slots[sIdx] : null;
-                if (!s || s.activeRows <= 0 || !s.buffers.has('xy_u16')) continue;
-                for (let k = 0; k < reqCols.length; k++) {
-                    if (!s.buffers.has(reqCols[k])) {
+                const slotIdx = this.tileKeyToSlot.get(tile.key);
+                const slot = slotIdx !== undefined ? this.slots[slotIdx] : null;
+                if (!slot || slot.activeRows <= 0 || !slot.buffers.has('xy_u16')) continue;
+                nonEmptySlotCount++;
+                let slotHasAll = true;
+                for (let k = 0; k < requiredColumns.length; k++) {
+                    if (!slot.buffers.has(requiredColumns[k])) {
+                        slotHasAll = false;
                         allReady = false;
                         break;
                     }
                 }
-                if (!allReady) break;
+                if (slotHasAll) readySlotCount++;
             }
             if (allReady || (canForcePromotePending && !hasPendingUpdates)) {
                 const pending = this.pendingLanes;
                 this.pendingLanes = null;
-                this.filterExtraField1 = pending.extra1;
-                this.filterExtraField2 = pending.extra2;
-                if (pending.cfg) {
-                    this.updateEncoding(pending.cfg, pending.anim, pending.vis ?? undefined, true);
+                if (!allReady && nonEmptySlotCount > 0 && readySlotCount === 0) {
+                    this.pruneUnusedColumnBuffers();
+                    this.onPendingLanesFailed?.(requiredColumns);
+                    this.onRequestedColumnsChanged?.(this.getRequestedColumns());
+                } else {
+                    this.filterExtraField1 = pending.extraFilterField1;
+                    this.filterExtraField2 = pending.extraFilterField2;
+                    if (pending.targetConfig) {
+                        this.updateEncoding(
+                            pending.targetConfig,
+                            pending.animateAxes,
+                            pending.visualPatch ?? undefined,
+                            true
+                        );
+                    }
+                    for (const tile of visibleTiles) {
+                        const slotIdx = this.tileKeyToSlot.get(tile.key);
+                        const slot = slotIdx !== undefined ? this.slots[slotIdx] : null;
+                        if (slot) slot.visible = this.isSlotReadyForCurrentAxes(slot);
+                    }
+                    this.pruneUnusedColumnBuffers();
+                    this.onPendingLanesPromoted?.();
+                    this.onRequestedColumnsChanged?.(this.getRequestedColumns());
                 }
-                for (const tile of visibleTiles) {
-                    const sIdx = this.tileKeyToSlot.get(tile.key);
-                    const s = sIdx !== undefined ? this.slots[sIdx] : null;
-                    if (s) s.visible = this.isSlotReadyForCurrentAxes(s);
-                }
-                this.pruneUnusedColumnBuffers();
-                this.onPendingLanesPromoted?.();
             }
         }
 
@@ -1368,9 +1439,9 @@ export class TileGpuStore {
             else buf.destroy();
         }
         slot.buffers.clear();
-        slot.sCols.clear();
-        slot.sIdx = null;
-        slot.sXY = null;
+        slot.sampleColumns.clear();
+        slot.sampleRowIndices = null;
+        slot.samplePackedXY = null;
         this.slots[slotIdx] = null;
         this.onSlotDisposed?.(slotIdx);
     }
@@ -1399,16 +1470,15 @@ export class TileGpuStore {
         }
         this.tileKeyToSlot.clear();
         this.resetTransition();
-        const d = this.ds;
-        d.gen = (d.gen + 1) >>> 0;
+        this.tileClearGeneration = (this.tileClearGeneration + 1) >>> 0;
         this.currentDiscScaleFactor = 1.0;
         this.lastTargetDiscScaleFactor = 1.0;
         this.lastEstimatedUnscaledDiscPixels = 0;
-        d.k = '';
-        d.hk = '';
-        d.hist = false;
-        d.s0 = 1.0;
-        d.t0 = 0;
+        this.lastDiscBudgetKey = '';
+        this.lastDiscHardSnapKey = '';
+        this.hasDiscBudgetHistory = false;
+        this.discSettleStartScale = 1.0;
+        this.discSettleStartMs = 0;
     }
 
     /** `true` once `currentDiscScaleFactor` has converged to the exact `lastTargetDiscScaleFactor`. */
@@ -1432,488 +1502,588 @@ export class TileGpuStore {
         projCtx?: AxisProjectionContext;
         advance?: boolean;
     }): number {
-        return solveDiscScale(this, params);
+        const shouldAdvance = params.advance !== false;
+        const budget = this.maxDiscPixels;
+        if (
+            this.isOpticalPipeline ||
+            this.computeMode !== 1 ||
+            this.pointShape !== 'disc' ||
+            budget === null ||
+            !(budget > 0) ||
+            !Number.isFinite(budget)
+        ) {
+            if (shouldAdvance) {
+                this.currentDiscScaleFactor = 1.0;
+                this.lastTargetDiscScaleFactor = 1.0;
+                this.lastEstimatedUnscaledDiscPixels = 0;
+                this.lastDiscBudgetKey = '';
+                this.hasDiscBudgetHistory = false;
+                this.discSettleStartScale = 1.0;
+                this.discSettleStartMs = 0;
+            }
+            return 1.0;
+        }
+
+        const { camera, screenWidth, screenHeight, filterResources, projCtx } = params;
+        const dpr = Math.max(1.0, params.dpr);
+        const logZoom = Math.max(0.0, params.logZoom);
+        const cfg = this.currentConfig;
+        const prevCfg = this.previousConfig;
+        const xAxis = cfg.x;
+        const yAxis = cfg.y;
+        const colorField = cfg.color.field;
+        const sizeField = cfg.size.field;
+
+        const camLeft = camera.position.x + camera.left / camera.zoom;
+        const camRight = camera.position.x + camera.right / camera.zoom;
+        const camBottom = camera.position.y + camera.bottom / camera.zoom;
+        const camTop = camera.position.y + camera.top / camera.zoom;
+        const camSpanX = Math.max(1e-12, camRight - camLeft);
+        const camSpanY = Math.max(1e-12, camTop - camBottom);
+        const invCamSpanX = 1.0 / camSpanX;
+        const invCamSpanY = 1.0 / camSpanY;
+
+        let visHash = 2166136261 >>> 0;
+        let visSlotCount = 0;
+        for (let s = 0; s < this.maxSlots; s++) {
+            const slot = this.slots[s];
+            if (!slot || !slot.visible || slot.activeRows <= 0 || slot.sampleCount <= 0) continue;
+            visSlotCount++;
+            visHash = Math.imul(visHash ^ s, 16777619) >>> 0;
+            visHash = Math.imul(visHash ^ slot.activeRows, 16777619) >>> 0;
+            visHash = Math.imul(visHash ^ slot.sampleRevision, 16777619) >>> 0;
+        }
+
+        if (visSlotCount === 0) {
+            if (shouldAdvance) {
+                this.currentDiscScaleFactor = 1.0;
+                this.lastTargetDiscScaleFactor = 1.0;
+                this.lastEstimatedUnscaledDiscPixels = 0;
+                this.lastDiscBudgetKey = '';
+                if (this.hasDiscBudgetHistory) {
+                    this.lastDiscCamX = camera.position.x;
+                    this.lastDiscCamY = camera.position.y;
+                    this.lastDiscLogZoom = logZoom;
+                }
+                this.discSettleStartScale = 1.0;
+                this.discSettleStartMs = 0;
+            }
+            return 1.0;
+        }
+
+        const filter = filterResources?.currentFilter ?? null;
+        const hasUserMask = Boolean(filterResources?.hasUserSlotBitmask);
+        const hasEgoMask = Boolean(filterResources?.hasEgoSlotBitmask);
+        const userUnselOp = filterResources
+            ? filterResources.getEffectiveUserUnselectedOpacity()
+            : 0.0;
+        const egoUnselOp = filterResources?.egoFocusUnselectedOpacity ?? null;
+        const cullUserRejected = (Boolean(filter) || hasUserMask) && userUnselOp <= 0.001;
+        const cullEgoRejected = hasEgoMask && egoUnselOp !== null && egoUnselOp <= 0.001;
+
+        const rectSig =
+            cullUserRejected && filter?.rect
+                ? `${filter.rect.minX},${filter.rect.maxX},${filter.rect.minY},${filter.rect.maxY}`
+                : '';
+        const lassoSig =
+            cullUserRejected && filter?.lasso?.points && filter.lasso.points.length >= 3
+                ? `${filter.lasso.points.length}:${filter.lasso.points[0][0]},${filter.lasso.points[0][1]}:${filter.lasso.points[filter.lasso.points.length - 1][0]},${filter.lasso.points[filter.lasso.points.length - 1][1]}`
+                : '';
+        const filterSnapSig =
+            cullUserRejected || cullEgoRejected
+                ? `${cullUserRejected ? 1 : 0}:${cullEgoRejected ? 1 : 0}:${filterResources?.nonGeoFilterRevision ?? 0}:${filterResources?.maskContentGeneration ?? 0}:${rectSig}:${lassoSig}`
+                : 'nocull';
+
+        const dict = colorField ? this.categoricalDictionaries[colorField] : undefined;
+        const isCategorical = Boolean(dict && dict.length > 0);
+        const hardSnapKey = `${this.tileClearGeneration}|${budget}|${xAxis.field}:${xAxis.transform}:${xAxis.domain[0]},${xAxis.domain[1]}:${xAxis.range[0]},${xAxis.range[1]}|${yAxis.field}:${yAxis.transform}:${yAxis.domain[0]},${yAxis.domain[1]}:${yAxis.range[0]},${yAxis.range[1]}|${colorField}:${isCategorical ? dict!.length : 0}|${sizeField}|${cfg.size.domain[0]},${cfg.size.domain[1]}|${cfg.size.range[0]},${cfg.size.range[1]}|${this.pointSize}|${this.zoomBalance}|${dpr}|${filterSnapSig}`;
+        const stateKey = `${hardSnapKey}|${camLeft},${camRight},${camBottom},${camTop}|${screenWidth}x${screenHeight}|${logZoom}|${this.isTransitioning ? this.transitionT : -1}|${visSlotCount}:${visHash}`;
+
+        if (stateKey === this.lastDiscBudgetKey && this.hasDiscBudgetHistory) {
+            if (shouldAdvance && this.currentDiscScaleFactor !== this.lastTargetDiscScaleFactor) {
+                const elapsedMs = Math.max(0, performance.now() - this.discSettleStartMs);
+                if (elapsedMs >= DISC_SCALE_SETTLE_MS) {
+                    this.currentDiscScaleFactor = this.lastTargetDiscScaleFactor;
+                } else {
+                    const inv = 1.0 - elapsedMs / DISC_SCALE_SETTLE_MS;
+                    const next =
+                        this.discSettleStartScale +
+                        (this.lastTargetDiscScaleFactor - this.discSettleStartScale) *
+                            (1.0 - inv * inv * inv);
+                    this.currentDiscScaleFactor =
+                        Math.abs(this.lastTargetDiscScaleFactor - next) <= 1e-6
+                            ? this.lastTargetDiscScaleFactor
+                            : Math.max(0.08, Math.min(1.0, next));
+                }
+            }
+            return this.currentDiscScaleFactor;
+        }
+
+        const projectSampleAxis = (
+            axis: InternalAxisConfig,
+            column: Float32Array | undefined,
+            sampleIdx: number,
+            rtc: { base: number; step: number },
+            isY: boolean,
+            subX: number,
+            subY: number
+        ): number => {
+            const isSpatial = axis.field === 'x_u16' || axis.field === 'y_u16';
+            if (isSpatial) {
+                const swap = axis.field === (isY ? 'x_u16' : 'y_u16');
+                return rtc.base + (swap ? (isY ? subX : subY) : isY ? subY : subX) * rtc.step;
+            }
+            const val = column![sampleIdx];
+            return Number.isNaN(val)
+                ? Number.NaN
+                : projectSampleNonSpatialRtc(
+                      val,
+                      axis.domain[0],
+                      axis.domain[1],
+                      rtc.base,
+                      rtc.step,
+                      axis.transform === 'literal'
+                  );
+        };
+        const isXSpatial = xAxis.field === 'x_u16' || xAxis.field === 'y_u16';
+        const isYSpatial = yAxis.field === 'y_u16' || yAxis.field === 'x_u16';
+        const isTransitioning = this.isTransitioning;
+        const transitionT = this.transitionT;
+        const prevIsXSpatial = prevCfg.x.field === 'x_u16' || prevCfg.x.field === 'y_u16';
+        const prevIsYSpatial = prevCfg.y.field === 'y_u16' || prevCfg.y.field === 'x_u16';
+
+        const colorSrc = colorField === 'x_u16' ? 1 : colorField === 'y_u16' ? 2 : 0;
+        const sizeSrc = sizeField === 'x_u16' ? 1 : sizeField === 'y_u16' ? 2 : 0;
+
+        const rawPointSizeScale = Math.max(0.1, this.pointSize);
+        const zoomBalance = Math.max(0.0, Math.min(1.0, this.zoomBalance));
+        const zoomGrowth = Math.pow(2.0, logZoom * zoomBalance);
+        const baseMaxDiamCss =
+            (2.25 + (6.5 - 2.25) * smoothstep01(2.5, 8.5, logZoom)) *
+            Math.max(1.0, rawPointSizeScale);
+        const discRequestedMaxCss =
+            rawPointSizeScale * zoomGrowth * Math.max(cfg.size.range[0], cfg.size.range[1]);
+        const unscaledMaxDiamCss = Math.min(20.0, Math.max(baseMaxDiamCss, discRequestedMaxCss));
+
+        const sizeMin = cfg.size.domain[0];
+        const rawSizeSpan = cfg.size.domain[1] - sizeMin;
+        const safeSizeSpan = Math.abs(rawSizeSpan) < 1e-6 ? 1e-6 : rawSizeSpan;
+        const sizeRangeMin = cfg.size.range[0];
+        const sizeRangeSpan = cfg.size.range[1] - sizeRangeMin;
+
+        let hasRectFilter = false;
+        let rectMinRelX = 0;
+        let rectMaxRelX = 0;
+        let rectMinTopY = 0;
+        let rectMaxTopY = 0;
+        let lassoRelPoly: [number, number][] | null = null;
+        let lassoMinRelX = Infinity;
+        let lassoMaxRelX = -Infinity;
+        let lassoMinTopY = Infinity;
+        let lassoMaxTopY = -Infinity;
+        const rangeChecks: { kind: 'col' | 'gx' | 'gy'; col: string; lo: number; hi: number }[] =
+            [];
+        const catChecks: { col: string; bitset: Uint32Array }[] = [];
+
+        if (cullUserRejected && filter) {
+            const resolvedProj: AxisProjectionContext = projCtx ?? {
+                xAxis,
+                yAxis,
+                rootBounds: this.rootBounds,
+                effectiveFlipY: false,
+                colOrigins: this.colOrigins,
+            };
+            if (
+                filter.rect &&
+                Number.isFinite(filter.rect.minX) &&
+                Number.isFinite(filter.rect.maxX) &&
+                Number.isFinite(filter.rect.minY) &&
+                Number.isFinite(filter.rect.maxY)
+            ) {
+                const p0 = projectDataToWorld64(filter.rect.minX, filter.rect.minY, resolvedProj);
+                const p1 = projectDataToWorld64(filter.rect.maxX, filter.rect.maxY, resolvedProj);
+                rectMinRelX = Math.min(p0.worldX - camLeft, p1.worldX - camLeft);
+                rectMaxRelX = Math.max(p0.worldX - camLeft, p1.worldX - camLeft);
+                rectMinTopY = Math.min(camTop - p0.worldY, camTop - p1.worldY);
+                rectMaxTopY = Math.max(camTop - p0.worldY, camTop - p1.worldY);
+                hasRectFilter = true;
+            }
+            if (filter.lasso?.points && filter.lasso.points.length >= 3) {
+                const simp = simplifyRdpPolygon(filter.lasso.points, MAX_LASSO_GPU_VERTICES);
+                if (simp.length >= 3) {
+                    lassoRelPoly = new Array(simp.length);
+                    for (let i = 0; i < simp.length; i++) {
+                        const pw = projectDataToWorld64(simp[i][0], simp[i][1], resolvedProj);
+                        const rx = pw.worldX - camLeft;
+                        const ty = camTop - pw.worldY;
+                        if (rx < lassoMinRelX) lassoMinRelX = rx;
+                        if (rx > lassoMaxRelX) lassoMaxRelX = rx;
+                        if (ty < lassoMinTopY) lassoMinTopY = ty;
+                        if (ty > lassoMaxTopY) lassoMaxTopY = ty;
+                        lassoRelPoly[i] = [rx, ty];
+                    }
+                }
+            }
+            const boundChannelCols: [string, string, string, string] = [
+                colorSrc === 0 ? colorField : '',
+                sizeSrc === 0 ? sizeField : '',
+                isXSpatial ? this.filterExtraField1 : xAxis.field,
+                isYSpatial ? this.filterExtraField2 : yAxis.field,
+            ];
+            if (filter.ranges) {
+                for (const [col, pair] of Object.entries(filter.ranges)) {
+                    if (!col || !pair || pair.length < 2) continue;
+                    const rawLo = Math.min(pair[0], pair[1]);
+                    const rawHi = Math.max(pair[0], pair[1]);
+                    if (!Number.isFinite(rawLo) || !Number.isFinite(rawHi)) continue;
+                    const norm = normalizeFilterRangeBounds(col, rawLo, rawHi, resolvedProj);
+                    if (
+                        norm.kind !== 'gx' &&
+                        norm.kind !== 'gy' &&
+                        boundChannelCols.indexOf(col) < 0
+                    ) {
+                        continue;
+                    }
+                    rangeChecks.push({ ...norm, col });
+                }
+            }
+            if (filter.categories) {
+                let catSlot = 0;
+                for (const [col, allowed] of Object.entries(filter.categories)) {
+                    if (!col || !Array.isArray(allowed) || catSlot >= 2) continue;
+                    if (boundChannelCols.indexOf(col) < 0) continue;
+                    const bitset = new Uint32Array(MAX_GPU_CATEGORY_CODES >>> 5);
+                    packCategoryBitset512(allowed, this.categoricalDictionaries[col], bitset, 0);
+                    catChecks.push({ col, bitset });
+                    catSlot++;
+                }
+            }
+        }
+
+        const maxNeededSamples = visSlotCount * MAX_TILE_SAMPLE_ROWS;
+        if (this.scratchSampleDiams.length < maxNeededSamples) {
+            const cap = Math.max(maxNeededSamples, this.scratchSampleDiams.length * 2);
+            this.scratchSampleDiams = new Float32Array(cap);
+            this.scratchSampleWeights = new Float32Array(cap);
+        }
+        const diams = this.scratchSampleDiams;
+        const weights = this.scratchSampleWeights;
+        let sampleUsed = 0;
+
+        for (let slotIdx = 0; slotIdx < this.maxSlots; slotIdx++) {
+            const slot = this.slots[slotIdx];
+            if (
+                !slot ||
+                !slot.visible ||
+                slot.activeRows <= 0 ||
+                slot.sampleCount <= 0 ||
+                !slot.samplePackedXY ||
+                !slot.sampleRowIndices
+            ) {
+                continue;
+            }
+
+            const sampleCount = slot.sampleCount;
+            const rowWeight = slot.activeRows / sampleCount;
+            const packedXY = slot.samplePackedXY;
+            const rowIndices = slot.sampleRowIndices;
+            const xCol = !isXSpatial ? slot.sampleColumns.get(xAxis.field) : undefined;
+            const yCol = !isYSpatial ? slot.sampleColumns.get(yAxis.field) : undefined;
+            if ((!isXSpatial && !xCol) || (!isYSpatial && !yCol)) continue;
+
+            const prevXCol =
+                isTransitioning && !prevIsXSpatial
+                    ? slot.sampleColumns.get(prevCfg.x.field)
+                    : undefined;
+            const prevYCol =
+                isTransitioning && !prevIsYSpatial
+                    ? slot.sampleColumns.get(prevCfg.y.field)
+                    : undefined;
+            if (
+                isTransitioning &&
+                ((!prevIsXSpatial && !prevXCol) || (!prevIsYSpatial && !prevYCol))
+            ) {
+                continue;
+            }
+
+            const colorCol =
+                colorSrc === 0 && colorField ? slot.sampleColumns.get(colorField) : undefined;
+            const sizeCol =
+                sizeSrc === 0 && sizeField ? slot.sampleColumns.get(sizeField) : undefined;
+
+            const rtcX = computeRtcAxis(
+                xAxis,
+                slot.tileOffsetX,
+                slot.tileOffsetY,
+                slot.tileScale,
+                false,
+                camLeft
+            );
+            const rtcY = computeRtcAxis(
+                yAxis,
+                slot.tileOffsetX,
+                slot.tileOffsetY,
+                slot.tileScale,
+                true,
+                camTop
+            );
+            const prevRtcX = isTransitioning
+                ? computeRtcAxis(
+                      prevCfg.x,
+                      slot.tileOffsetX,
+                      slot.tileOffsetY,
+                      slot.tileScale,
+                      false,
+                      camLeft
+                  )
+                : null;
+            const prevRtcY = isTransitioning
+                ? computeRtcAxis(
+                      prevCfg.y,
+                      slot.tileOffsetX,
+                      slot.tileOffsetY,
+                      slot.tileScale,
+                      true,
+                      camTop
+                  )
+                : null;
+
+            for (let k = 0; k < sampleCount; k++) {
+                const rawRowIdx = rowIndices[k];
+                if (rawRowIdx >= slot.activeRows) continue;
+
+                if (
+                    cullEgoRejected &&
+                    filterResources &&
+                    !filterResources.isEgoSlotRowSelected(slotIdx, rawRowIdx)
+                ) {
+                    continue;
+                }
+                if (
+                    cullUserRejected &&
+                    hasUserMask &&
+                    filterResources &&
+                    !filterResources.isUserSlotRowSelected(slotIdx, rawRowIdx)
+                ) {
+                    continue;
+                }
+
+                const pxy = packedXY[k];
+                const rawX = pxy & 0xffff;
+                const rawY = pxy >>> 16;
+                const subX = (rawX + (pcgHash01(rawRowIdx) - 0.5)) / 65535.0;
+                const subY = (rawY + (pcgHash01(rawRowIdx + 12345) - 0.5)) / 65535.0;
+                const globalX = slot.tileOffsetX + subX * slot.tileScale;
+                const globalY = slot.tileOffsetY + subY * slot.tileScale;
+
+                let relWorldX = projectSampleAxis(xAxis, xCol, k, rtcX, false, subX, subY);
+                let fromTopY = projectSampleAxis(yAxis, yCol, k, rtcY, true, subX, subY);
+                if (Number.isNaN(relWorldX) || Number.isNaN(fromTopY)) continue;
+
+                if (cullUserRejected && filter) {
+                    if (
+                        hasRectFilter &&
+                        (relWorldX < rectMinRelX ||
+                            relWorldX > rectMaxRelX ||
+                            fromTopY < rectMinTopY ||
+                            fromTopY > rectMaxTopY)
+                    ) {
+                        continue;
+                    }
+                    if (lassoRelPoly) {
+                        if (
+                            relWorldX < lassoMinRelX ||
+                            relWorldX > lassoMaxRelX ||
+                            fromTopY < lassoMinTopY ||
+                            fromTopY > lassoMaxTopY ||
+                            !pointInPolygon2D(relWorldX, fromTopY, lassoRelPoly)
+                        ) {
+                            continue;
+                        }
+                    }
+                    let rangeOk = true;
+                    for (let rcIdx = 0; rcIdx < rangeChecks.length; rcIdx++) {
+                        const rc = rangeChecks[rcIdx];
+                        if (rc.kind === 'gx') {
+                            if (globalX < rc.lo || globalX > rc.hi) {
+                                rangeOk = false;
+                                break;
+                            }
+                        } else if (rc.kind === 'gy') {
+                            if (globalY < rc.lo || globalY > rc.hi) {
+                                rangeOk = false;
+                                break;
+                            }
+                        } else {
+                            const colArr = slot.sampleColumns.get(rc.col);
+                            const v = colArr ? colArr[k] : Number.NaN;
+                            if (Number.isNaN(v) || v < rc.lo || v > rc.hi) {
+                                rangeOk = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!rangeOk) continue;
+
+                    let catOk = true;
+                    for (let ccIdx = 0; ccIdx < catChecks.length; ccIdx++) {
+                        const cc = catChecks[ccIdx];
+                        const colArr = slot.sampleColumns.get(cc.col);
+                        const cv = colArr ? colArr[k] : Number.NaN;
+                        if (Number.isNaN(cv) || cv < -0.25 || cv >= MAX_GPU_CATEGORY_CODES - 0.5) {
+                            catOk = false;
+                            break;
+                        }
+                        const code = Math.trunc(cv + 0.5);
+                        if (
+                            Math.abs(cv - code) > 0.05 ||
+                            ((cc.bitset[code >>> 5] >>> (code & 31)) & 1) === 0
+                        ) {
+                            catOk = false;
+                            break;
+                        }
+                    }
+                    if (!catOk) continue;
+                }
+
+                if (!isCategorical && colorSrc === 0 && colorCol && Number.isNaN(colorCol[k])) {
+                    continue;
+                }
+
+                if (isTransitioning && prevRtcX && prevRtcY) {
+                    const prevRelX = projectSampleAxis(
+                        prevCfg.x,
+                        prevXCol,
+                        k,
+                        prevRtcX,
+                        false,
+                        subX,
+                        subY
+                    );
+                    const prevFromTopY = projectSampleAxis(
+                        prevCfg.y,
+                        prevYCol,
+                        k,
+                        prevRtcY,
+                        true,
+                        subX,
+                        subY
+                    );
+                    if (Number.isNaN(prevRelX) || Number.isNaN(prevFromTopY)) continue;
+                    relWorldX = prevRelX + (relWorldX - prevRelX) * transitionT;
+                    fromTopY = prevFromTopY + (fromTopY - prevFromTopY) * transitionT;
+                }
+
+                const ndcX = relWorldX * invCamSpanX;
+                const ndcY = fromTopY * invCamSpanY;
+                if (!(ndcX >= 0.0 && ndcX < 1.0 && ndcY >= 0.0 && ndcY < 1.0)) continue;
+
+                let rawSize =
+                    sizeSrc === 1 ? globalX : sizeSrc === 2 ? globalY : sizeCol ? sizeCol[k] : 0.0;
+                if (!Number.isFinite(rawSize)) rawSize = 0.0;
+                const sT = Math.max(0.0, Math.min(1.0, (rawSize - sizeMin) / safeSizeSpan));
+                const mappedSize = sizeRangeMin + sizeRangeSpan * sT;
+                const diamCss0 = Math.min(
+                    rawPointSizeScale * zoomGrowth * mappedSize,
+                    unscaledMaxDiamCss
+                );
+                diams[sampleUsed] = diamCss0 * dpr;
+                weights[sampleUsed] = rowWeight;
+                sampleUsed++;
+            }
+        }
+
+        const subPivotPx = 1.35 * dpr;
+        const evalPaintedPixels = (scale: number): number => {
+            let total = 0.0;
+            for (let j = 0; j < sampleUsed; j++) {
+                const dPx = diams[j] * scale;
+                if (dPx <= subPivotPx) {
+                    total += weights[j];
+                } else {
+                    const radPx = Math.max(0.55, 0.5 * dPx);
+                    const rPad = radPx + 0.5;
+                    total += weights[j] * (Math.PI * rPad * rPad);
+                }
+            }
+            return total;
+        };
+
+        const unscaledPixels = sampleUsed > 0 ? evalPaintedPixels(1.0) : 0.0;
+        if (shouldAdvance) this.lastEstimatedUnscaledDiscPixels = unscaledPixels;
+
+        let targetScale = 1.0;
+        if (unscaledPixels > budget) {
+            let lo = 0.08;
+            let hi = 1.0;
+            if (evalPaintedPixels(lo) < budget) {
+                for (let it = 0; it < 8; it++) {
+                    const mid = 0.5 * (lo + hi);
+                    if (evalPaintedPixels(mid) > budget) hi = mid;
+                    else lo = mid;
+                }
+            }
+            targetScale = lo;
+        }
+        targetScale = Math.max(0.08, Math.min(1.0, targetScale));
+
+        const camDiag = Math.max(1e-12, Math.hypot(camSpanX, camSpanY));
+        const panFrac = this.hasDiscBudgetHistory
+            ? Math.hypot(
+                  camera.position.x - this.lastDiscCamX,
+                  camera.position.y - this.lastDiscCamY
+              ) / camDiag
+            : 0.0;
+        const dLogZoom = this.hasDiscBudgetHistory ? Math.abs(logZoom - this.lastDiscLogZoom) : 0.0;
+
+        let nextScale: number;
+        const prevScale = this.currentDiscScaleFactor;
+        if (
+            !this.hasDiscBudgetHistory ||
+            hardSnapKey !== this.lastDiscHardSnapKey ||
+            panFrac > 1.2 ||
+            dLogZoom > 1.5
+        ) {
+            nextScale = targetScale;
+        } else if (targetScale === 1.0 && prevScale > 0.985) {
+            nextScale = 1.0;
+        } else if (
+            dLogZoom < 1e-5 &&
+            Math.abs(targetScale - prevScale) / Math.max(0.05, prevScale) < 0.025
+        ) {
+            nextScale = prevScale;
+        } else {
+            const rate =
+                targetScale < prevScale
+                    ? 3.2 * panFrac + 2.8 * dLogZoom
+                    : 1.2 * panFrac + 2.0 * dLogZoom;
+            const minStep = targetScale < prevScale ? 0.16 : 0.06;
+            const alpha = 1.0 - Math.exp(-Math.max(minStep, rate));
+            nextScale = prevScale + (targetScale - prevScale) * alpha;
+            if (targetScale === 1.0 && nextScale > 0.992) nextScale = 1.0;
+        }
+
+        const clampedNext =
+            Math.abs(targetScale - nextScale) <= 1e-6
+                ? targetScale
+                : Math.max(0.08, Math.min(1.0, nextScale));
+        if (!shouldAdvance) return clampedNext;
+
+        this.lastTargetDiscScaleFactor = targetScale;
+        this.currentDiscScaleFactor = clampedNext;
+        this.discSettleStartScale = clampedNext;
+        this.discSettleStartMs = performance.now();
+        this.lastDiscBudgetKey = stateKey;
+        this.lastDiscHardSnapKey = hardSnapKey;
+        this.lastDiscCamX = camera.position.x;
+        this.lastDiscCamY = camera.position.y;
+        this.lastDiscLogZoom = logZoom;
+        this.hasDiscBudgetHistory = true;
+        return this.currentDiscScaleFactor;
     }
 
     public dispose(): void {
         this.clearAllTiles();
         this.clearDictionaries();
     }
-}
-
-function solveDiscScale(
-    st: TileGpuStore,
-    params: {
-        camera: Camera2D;
-        screenWidth: number;
-        screenHeight: number;
-        dpr: number;
-        logZoom: number;
-        filterResources: FilterGpuResources | null;
-        projCtx?: AxisProjectionContext;
-        advance?: boolean;
-    }
-): number {
-    const shouldAdvance = params.advance !== false;
-    const budget = st.maxDiscPixels;
-    const ds = (st as any).ds;
-    if (
-        st.isOpticalPipeline ||
-        st.computeMode !== 1 ||
-        st.pointShape !== 'disc' ||
-        budget === null ||
-        !(budget > 0) ||
-        !Number.isFinite(budget)
-    ) {
-        if (shouldAdvance) {
-            st.currentDiscScaleFactor = 1.0;
-            st.lastTargetDiscScaleFactor = 1.0;
-            st.lastEstimatedUnscaledDiscPixels = 0;
-            ds.k = '';
-            ds.hist = false;
-            ds.s0 = 1.0;
-            ds.t0 = 0;
-        }
-        return 1.0;
-    }
-
-    const { camera, screenWidth, screenHeight, filterResources, projCtx } = params;
-    const dpr = Math.max(1.0, params.dpr);
-    const logZoom = Math.max(0.0, params.logZoom);
-    const cfg = st.currentConfig;
-    const prevCfg = st.previousConfig;
-    const xAxis = cfg.x;
-    const yAxis = cfg.y;
-    const colorField = cfg.color.field;
-    const sizeField = cfg.size.field;
-
-    const camLeft = camera.position.x + camera.left / camera.zoom;
-    const camRight = camera.position.x + camera.right / camera.zoom;
-    const camBottom = camera.position.y + camera.bottom / camera.zoom;
-    const camTop = camera.position.y + camera.top / camera.zoom;
-    const camSpanX = Math.max(1e-12, camRight - camLeft);
-    const camSpanY = Math.max(1e-12, camTop - camBottom);
-    const invCamSpanX = 1.0 / camSpanX;
-    const invCamSpanY = 1.0 / camSpanY;
-
-    let visHash = 2166136261 >>> 0;
-    let visSlotCount = 0;
-    for (let s = 0; s < st.maxSlots; s++) {
-        const slot = st.slots[s];
-        if (!slot || !slot.visible || slot.activeRows <= 0 || slot.sCnt <= 0) continue;
-        visSlotCount++;
-        visHash = Math.imul(visHash ^ s, 16777619) >>> 0;
-        visHash = Math.imul(visHash ^ slot.activeRows, 16777619) >>> 0;
-        visHash = Math.imul(visHash ^ slot.sRev, 16777619) >>> 0;
-    }
-
-    if (visSlotCount === 0) {
-        if (shouldAdvance) {
-            st.currentDiscScaleFactor = 1.0;
-            st.lastTargetDiscScaleFactor = 1.0;
-            st.lastEstimatedUnscaledDiscPixels = 0;
-            ds.k = '';
-            if (ds.hist) {
-                ds.cx = camera.position.x;
-                ds.cy = camera.position.y;
-                ds.lz = logZoom;
-            }
-            ds.s0 = 1.0;
-            ds.t0 = 0;
-        }
-        return 1.0;
-    }
-
-    const filter = filterResources?.currentFilter ?? null;
-    const hasUserMask = Boolean(filterResources?.hasUserSlotBitmask);
-    const hasEgoMask = Boolean(filterResources?.hasEgoSlotBitmask);
-    const userUnselOp = filterResources ? filterResources.getEffectiveUserUnselectedOpacity() : 0.0;
-    const egoUnselOp = filterResources?.egoFocusUnselectedOpacity ?? null;
-    const cullUserRejected = (Boolean(filter) || hasUserMask) && userUnselOp <= 0.001;
-    const cullEgoRejected = hasEgoMask && egoUnselOp !== null && egoUnselOp <= 0.001;
-
-    const rectSig =
-        cullUserRejected && filter?.rect
-            ? `${filter.rect.minX},${filter.rect.maxX},${filter.rect.minY},${filter.rect.maxY}`
-            : '';
-    const lassoSig =
-        cullUserRejected && filter?.lasso?.points && filter.lasso.points.length >= 3
-            ? `${filter.lasso.points.length}:${filter.lasso.points[0][0]},${filter.lasso.points[0][1]}:${filter.lasso.points[filter.lasso.points.length - 1][0]},${filter.lasso.points[filter.lasso.points.length - 1][1]}`
-            : '';
-    const filterSnapSig =
-        cullUserRejected || cullEgoRejected
-            ? `${cullUserRejected ? 1 : 0}:${cullEgoRejected ? 1 : 0}:${filterResources?.nonGeoFilterRevision ?? 0}:${filterResources?.maskContentGeneration ?? 0}:${rectSig}:${lassoSig}`
-            : 'nocull';
-
-    const dict = colorField ? st.categoricalDictionaries[colorField] : undefined;
-    const isCategorical = Boolean(dict && dict.length > 0);
-    const hardSnapKey = `${ds.gen}|${budget}|${xAxis.field}:${xAxis.transform}:${xAxis.domain[0]},${xAxis.domain[1]}:${xAxis.range[0]},${xAxis.range[1]}|${yAxis.field}:${yAxis.transform}:${yAxis.domain[0]},${yAxis.domain[1]}:${yAxis.range[0]},${yAxis.range[1]}|${colorField}:${isCategorical ? dict!.length : 0}|${sizeField}|${cfg.size.domain[0]},${cfg.size.domain[1]}|${cfg.size.range[0]},${cfg.size.range[1]}|${st.pointSize}|${st.zoomBalance}|${dpr}|${filterSnapSig}`;
-    const stateKey = `${hardSnapKey}|${camLeft},${camRight},${camBottom},${camTop}|${screenWidth}x${screenHeight}|${logZoom}|${st.isTransitioning ? st.transitionT : -1}|${visSlotCount}:${visHash}`;
-
-    if (stateKey === ds.k && ds.hist) {
-        if (shouldAdvance && st.currentDiscScaleFactor !== st.lastTargetDiscScaleFactor) {
-            const elapsedMs = Math.max(0, performance.now() - ds.t0);
-            if (elapsedMs >= DISC_SCALE_SETTLE_MS) {
-                st.currentDiscScaleFactor = st.lastTargetDiscScaleFactor;
-            } else {
-                const inv = 1.0 - elapsedMs / DISC_SCALE_SETTLE_MS;
-                const next = ds.s0 + (st.lastTargetDiscScaleFactor - ds.s0) * (1.0 - inv * inv * inv);
-                st.currentDiscScaleFactor =
-                    Math.abs(st.lastTargetDiscScaleFactor - next) <= 1e-6
-                        ? st.lastTargetDiscScaleFactor
-                        : Math.max(0.08, Math.min(1.0, next));
-            }
-        }
-        return st.currentDiscScaleFactor;
-    }
-
-    const projAxis = (
-        ax: InternalAxisConfig,
-        col: Float32Array | undefined,
-        k: number,
-        rtc: { base: number; step: number },
-        isY: boolean,
-        subX: number,
-        subY: number
-    ): number => {
-        const sp = ax.field === 'x_u16' || ax.field === 'y_u16';
-        if (sp) {
-            const swap = ax.field === (isY ? 'x_u16' : 'y_u16');
-            return rtc.base + (swap ? (isY ? subX : subY) : isY ? subY : subX) * rtc.step;
-        }
-        const v = col![k];
-        return Number.isNaN(v)
-            ? Number.NaN
-            : projectSampleNonSpatialRtc(v, ax.domain[0], ax.domain[1], rtc.base, rtc.step, ax.transform === 'literal');
-    };
-    const isXSpatial = xAxis.field === 'x_u16' || xAxis.field === 'y_u16';
-    const isYSpatial = yAxis.field === 'y_u16' || yAxis.field === 'x_u16';
-    const isTransitioning = st.isTransitioning;
-    const transitionT = st.transitionT;
-    const prevIsXSpatial = prevCfg.x.field === 'x_u16' || prevCfg.x.field === 'y_u16';
-    const prevIsYSpatial = prevCfg.y.field === 'y_u16' || prevCfg.y.field === 'x_u16';
-
-    const colorSrc = colorField === 'x_u16' ? 1 : colorField === 'y_u16' ? 2 : 0;
-    const sizeSrc = sizeField === 'x_u16' ? 1 : sizeField === 'y_u16' ? 2 : 0;
-
-    const rawPointSizeScale = Math.max(0.1, st.pointSize);
-    const zoomBalance = Math.max(0.0, Math.min(1.0, st.zoomBalance));
-    const zoomGrowth = Math.pow(2.0, logZoom * zoomBalance);
-    const baseMaxDiamCss =
-        (2.25 + (6.5 - 2.25) * smoothstep01(2.5, 8.5, logZoom)) *
-        Math.max(1.0, rawPointSizeScale);
-    const discRequestedMaxCss =
-        rawPointSizeScale * zoomGrowth * Math.max(cfg.size.range[0], cfg.size.range[1]);
-    const unscaledMaxDiamCss = Math.min(20.0, Math.max(baseMaxDiamCss, discRequestedMaxCss));
-
-    const sizeMin = cfg.size.domain[0];
-    const rawSizeSpan = cfg.size.domain[1] - sizeMin;
-    const safeSizeSpan = Math.abs(rawSizeSpan) < 1e-6 ? 1e-6 : rawSizeSpan;
-    const sizeRangeMin = cfg.size.range[0];
-    const sizeRangeSpan = cfg.size.range[1] - sizeRangeMin;
-
-    let hasRectFilter = false;
-    let rectMinRelX = 0;
-    let rectMaxRelX = 0;
-    let rectMinTopY = 0;
-    let rectMaxTopY = 0;
-    let lassoRelPoly: [number, number][] | null = null;
-    let lassoMinRelX = Infinity;
-    let lassoMaxRelX = -Infinity;
-    let lassoMinTopY = Infinity;
-    let lassoMaxTopY = -Infinity;
-    const rangeChecks: { kind: 'col' | 'gx' | 'gy'; col: string; lo: number; hi: number }[] = [];
-    const catChecks: { col: string; bitset: Uint32Array }[] = [];
-
-    if (cullUserRejected && filter) {
-        const resolvedProj: AxisProjectionContext = projCtx ?? {
-            xAxis,
-            yAxis,
-            rootBounds: st.rootBounds,
-            effectiveFlipY: false,
-            colOrigins: st.colOrigins,
-        };
-        if (
-            filter.rect &&
-            Number.isFinite(filter.rect.minX) &&
-            Number.isFinite(filter.rect.maxX) &&
-            Number.isFinite(filter.rect.minY) &&
-            Number.isFinite(filter.rect.maxY)
-        ) {
-            const p0 = projectDataToWorld64(filter.rect.minX, filter.rect.minY, resolvedProj);
-            const p1 = projectDataToWorld64(filter.rect.maxX, filter.rect.maxY, resolvedProj);
-            rectMinRelX = Math.min(p0.worldX - camLeft, p1.worldX - camLeft);
-            rectMaxRelX = Math.max(p0.worldX - camLeft, p1.worldX - camLeft);
-            rectMinTopY = Math.min(camTop - p0.worldY, camTop - p1.worldY);
-            rectMaxTopY = Math.max(camTop - p0.worldY, camTop - p1.worldY);
-            hasRectFilter = true;
-        }
-        if (filter.lasso?.points && filter.lasso.points.length >= 3) {
-            const simp = simplifyRdpPolygon(filter.lasso.points, MAX_LASSO_GPU_VERTICES);
-            if (simp.length >= 3) {
-                lassoRelPoly = new Array(simp.length);
-                for (let i = 0; i < simp.length; i++) {
-                    const pw = projectDataToWorld64(simp[i][0], simp[i][1], resolvedProj);
-                    const rx = pw.worldX - camLeft;
-                    const ty = camTop - pw.worldY;
-                    if (rx < lassoMinRelX) lassoMinRelX = rx;
-                    if (rx > lassoMaxRelX) lassoMaxRelX = rx;
-                    if (ty < lassoMinTopY) lassoMinTopY = ty;
-                    if (ty > lassoMaxTopY) lassoMaxTopY = ty;
-                    lassoRelPoly[i] = [rx, ty];
-                }
-            }
-        }
-        const boundChannelCols: [string, string, string, string] = [
-            colorSrc === 0 ? colorField : '',
-            sizeSrc === 0 ? sizeField : '',
-            isXSpatial ? st.filterExtraField1 : xAxis.field,
-            isYSpatial ? st.filterExtraField2 : yAxis.field,
-        ];
-        if (filter.ranges) {
-            for (const [col, pair] of Object.entries(filter.ranges)) {
-                if (!col || !pair || pair.length < 2) continue;
-                const rawLo = Math.min(pair[0], pair[1]);
-                const rawHi = Math.max(pair[0], pair[1]);
-                if (!Number.isFinite(rawLo) || !Number.isFinite(rawHi)) continue;
-                const norm = normalizeFilterRangeBounds(col, rawLo, rawHi, resolvedProj);
-                if (norm.kind !== 'gx' && norm.kind !== 'gy' && boundChannelCols.indexOf(col) < 0) {
-                    continue;
-                }
-                rangeChecks.push({ ...norm, col });
-            }
-        }
-        if (filter.categories) {
-            let catSlot = 0;
-            for (const [col, allowed] of Object.entries(filter.categories)) {
-                if (!col || !Array.isArray(allowed) || catSlot >= 2) continue;
-                if (boundChannelCols.indexOf(col) < 0) continue;
-                const bitset = new Uint32Array(MAX_GPU_CATEGORY_CODES >>> 5);
-                packCategoryBitset512(allowed, st.categoricalDictionaries[col], bitset, 0);
-                catChecks.push({ col, bitset });
-                catSlot++;
-            }
-        }
-    }
-
-    const maxNeededSamples = visSlotCount * MAX_TILE_SAMPLE_ROWS;
-    if (ds.diams.length < maxNeededSamples) {
-        const cap = Math.max(maxNeededSamples, ds.diams.length * 2);
-        ds.diams = new Float32Array(cap);
-        ds.weights = new Float32Array(cap);
-    }
-    const diams = ds.diams;
-    const weights = ds.weights;
-    let sampleUsed = 0;
-
-    for (let slotIdx = 0; slotIdx < st.maxSlots; slotIdx++) {
-        const slot = st.slots[slotIdx];
-        if (
-            !slot ||
-            !slot.visible ||
-            slot.activeRows <= 0 ||
-            slot.sCnt <= 0 ||
-            !slot.sXY ||
-            !slot.sIdx
-        ) {
-            continue;
-        }
-
-        const sCount = slot.sCnt;
-        const rowWeight = slot.activeRows / sCount;
-        const packedXY = slot.sXY;
-        const rowIndices = slot.sIdx;
-        const xCol = !isXSpatial ? slot.sCols.get(xAxis.field) : undefined;
-        const yCol = !isYSpatial ? slot.sCols.get(yAxis.field) : undefined;
-        if ((!isXSpatial && !xCol) || (!isYSpatial && !yCol)) continue;
-
-        const prevXCol =
-            isTransitioning && !prevIsXSpatial ? slot.sCols.get(prevCfg.x.field) : undefined;
-        const prevYCol =
-            isTransitioning && !prevIsYSpatial ? slot.sCols.get(prevCfg.y.field) : undefined;
-        if (isTransitioning && ((!prevIsXSpatial && !prevXCol) || (!prevIsYSpatial && !prevYCol))) {
-            continue;
-        }
-
-        const colorCol = colorSrc === 0 && colorField ? slot.sCols.get(colorField) : undefined;
-        const sizeCol = sizeSrc === 0 && sizeField ? slot.sCols.get(sizeField) : undefined;
-
-        const rtcX = computeRtcAxis(xAxis, slot.tileOffsetX, slot.tileOffsetY, slot.tileScale, false, camLeft);
-        const rtcY = computeRtcAxis(yAxis, slot.tileOffsetX, slot.tileOffsetY, slot.tileScale, true, camTop);
-        const prevRtcX = isTransitioning
-            ? computeRtcAxis(prevCfg.x, slot.tileOffsetX, slot.tileOffsetY, slot.tileScale, false, camLeft)
-            : null;
-        const prevRtcY = isTransitioning
-            ? computeRtcAxis(prevCfg.y, slot.tileOffsetX, slot.tileOffsetY, slot.tileScale, true, camTop)
-            : null;
-
-        for (let k = 0; k < sCount; k++) {
-            const rawRowIdx = rowIndices[k];
-            if (rawRowIdx >= slot.activeRows) continue;
-
-            if (cullEgoRejected && filterResources && !filterResources.isEgoSlotRowSelected(slotIdx, rawRowIdx)) {
-                continue;
-            }
-            if (cullUserRejected && hasUserMask && filterResources && !filterResources.isUserSlotRowSelected(slotIdx, rawRowIdx)) {
-                continue;
-            }
-
-            const pxy = packedXY[k];
-            const rawX = pxy & 0xffff;
-            const rawY = pxy >>> 16;
-            const subX = (rawX + (pcgHash01(rawRowIdx) - 0.5)) / 65535.0;
-            const subY = (rawY + (pcgHash01(rawRowIdx + 12345) - 0.5)) / 65535.0;
-            const globalX = slot.tileOffsetX + subX * slot.tileScale;
-            const globalY = slot.tileOffsetY + subY * slot.tileScale;
-
-            let relWorldX = projAxis(xAxis, xCol, k, rtcX, false, subX, subY);
-            let fromTopY = projAxis(yAxis, yCol, k, rtcY, true, subX, subY);
-            if (Number.isNaN(relWorldX) || Number.isNaN(fromTopY)) continue;
-
-            if (cullUserRejected && filter) {
-                if (
-                    hasRectFilter &&
-                    (relWorldX < rectMinRelX || relWorldX > rectMaxRelX || fromTopY < rectMinTopY || fromTopY > rectMaxTopY)
-                ) {
-                    continue;
-                }
-                if (lassoRelPoly) {
-                    if (
-                        relWorldX < lassoMinRelX ||
-                        relWorldX > lassoMaxRelX ||
-                        fromTopY < lassoMinTopY ||
-                        fromTopY > lassoMaxTopY ||
-                        !pointInPolygon2D(relWorldX, fromTopY, lassoRelPoly)
-                    ) {
-                        continue;
-                    }
-                }
-                let rangeOk = true;
-                for (let rcIdx = 0; rcIdx < rangeChecks.length; rcIdx++) {
-                    const rc = rangeChecks[rcIdx];
-                    if (rc.kind === 'gx') {
-                        if (globalX < rc.lo || globalX > rc.hi) { rangeOk = false; break; }
-                    } else if (rc.kind === 'gy') {
-                        if (globalY < rc.lo || globalY > rc.hi) { rangeOk = false; break; }
-                    } else {
-                        const colArr = slot.sCols.get(rc.col);
-                        const v = colArr ? colArr[k] : Number.NaN;
-                        if (Number.isNaN(v) || v < rc.lo || v > rc.hi) { rangeOk = false; break; }
-                    }
-                }
-                if (!rangeOk) continue;
-
-                let catOk = true;
-                for (let ccIdx = 0; ccIdx < catChecks.length; ccIdx++) {
-                    const cc = catChecks[ccIdx];
-                    const colArr = slot.sCols.get(cc.col);
-                    const cv = colArr ? colArr[k] : Number.NaN;
-                    if (Number.isNaN(cv) || cv < -0.25 || cv >= MAX_GPU_CATEGORY_CODES - 0.5) {
-                        catOk = false;
-                        break;
-                    }
-                    const code = Math.trunc(cv + 0.5);
-                    if (Math.abs(cv - code) > 0.05 || ((cc.bitset[code >>> 5] >>> (code & 31)) & 1) === 0) {
-                        catOk = false;
-                        break;
-                    }
-                }
-                if (!catOk) continue;
-            }
-
-            if (!isCategorical && colorSrc === 0 && colorCol && Number.isNaN(colorCol[k])) {
-                continue;
-            }
-
-            if (isTransitioning && prevRtcX && prevRtcY) {
-                const prevRelX = projAxis(prevCfg.x, prevXCol, k, prevRtcX, false, subX, subY);
-                const prevFromTopY = projAxis(prevCfg.y, prevYCol, k, prevRtcY, true, subX, subY);
-                if (Number.isNaN(prevRelX) || Number.isNaN(prevFromTopY)) continue;
-                relWorldX = prevRelX + (relWorldX - prevRelX) * transitionT;
-                fromTopY = prevFromTopY + (fromTopY - prevFromTopY) * transitionT;
-            }
-
-            const ndcX = relWorldX * invCamSpanX;
-            const ndcY = fromTopY * invCamSpanY;
-            if (!(ndcX >= 0.0 && ndcX < 1.0 && ndcY >= 0.0 && ndcY < 1.0)) continue;
-
-            let rawSize = sizeSrc === 1 ? globalX : sizeSrc === 2 ? globalY : sizeCol ? sizeCol[k] : 0.0;
-            if (!Number.isFinite(rawSize)) rawSize = 0.0;
-            const sT = Math.max(0.0, Math.min(1.0, (rawSize - sizeMin) / safeSizeSpan));
-            const mappedSize = sizeRangeMin + sizeRangeSpan * sT;
-            const diamCss0 = Math.min(rawPointSizeScale * zoomGrowth * mappedSize, unscaledMaxDiamCss);
-            diams[sampleUsed] = diamCss0 * dpr;
-            weights[sampleUsed] = rowWeight;
-            sampleUsed++;
-        }
-    }
-
-    const subPivotPx = 1.35 * dpr;
-    const evalPaintedPixels = (scale: number): number => {
-        let total = 0.0;
-        for (let j = 0; j < sampleUsed; j++) {
-            const dPx = diams[j] * scale;
-            if (dPx <= subPivotPx) {
-                total += weights[j];
-            } else {
-                const radPx = Math.max(0.55, 0.5 * dPx);
-                const rPad = radPx + 0.5;
-                total += weights[j] * (Math.PI * rPad * rPad);
-            }
-        }
-        return total;
-    };
-
-    const unscaledPixels = sampleUsed > 0 ? evalPaintedPixels(1.0) : 0.0;
-    if (shouldAdvance) st.lastEstimatedUnscaledDiscPixels = unscaledPixels;
-
-    let targetScale = 1.0;
-    if (unscaledPixels > budget) {
-        let lo = 0.08;
-        let hi = 1.0;
-        if (evalPaintedPixels(lo) < budget) {
-            for (let it = 0; it < 8; it++) {
-                const mid = 0.5 * (lo + hi);
-                if (evalPaintedPixels(mid) > budget) hi = mid;
-                else lo = mid;
-            }
-        }
-        targetScale = lo;
-    }
-    targetScale = Math.max(0.08, Math.min(1.0, targetScale));
-
-    const camDiag = Math.max(1e-12, Math.hypot(camSpanX, camSpanY));
-    const panFrac = ds.hist ? Math.hypot(camera.position.x - ds.cx, camera.position.y - ds.cy) / camDiag : 0.0;
-    const dLogZoom = ds.hist ? Math.abs(logZoom - ds.lz) : 0.0;
-
-    let nextScale: number;
-    const prevScale = st.currentDiscScaleFactor;
-    if (!ds.hist || hardSnapKey !== ds.hk || panFrac > 1.2 || dLogZoom > 1.5) {
-        nextScale = targetScale;
-    } else if (targetScale === 1.0 && prevScale > 0.985) {
-        nextScale = 1.0;
-    } else if (dLogZoom < 1e-5 && Math.abs(targetScale - prevScale) / Math.max(0.05, prevScale) < 0.025) {
-        nextScale = prevScale;
-    } else {
-        const rate = targetScale < prevScale ? 3.2 * panFrac + 2.8 * dLogZoom : 1.2 * panFrac + 2.0 * dLogZoom;
-        const minStep = targetScale < prevScale ? 0.16 : 0.06;
-        const alpha = 1.0 - Math.exp(-Math.max(minStep, rate));
-        nextScale = prevScale + (targetScale - prevScale) * alpha;
-        if (targetScale === 1.0 && nextScale > 0.992) nextScale = 1.0;
-    }
-
-    const clampedNext = Math.abs(targetScale - nextScale) <= 1e-6 ? targetScale : Math.max(0.08, Math.min(1.0, nextScale));
-    if (!shouldAdvance) return clampedNext;
-
-    st.lastTargetDiscScaleFactor = targetScale;
-    st.currentDiscScaleFactor = clampedNext;
-    ds.s0 = clampedNext;
-    ds.t0 = performance.now();
-    ds.k = stateKey;
-    ds.hk = hardSnapKey;
-    ds.cx = camera.position.x;
-    ds.cy = camera.position.y;
-    ds.lz = logZoom;
-    ds.hist = true;
-    return st.currentDiscScaleFactor;
 }

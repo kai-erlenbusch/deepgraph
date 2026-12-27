@@ -33,6 +33,7 @@ export type {
     EdgeStyleOptions,
     EgoEdgeResolver,
     EgoFocusMode,
+    HoverFieldsOption,
     InteractionMode,
     LabelSpec,
     LabelStyleOptions,

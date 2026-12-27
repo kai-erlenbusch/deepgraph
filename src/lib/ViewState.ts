@@ -582,7 +582,8 @@ export class ViewState {
     public syncToTileStore(
         tileStore: TileGpuStore,
         session: DatasetSession,
-        animateAxes = true
+        animateAxes = true,
+        resetExhaustedFailures = false
     ): void {
         const isOptical = this.pipeline === 'optical';
         const isColorCategorical = Boolean(
@@ -645,6 +646,6 @@ export class ViewState {
             exposure: this.exposure,
             opticalTone: this.opticalTone,
         });
-        session.setRequestedColumns(activeCols);
+        session.setRequestedColumns(activeCols, resetExhaustedFailures);
     }
 }

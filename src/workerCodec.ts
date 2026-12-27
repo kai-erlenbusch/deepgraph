@@ -1468,11 +1468,8 @@ export function parseLaneTablesFromPayloads(
     rawDecompressFn: (input: Uint8Array) => Uint8Array
 ): any[] {
     const out: any[] = [];
-    const count = Math.min(buffers.length, laneIndices.length);
     let expectedRows = -1;
-    for (let idx = 0; idx < count; idx++) {
-        const buffer = buffers[idx];
-        if (!buffer || buffer.byteLength === 0) continue;
+    for (let idx = 0; idx < laneIndices.length; idx++) {
         const laneIdx = laneIndices[idx];
         const cfg = laneConfigs[laneIdx];
         if (!cfg) {
@@ -1482,6 +1479,15 @@ export function parseLaneTablesFromPayloads(
             throw new Error(
                 `Lane '${cfg.name}' (#${laneIdx}) has unknown kind '${cfg.kind}' and cannot be decoded`
             );
+        }
+        const buffer = idx < buffers.length ? buffers[idx] : null;
+        if (!buffer || buffer.byteLength === 0) {
+            if (cfg.kind === 'columns') {
+                throw new Error(
+                    `ArrowTiles v0.2 lane '${cfg.name}' piece is missing or empty`
+                );
+            }
+            continue;
         }
         let rawData: Uint8Array =
             buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
@@ -1505,7 +1511,14 @@ export function parseLaneTablesFromPayloads(
         rawData = ensureAlignedBytes(rawData);
         const norm = normalizeNegativeDecimalSchema(ensureAlignedBytes(cfg.schemaBytes));
         const table = tableFromIPC([norm.schemaBytes, rawData], FLECHETTE_IPC_OPTIONS);
-        if (!table || table.numRows <= 0) continue;
+        if (!table || table.numRows <= 0) {
+            if (cfg.kind === 'columns') {
+                throw new Error(
+                    `ArrowTiles v0.2 lane '${cfg.name}' piece decoded to 0 rows`
+                );
+            }
+            continue;
+        }
         if (cfg.kind === 'columns') {
             if (expectedRows < 0) {
                 expectedRows = table.numRows;

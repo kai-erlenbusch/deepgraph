@@ -119,6 +119,12 @@ async function attachSameOriginRangeRouter(page: Page) {
     releasePromise: Promise<void>;
     notifyHit: () => void;
   } | null = null;
+  let faultInjector:
+    | ((
+        req: RecordedRangeRequest,
+        buf: Buffer
+      ) => { status?: number; body?: Buffer | string } | null)
+    | null = null;
 
   await page.route('**/__range_v02/*', async (route) => {
     const req = route.request();
@@ -206,6 +212,24 @@ async function attachSameOriginRangeRouter(page: Page) {
       fs.closeSync(fd);
     }
 
+    if (faultInjector) {
+      const fault = faultInjector(rec, buf);
+      if (fault) {
+        const fStatus = fault.status ?? statusCode;
+        if (fStatus >= 400) {
+          await route.fulfill({
+            status: fStatus,
+            headers: { 'Content-Type': 'text/plain' },
+            body: typeof fault.body === 'string' ? fault.body : `Injected HTTP ${fStatus}`,
+          });
+          return;
+        }
+        if (Buffer.isBuffer(fault.body)) {
+          buf = fault.body;
+        }
+      }
+    }
+
     const respHeaders: Record<string, string> = {
       'Accept-Ranges': 'bytes',
       'Content-Type': 'application/octet-stream',
@@ -237,6 +261,16 @@ async function attachSameOriginRangeRouter(page: Page) {
     setThrottle(cfg: { rttMs: number; bytesPerSec: number } | null) {
       throttleConfig = cfg;
       nextLinkFreeMs = performance.now();
+    },
+    setFaultInjector(
+      fn:
+        | ((
+            req: RecordedRangeRequest,
+            buf: Buffer
+          ) => { status?: number; body?: Buffer | string } | null)
+        | null
+    ) {
+      faultInjector = fn;
     },
     armHoldGate(predicate: (req: RecordedRangeRequest) => boolean) {
       let release!: () => void;
@@ -1395,6 +1429,863 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
       expect(finalGpu.liveBytes).toBe(0);
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('Audit combined fix-list verification (Items 1-8): 0 stationary worker jobs/s after colour/axis/filter+zoom, per-(tile,col) 500/404/damaged retries, 300-row 0.1 vs 0.2 categories & 0 Frame-1 row_ids, concurrent selection dedup, pending-axis canApplyFilterOnGpu, and hoverFields', async ({
+    page,
+  }) => {
+    test.setTimeout(180_000);
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    try {
+      const urlV01 = rangeSrv.registerFile(
+        'fix_v01.arrowtiles',
+        path.join(FIXTURES_DIR, 'real_builder_v01.arrowtiles')
+      );
+      const urlV02 = rangeSrv.registerFile(
+        'fix_v02.arrowtiles',
+        path.join(FIXTURES_DIR, 'real_builder_v02.arrowtiles')
+      );
+      const v02Info = await inspectArchivePieces(
+        path.join(FIXTURES_DIR, 'real_builder_v02.arrowtiles')
+      );
+
+      const siblingSamplesDir = fs.existsSync(path.resolve(REPO_ROOT, '..', 'arrowtiles', 'samples'))
+        ? path.resolve(REPO_ROOT, '..', 'arrowtiles', 'samples')
+        : path.resolve(REPO_ROOT, '..', 'duckdb-arrowtiles', 'samples');
+      const lmsysV01Path = path.join(siblingSamplesDir, 'lmsys_sample.arrowtiles');
+      const lmsysV02Path = path.join(
+        SIBLING_ASSETS_DIR,
+        'v02_test_files',
+        'lmsys_sample.arrowtiles'
+      );
+      const hasLmsysPair = fs.existsSync(lmsysV01Path) && fs.existsSync(lmsysV02Path);
+      const urlLmsysV01 = hasLmsysPair
+        ? rangeSrv.registerFile('lmsys_v01.arrowtiles', lmsysV01Path)
+        : null;
+      const urlLmsysV02 = hasLmsysPair
+        ? rangeSrv.registerFile('lmsys_v02.arrowtiles', lmsysV02Path)
+        : null;
+      const lmsysV02Info = hasLmsysPair ? await inspectArchivePieces(lmsysV02Path) : null;
+
+      const pageErrors: string[] = [];
+      const consoleWarnings: string[] = [];
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      page.on('console', (m) => {
+        if (m.type() === 'warning') consoleWarnings.push(m.text());
+      });
+
+      await page.route('**/__v02_fixlist.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#111"><div id="stage" style="width:800px;height:500px"></div></body></html>`,
+        });
+      });
+      await page.goto('/__v02_fixlist.html', { waitUntil: 'domcontentloaded' });
+
+      // =====================================================================
+      // ITEM 1: 0 worker jobs/sec at rest after colour change, axis change,
+      // and filter ON/OFF, each followed by a zoom!
+      // =====================================================================
+      const item1Result = await page.evaluate(
+        async ({ u, pref }) => {
+          const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+          installGpuStatsInstrumentation();
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+
+          const stage = document.getElementById('stage')!;
+          const plot = await Deepgraph.create(stage, {
+            url: u,
+            powerPreference: pref,
+            detailOffset: 0,
+            encoding: {
+              color: { field: 'sort_val', scale: 'viridis' },
+              size: { field: 'sort_val', range: [2.0, 4.0] },
+              aggregation: 'points',
+              pointShape: 'disc',
+            },
+          });
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm: any = diag.getTileManager();
+          const store: any = diag.tileStore;
+
+          let workerJobs = 0;
+          for (const w of tm.allWorkers) {
+            const origPost = w.postMessage.bind(w);
+            w.postMessage = (...args: any[]) => {
+              workerJobs++;
+              return origPost(...args);
+            };
+          }
+
+          const waitIdle = async () => {
+            const dl = performance.now() + 15_000;
+            while (performance.now() < dl) {
+              if (
+                tm.loadingTiles.size === 0 &&
+                !tm.hasPendingColumnAppends &&
+                !tm.cacheChanged &&
+                !store.hasPendingLanesState &&
+                !store.isTransitioning &&
+                !store.queuedAxes &&
+                store.isDiscScaleSettled
+              ) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          };
+
+          const measureRestJobs600ms = async () => {
+            workerJobs = 0;
+            await new Promise((r) => setTimeout(r, 600));
+            return workerJobs;
+          };
+
+          await waitIdle();
+
+          // 1a. Colour change (`sort_val` -> `val_f32`) followed by a zoom (`Z=0 -> Z=3`)
+          plot.setEncoding({
+            color: { field: 'val_f32', scale: 'plasma' },
+            size: { field: 'val_f32', range: [2.0, 4.0] },
+          });
+          await waitIdle();
+          plot.setViewport({ zoom: 14 });
+          await waitIdle();
+          const restJobsAfterColorZoom = await measureRestJobs600ms();
+          const reqAfterColor = [...tm.requestedColumns].sort();
+
+          // 1b. Axis change (spatial -> `val_i16`/`val_f64` -> back to spatial, waiting for 2s transition) followed by a zoom
+          plot.fitView();
+          await waitIdle();
+          plot.setEncoding({ x: 'val_i16', y: 'val_f64' });
+          await waitIdle(); // waits full 2s axis transition completion!
+          const reqAfterChartSettle = [...tm.requestedColumns].sort();
+          plot.setEncoding({ x: null, y: null });
+          await waitIdle(); // waits full 2s return transition completion!
+          plot.setViewport({ zoom: 14 });
+          await waitIdle();
+          const restJobsAfterAxisZoom = await measureRestJobs600ms();
+          const reqAfterAxis = [...tm.requestedColumns].sort();
+
+          // 1c. Filter switched ON (`val_i16`) and OFF (`null`), followed by a zoom
+          plot.fitView();
+          await waitIdle();
+          plot.setFilter({ ranges: { val_i16: [-10_000, 10_000] } });
+          await waitIdle();
+          plot.setFilter(null);
+          await waitIdle();
+          plot.setViewport({ zoom: 14 });
+          await waitIdle();
+          const restJobsAfterFilterZoom = await measureRestJobs600ms();
+          const reqAfterFilter = [...tm.requestedColumns].sort();
+
+          plot.destroy();
+          return {
+            restJobsAfterColorZoom,
+            restJobsAfterAxisZoom,
+            restJobsAfterFilterZoom,
+            reqAfterColor,
+            reqAfterChartSettle,
+            reqAfterAxis,
+            reqAfterFilter,
+          };
+        },
+        { u: urlV02, pref: expectedPowerPref }
+      );
+      console.log('[Item 1 Stationary Worker Jobs]', JSON.stringify(item1Result));
+      expect(item1Result.restJobsAfterColorZoom).toBe(0);
+      expect(item1Result.restJobsAfterAxisZoom).toBe(0);
+      expect(item1Result.restJobsAfterFilterZoom).toBe(0);
+      expect(item1Result.reqAfterColor).toEqual(['val_f32', 'xy_u16']);
+      expect(item1Result.reqAfterAxis).toEqual(['val_f32', 'xy_u16']);
+      expect(item1Result.reqAfterFilter).toEqual(['val_f32', 'xy_u16']);
+
+      // =====================================================================
+      // ITEM 5 & ITEM 8: `canApplyFilterOnGpu` during pending axis load,
+      // plus `hoverFields` (default active-only vs named list vs `'all'`)
+      // =====================================================================
+      const valI16Pieces = v02Info.pieces.filter((p) => p.laneName === 'val_i16');
+      const axisHold = rangeSrv.armHoldGate((req) => findFirstOverlap([req], valI16Pieces) !== null);
+
+      const item5CheckP = page.evaluate(
+        async ({ u01, u02, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const stage = document.getElementById('stage')!;
+          // First check v0.1 truth on the exact same axis switch + 2-extra-column filter,
+          // and locate a deterministic point screen coordinate before opening p02!
+          const p01 = await Deepgraph.create(stage, {
+            url: u01,
+            powerPreference: pref,
+            encoding: {
+              color: 'sort_val',
+              size: 'sort_val',
+              aggregation: 'points',
+              pointShape: 'disc',
+              pointSize: 4.0,
+            },
+          });
+          await new Promise<void>((resolve) => {
+            const off = p01.on('telemetry', (snap) => {
+              if (snap.activePoints > 0 && snap.activeTiles >= 1) {
+                off();
+                resolve();
+              }
+            });
+          });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          let foundHit: { x: number; y: number; clickKeys: string[] } | null = null;
+          for (let y = 120; y <= 380 && !foundHit; y += 20) {
+            for (let x = 160; x <= 640 && !foundHit; x += 20) {
+              const h = await p01.pickAt(x, y);
+              if (h) {
+                foundHit = {
+                  x: Math.round(h.screenX),
+                  y: Math.round(h.screenY),
+                  clickKeys: Object.keys(h.attributes).sort(),
+                };
+              }
+            }
+          }
+          p01.setEncoding({ x: 'val_i16', y: 'val_f64' });
+          const v01CanTwoExtra = p01.canApplyFilterOnGpu({
+            ranges: { val_f32: [-100, 100], cat_group: [0, 2] },
+          });
+          p01.destroy();
+
+          const p02 = await Deepgraph.create(stage, {
+            url: u02,
+            powerPreference: pref,
+            encoding: {
+              color: 'sort_val',
+              size: 'sort_val',
+              aggregation: 'points',
+              pointShape: 'disc',
+              pointSize: 3.0,
+            },
+          });
+          (window as any).__item5Plot = p02;
+          const beforeAxisSwitch = p02.canApplyFilterOnGpu({
+            ranges: { val_f32: [-100, 100], cat_group: [0, 2] },
+          });
+          // Trigger axis change (`val_i16` will pause in holdGate while `pendingLanes` is active!)
+          p02.setEncoding({ x: 'val_i16', y: 'val_f64' });
+          const duringPendingAxisLoad = p02.canApplyFilterOnGpu({
+            ranges: { val_f32: [-100, 100], cat_group: [0, 2] },
+          });
+          return { v01CanTwoExtra, beforeAxisSwitch, duringPendingAxisLoad, foundHit };
+        },
+        { u01: urlV01, u02: urlV02, pref: expectedPowerPref }
+      );
+      await axisHold.waitForHit();
+      const item5Res = await item5CheckP;
+      axisHold.release();
+      expect(item5Res.beforeAxisSwitch).toBe(true);
+      expect(item5Res.v01CanTwoExtra).toBe(false);
+      expect(item5Res.duringPendingAxisLoad).toBe(false);
+      const hitTarget = item5Res.foundHit;
+      expect(hitTarget).not.toBeNull();
+      expect(hitTarget!.clickKeys.length).toBe(5); // all 5 user columns on full pickAt/click
+
+      // Reset back to spatial axes and test Item 8 (`hoverFields`) on live GPU canvas hover
+      // BEFORE any full `pickAt` warms `allColLanes` on `__item5Plot`'s workers!
+      await page.evaluate(async () => {
+        const plot = (window as any).__item5Plot;
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const tm = diag.getTileManager();
+        const store = diag.tileStore;
+        plot.setEncoding({
+          x: null,
+          y: null,
+          color: 'sort_val',
+          size: 'val_f32',
+          aggregation: 'points',
+          pointShape: 'disc',
+          pointSize: 4.0,
+        });
+        const dl = performance.now() + 10_000;
+        while (performance.now() < dl) {
+          if (
+            tm.loadingTiles.size === 0 &&
+            !tm.hasPendingColumnAppends &&
+            !store.hasPendingLanesState &&
+            !store.isTransitioning &&
+            store.getActivePointsCount() > 0
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+
+      const stageBox = await page.locator('#stage').boundingBox();
+      expect(stageBox).not.toBeNull();
+      const hoverScreenX = stageBox!.x + hitTarget!.x;
+      const hoverScreenY = stageBox!.y + hitTarget!.y;
+
+      const probeHoverFields = async (hoverOpt: string[] | 'all' | null) => {
+        await page.mouse.move(stageBox!.x + 2, stageBox!.y + 2);
+        await page.evaluate(
+          (opt) => {
+            const plot = (window as any).__item5Plot;
+            plot.setHoverFields(opt as any);
+            (window as any).__lastHoverKeys = null;
+            if (!(window as any).__hoverUnsub) {
+              (window as any).__hoverUnsub = plot.on('hover', (ev: any) => {
+                if (ev) (window as any).__lastHoverKeys = Object.keys(ev.attributes).sort();
+              });
+            }
+          },
+          hoverOpt
+        );
+        await page.waitForTimeout(60);
+        await page.mouse.move(hoverScreenX, hoverScreenY);
+        await expect
+          .poll(
+            async () => {
+              await page.mouse.move(hoverScreenX, hoverScreenY);
+              return await page.evaluate(() => (window as any).__lastHoverKeys);
+            },
+            { timeout: 5000, intervals: [60, 80, 100] }
+          )
+          .not.toBeNull();
+        return (await page.evaluate(() => (window as any).__lastHoverKeys)) as string[];
+      };
+
+      const defaultHoverKeys = await probeHoverFields(null);
+      expect(defaultHoverKeys).toEqual(['sort_val', 'val_f32']); // 2 active fields only!
+
+      const namedHoverKeys = await probeHoverFields(['val_i16', 'cat_group', 'nonexistent_col']);
+      expect(namedHoverKeys).toEqual(['cat_group', 'sort_val', 'val_f32', 'val_i16']);
+
+      const allHoverKeys = await probeHoverFields('all');
+      expect(allHoverKeys).toEqual(hitTarget!.clickKeys); // all 5 schema fields!
+
+      await page.evaluate(() => {
+        (window as any).__hoverUnsub?.();
+        (window as any).__hoverUnsub = null;
+        (window as any).__item5Plot.destroy();
+        (window as any).__item5Plot = null;
+      });
+
+      // =====================================================================
+      // ITEM 2: Failing column on live WebGPU (`500`, `404`, and `1 damaged piece`)
+      // - At most 4 tries per (tile, column) with growing pauses
+      // - Warning names tile and column; `deadTiles` stays empty (0)
+      // - Other tiles change colour; `'error'` event if NO tile could load
+      // - Tile with bad column still appears in all other colours
+      // - Bad column is tried again and succeeds when picked later!
+      // =====================================================================
+      const valF32Pieces = v02Info.pieces.filter((p) => p.laneName === 'val_f32');
+      const rootValF32Piece = valF32Pieces.find((p) => p.tileId === 0)!;
+      const tier1ValF32Pieces = valF32Pieces.filter((p) => !p.isTier0);
+      expect(rootValF32Piece).toBeDefined();
+      expect(tier1ValF32Pieces.length).toBeGreaterThan(0);
+
+      await page.evaluate(
+        async ({ u, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u,
+            powerPreference: pref,
+            detailOffset: 3, // loads all 19 tiles (Z=0..3, 240 rows = 170 Tier-0 + 70 Tier-1)
+            encoding: {
+              color: { field: 'sort_val', scale: 'viridis' },
+              size: { field: 'sort_val', range: [2.0, 4.0] },
+              aggregation: 'points',
+              pointShape: 'disc',
+            },
+          });
+          (window as any).__failPlot = plot;
+          (window as any).__failErrors = [] as string[];
+          plot.on('error', (err) => (window as any).__failErrors.push(err.message));
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          const dl = performance.now() + 10_000;
+          while (performance.now() < dl) {
+            if (
+              tm.loadingTiles.size === 0 &&
+              store.getActivePointsCount() === 240 &&
+              !store.hasPendingLanesState
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        },
+        { u: urlV02, pref: expectedPowerPref }
+      );
+
+      // 2A: HTTP 500 across ALL tiles for `val_f32` -> <= 4 tries, warning naming tile+col, `error` event emitted!
+      consoleWarnings.length = 0;
+      const attempts500: number[] = [];
+      rangeSrv.setFaultInjector((req) => {
+        if (findFirstOverlap([req], valF32Pieces)) {
+          attempts500.push(req.timestampMs);
+          return { status: 500 };
+        }
+        return null;
+      });
+
+      const res500 = await page.evaluate(async () => {
+        const plot = (window as any).__failPlot;
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const tm = diag.getTileManager();
+        const store = diag.tileStore;
+        (window as any).__failErrors.length = 0;
+        plot.setEncoding({ color: { field: 'val_f32', scale: 'plasma' } });
+        const dl = performance.now() + 15_000;
+        while (performance.now() < dl) {
+          if (!tm.hasPendingColumnAppends && !store.hasPendingLanesState) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          errors: [...(window as any).__failErrors],
+          deadTiles: tm.deadTiles.size,
+          activePoints: store.getActivePointsCount(),
+          drawnColor: store.currentConfig.color.field,
+        };
+      });
+      expect(res500.errors.length).toBe(1);
+      expect(res500.errors[0]).toContain('val_f32');
+      expect(res500.deadTiles).toBe(0);
+      expect(res500.activePoints).toBe(240);
+      expect(res500.drawnColor).toBe('sort_val');
+      expect(
+        consoleWarnings.some((w) => w.includes('0/0/0') && w.includes('val_f32'))
+      ).toBe(true);
+      const count500AtRest = attempts500.length;
+      await page.waitForTimeout(350);
+      expect(attempts500.length).toBe(count500AtRest); // 0 retries at rest!
+
+      // 2B: HTTP 404 on Tier-1 (`Z=3`, 70 rows) `val_f32` while Tier-0 (`Z=0..2`, 170 rows) succeeds!
+      consoleWarnings.length = 0;
+      const tier1Timestamps404: number[] = [];
+      rangeSrv.setFaultInjector((req) => {
+        if (findFirstOverlap([req], tier1ValF32Pieces)) {
+          tier1Timestamps404.push(req.timestampMs);
+          return { status: 404 };
+        }
+        return null;
+      });
+
+      const res404Partial = await page.evaluate(async () => {
+        const plot = (window as any).__failPlot;
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const tm = diag.getTileManager();
+        const store = diag.tileStore;
+        (window as any).__failErrors.length = 0;
+        plot.setEncoding({ color: { field: 'val_f32', scale: 'plasma' } });
+        const dl = performance.now() + 15_000;
+        while (performance.now() < dl) {
+          if (!tm.hasPendingColumnAppends && !store.hasPendingLanesState) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          errors: [...(window as any).__failErrors],
+          deadTiles: tm.deadTiles.size,
+          activePointsInValF32: store.getActivePointsCount(),
+          drawnColor: store.currentConfig.color.field,
+        };
+      });
+      expect(res404Partial.errors).toEqual([]); // 170 points in Z=0..2 succeeded!
+      expect(res404Partial.drawnColor).toBe('val_f32'); // The other tiles changed colour!
+      expect(res404Partial.activePointsInValF32).toBe(170);
+      expect(res404Partial.deadTiles).toBe(0);
+      expect(consoleWarnings.some((w) => w.includes('3/') && w.includes('val_f32'))).toBe(true);
+
+      // Switch to `val_i16` -> ALL 19 tiles (including the Z=3 tiles with bad `val_f32`) appear (`240` rows)!
+      const resOtherColorAfter404 = await page.evaluate(async () => {
+        const plot = (window as any).__failPlot;
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const tm = diag.getTileManager();
+        const store = diag.tileStore;
+        plot.setEncoding({ color: { field: 'val_i16', scale: 'viridis' } });
+        const dl = performance.now() + 10_000;
+        while (performance.now() < dl) {
+          if (
+            !tm.hasPendingColumnAppends &&
+            !store.hasPendingLanesState &&
+            store.currentConfig.color.field === 'val_i16'
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          activePoints: store.getActivePointsCount(),
+          drawnColor: store.currentConfig.color.field,
+        };
+      });
+      expect(resOtherColorAfter404.drawnColor).toBe('val_i16');
+      expect(resOtherColorAfter404.activePoints).toBe(240);
+
+      // 2C: One damaged piece (corrupt Zstd XXH64 checksum on tile `0/0/0` `val_f64`, `10` rows)
+      // while the other `18` tiles (`230` rows) succeed!
+      const valF64Pieces = v02Info.pieces.filter((p) => p.laneName === 'val_f64');
+      const rootValF64Piece = valF64Pieces.find((p) => p.tileId === 0)!;
+      expect(rootValF64Piece).toBeDefined();
+      consoleWarnings.length = 0;
+      const damagedRootTimestamps: number[] = [];
+      rangeSrv.setFaultInjector((req, buf) => {
+        if (req.start < rootValF64Piece.end && rootValF64Piece.start < req.end) {
+          damagedRootTimestamps.push(req.timestampMs);
+          const mutated = Buffer.from(buf);
+          const corruptPos = Math.min(mutated.length - 1, rootValF64Piece.end - req.start - 1);
+          mutated[corruptPos] ^= 0xff;
+          return { body: mutated };
+        }
+        return null;
+      });
+
+      const resDamaged = await page.evaluate(async () => {
+        const plot = (window as any).__failPlot;
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const tm = diag.getTileManager();
+        const store = diag.tileStore;
+        (window as any).__failErrors.length = 0;
+        plot.setEncoding({ color: { field: 'val_f64', scale: 'turbo' } });
+        const dl = performance.now() + 15_000;
+        while (performance.now() < dl) {
+          if (!tm.hasPendingColumnAppends && !store.hasPendingLanesState) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          errors: [...(window as any).__failErrors],
+          deadTiles: tm.deadTiles.size,
+          rootTileRows: tm.activeTiles.get('0/0/0')?.numRows ?? 0,
+          activePointsInValF64: store.getActivePointsCount(),
+          drawnColor: store.currentConfig.color.field,
+        };
+      });
+      expect(damagedRootTimestamps.length).toBe(4);
+      const pause1 = damagedRootTimestamps[1] - damagedRootTimestamps[0];
+      const pause2 = damagedRootTimestamps[2] - damagedRootTimestamps[1];
+      const pause3 = damagedRootTimestamps[3] - damagedRootTimestamps[2];
+      expect(pause2).toBeGreaterThan(pause1);
+      expect(pause3).toBeGreaterThan(pause2);
+      expect(resDamaged.errors).toEqual([]);
+      expect(resDamaged.drawnColor).toBe('val_f64'); // Other 18 tiles changed colour!
+      expect(resDamaged.rootTileRows).toBeGreaterThan(0);
+      expect(resDamaged.activePointsInValF64).toBe(240 - resDamaged.rootTileRows);
+      expect(resDamaged.deadTiles).toBe(0);
+      expect(consoleWarnings.some((w) => w.includes('0/0/0') && w.includes('val_f64'))).toBe(true);
+
+      // Switch to `sort_val` -> tile `0/0/0` still appears (`240` rows)!
+      // Then clear faultInjector and pick `val_f64` again later -> `val_f64` is tried again and all `240` rows appear!
+      rangeSrv.setFaultInjector(null);
+      const resRecover = await page.evaluate(async () => {
+        const plot = (window as any).__failPlot;
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const tm = diag.getTileManager();
+        const store = diag.tileStore;
+
+        plot.setEncoding({ color: { field: 'sort_val', scale: 'viridis' } });
+        let dl = performance.now() + 10_000;
+        while (performance.now() < dl) {
+          if (
+            !tm.hasPendingColumnAppends &&
+            !store.hasPendingLanesState &&
+            store.currentConfig.color.field === 'sort_val'
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const pointsInSortVal = store.getActivePointsCount();
+
+        // Pick `val_f64` AND `val_f32` later now that server works -> both retry and load all 240 points!
+        plot.setEncoding({ color: { field: 'val_f64', scale: 'turbo' } });
+        dl = performance.now() + 10_000;
+        while (performance.now() < dl) {
+          if (
+            !tm.hasPendingColumnAppends &&
+            !store.hasPendingLanesState &&
+            store.currentConfig.color.field === 'val_f64'
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const pointsInRecoveredValF64 = store.getActivePointsCount();
+
+        plot.setEncoding({ color: { field: 'val_f32', scale: 'plasma' } });
+        dl = performance.now() + 10_000;
+        while (performance.now() < dl) {
+          if (
+            !tm.hasPendingColumnAppends &&
+            !store.hasPendingLanesState &&
+            store.currentConfig.color.field === 'val_f32'
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const pointsInRecoveredValF32 = store.getActivePointsCount();
+
+        plot.destroy();
+        (window as any).__failPlot = null;
+        return { pointsInSortVal, pointsInRecoveredValF64, pointsInRecoveredValF32 };
+      });
+      expect(resRecover.pointsInSortVal).toBe(240);
+      expect(resRecover.pointsInRecoveredValF64).toBe(240);
+      expect(resRecover.pointsInRecoveredValF32).toBe(240);
+
+      // =====================================================================
+      // ITEM 3 & ITEM 4:
+      // - First picture downloads NO `row_id`s (even with `enableRowIdIndex: true`)
+      // - Concurrent selection calls at once + subsequent calls never double-count (`0.1` & `0.2`)
+      // - Same 300 rows give the exact same categories in `0.1` and `0.2`, both with
+      //   `enableRowIdIndex: true` from start and when switched on later!
+      // =====================================================================
+      const pairV01Url = hasLmsysPair ? urlLmsysV01! : urlV01;
+      const pairV02Url = hasLmsysPair ? urlLmsysV02! : urlV02;
+      const pairV02Route = hasLmsysPair ? 'lmsys_v02.arrowtiles' : 'fix_v02.arrowtiles';
+      const pairV02Pieces = hasLmsysPair ? lmsysV02Info!.pieces : v02Info.pieces;
+      const pairRowIdPieces = pairV02Pieces.filter(
+        (p) => p.laneKind === 'columns' && p.laneName === 'row_id'
+      );
+      expect(pairRowIdPieces.length).toBeGreaterThan(0);
+
+      rangeSrv.clearLogs();
+      const firstPicRes = await page.evaluate(
+        async ({ u02, pref, isLmsys }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u02,
+            powerPreference: pref,
+            enableRowIdIndex: true, // ON from the start (like pydeepgraph!)
+            detailOffset: 2,
+            encoding: {
+              color: isLmsys ? 'num_of_tokens' : 'sort_val',
+              aggregation: 'points',
+              pointShape: 'disc',
+            },
+          });
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          const dl = performance.now() + 15_000;
+          while (performance.now() < dl) {
+            if (
+              tm.loadingTiles.size === 0 &&
+              store.getActivePointsCount() > 0 &&
+              !store.hasPendingLanesState
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const pts = store.getActivePointsCount();
+          plot.destroy();
+          return { pts };
+        },
+        { u02: pairV02Url, pref: expectedPowerPref, isLmsys: hasLmsysPair }
+      );
+      expect(firstPicRes.pts).toBeGreaterThan(100);
+      const firstPicReqs = rangeSrv.getLogs(pairV02Route);
+      expect(findFirstOverlap(firstPicReqs, pairRowIdPieces)).toBeNull(); // 0 row_id bytes on first picture!
+
+      const runCategoriesAndSelectionParity = async (
+        archiveUrl: string,
+        enableFromStart: boolean,
+        sampleRowIds: number[] | null
+      ) => {
+        return await page.evaluate(
+          async ({ u, pref, fromStart, targetIds, isLmsys }) => {
+            const { Deepgraph } = await import('/src/index.ts');
+            const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+            const plot = await Deepgraph.create(document.getElementById('stage')!, {
+              url: u,
+              powerPreference: pref,
+              enableRowIdIndex: fromStart,
+              detailOffset: 1,
+              encoding: {
+                color: isLmsys ? 'num_of_tokens' : 'sort_val',
+                aggregation: 'points',
+                pointShape: 'disc',
+              },
+            });
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            const tm = diag.getTileManager();
+            const store = diag.tileStore;
+            const filtRes = diag.filterResources;
+
+            const waitReady = async () => {
+              const dl = performance.now() + 15_000;
+              while (performance.now() < dl) {
+                if (
+                  tm.loadingTiles.size === 0 &&
+                  !tm.hasPendingColumnAppends &&
+                  !tm.cacheChanged &&
+                  !store.hasPendingLanesState &&
+                  store.getActivePointsCount() > 0
+                ) {
+                  break;
+                }
+                await new Promise((r) => setTimeout(r, 20));
+              }
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            };
+
+            await waitReady();
+            const meta = plot.getMetadata()!;
+            const db = meta.dataBounds!;
+            plot.setFilter({
+              rect: {
+                minX: db.min_x - 1,
+                maxX: db.max_x + 1,
+                minY: db.min_y - 1,
+                maxY: db.max_y + 1,
+              },
+            });
+
+            // Item 4: Fire TWO selection calls AT ONCE, plus a 3rd call AFTER!
+            const expectedLoadedPts = store.getActivePointsCount();
+            const [selA, selB] = await Promise.all([
+              plot.getSelectedRowIds(),
+              plot.getSelectedRowIds(),
+            ]);
+            const selAfter = await plot.getSelectedRowIds();
+            plot.setFilter(null);
+
+            // Zoom in to load deeper tiles (exercising post-index zoom before setFilteredRowIds!)
+            plot.setViewport({ zoom: isLmsys ? 10 : 12 });
+            await waitReady();
+
+            let chosenIds = targetIds;
+            if (!chosenIds) {
+              plot.setFilter({
+                rect: {
+                  minX: db.min_x - 1,
+                  maxX: db.max_x + 1,
+                  minY: db.min_y - 1,
+                  maxY: db.max_y + 1,
+                },
+              });
+              const allLoaded = await plot.getSelectedRowIds();
+              plot.setFilter(null);
+              const want = Math.min(300, allLoaded.rowIds.length);
+              const step = Math.max(1, Math.floor(allLoaded.rowIds.length / want));
+              chosenIds = [];
+              for (let i = 0; i < allLoaded.rowIds.length && chosenIds.length < want; i += step) {
+                chosenIds.push(allLoaded.rowIds[i]);
+              }
+            }
+
+            await plot.setFilteredRowIds(chosenIds);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            const catCols = Object.keys(meta.categories).sort();
+            const categoryCountsByCol: Record<string, number> = {};
+            const categoryLabelsByCol: Record<string, string[]> = {};
+            for (const col of catCols) {
+              const labels = meta.categories[col] ?? [];
+              const presentLabels: string[] = [];
+              for (const lbl of labels) {
+                if (filtRes.isUserMaskCategoryPresent(col, lbl, store.categoricalDictionaries) === true) {
+                  presentLabels.push(lbl);
+                }
+              }
+              categoryCountsByCol[col] = presentLabels.length;
+              categoryLabelsByCol[col] = presentLabels;
+            }
+
+            plot.destroy();
+            return {
+              expectedLoadedPts,
+              selATotal: selA.totalMatched,
+              selBTotal: selB.totalMatched,
+              selAfterTotal: selAfter.totalMatched,
+              uniqueIdsA: new Set(selA.rowIds).size,
+              chosenIds,
+              categoryCountsByCol,
+              categoryLabelsByCol,
+            };
+          },
+          {
+            u: archiveUrl,
+            pref: expectedPowerPref,
+            fromStart: enableFromStart,
+            targetIds: sampleRowIds,
+            isLmsys: hasLmsysPair,
+          }
+        );
+      };
+
+      const v01StartOn = await runCategoriesAndSelectionParity(pairV01Url, true, null);
+      const sampledIds = v01StartOn.chosenIds!;
+      expect(sampledIds.length).toBe(hasLmsysPair ? 300 : Math.min(300, sampledIds.length));
+      expect(v01StartOn.selATotal).toBe(v01StartOn.expectedLoadedPts);
+      expect(v01StartOn.selBTotal).toBe(v01StartOn.expectedLoadedPts);
+      expect(v01StartOn.selAfterTotal).toBe(v01StartOn.expectedLoadedPts);
+      expect(v01StartOn.uniqueIdsA).toBe(v01StartOn.expectedLoadedPts);
+
+      const v01SwitchedLater = await runCategoriesAndSelectionParity(pairV01Url, false, sampledIds);
+      expect(v01SwitchedLater.selATotal).toBe(v01SwitchedLater.expectedLoadedPts);
+      expect(v01SwitchedLater.selBTotal).toBe(v01SwitchedLater.expectedLoadedPts);
+      expect(v01SwitchedLater.selAfterTotal).toBe(v01SwitchedLater.expectedLoadedPts);
+      expect(v01SwitchedLater.categoryLabelsByCol).toEqual(v01StartOn.categoryLabelsByCol);
+
+      const v02StartOn = await runCategoriesAndSelectionParity(pairV02Url, true, sampledIds);
+      expect(v02StartOn.selATotal).toBe(v02StartOn.expectedLoadedPts);
+      expect(v02StartOn.selBTotal).toBe(v02StartOn.expectedLoadedPts);
+      expect(v02StartOn.selAfterTotal).toBe(v02StartOn.expectedLoadedPts);
+      expect(v02StartOn.uniqueIdsA).toBe(v02StartOn.expectedLoadedPts);
+      expect(v02StartOn.categoryCountsByCol).toEqual(v01StartOn.categoryCountsByCol);
+      expect(v02StartOn.categoryLabelsByCol).toEqual(v01StartOn.categoryLabelsByCol);
+
+      const v02SwitchedLater = await runCategoriesAndSelectionParity(pairV02Url, false, sampledIds);
+      expect(v02SwitchedLater.selATotal).toBe(v02SwitchedLater.expectedLoadedPts);
+      expect(v02SwitchedLater.selBTotal).toBe(v02SwitchedLater.expectedLoadedPts);
+      expect(v02SwitchedLater.selAfterTotal).toBe(v02SwitchedLater.expectedLoadedPts);
+      expect(v02SwitchedLater.uniqueIdsA).toBe(v02SwitchedLater.expectedLoadedPts);
+      expect(v02SwitchedLater.categoryCountsByCol).toEqual(v01StartOn.categoryCountsByCol);
+      expect(v02SwitchedLater.categoryLabelsByCol).toEqual(v01StartOn.categoryLabelsByCol);
+      console.log(
+        '[Item 3 & 4 — 0.1 vs 0.2 Category Counts & Concurrent Selection Parity]',
+        JSON.stringify({
+          rowsSampled: sampledIds.length,
+          v01Counts: v01StartOn.categoryCountsByCol,
+          v02StartOnCounts: v02StartOn.categoryCountsByCol,
+          v02SwitchedLaterCounts: v02SwitchedLater.categoryCountsByCol,
+        })
+      );
+
+      // Final GPU leak check (`liveDevices === 0, liveBuffers === 0, liveBytes === 0`)
+      const finalGpu = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        return getGpuStats();
+      });
+      expect(finalGpu.liveDevices).toBe(0);
+      expect(finalGpu.liveBuffers).toBe(0);
+      expect(finalGpu.liveTextures).toBe(0);
+      expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
     } finally {
       await rangeSrv.close();
     }

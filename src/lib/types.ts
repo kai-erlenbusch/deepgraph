@@ -388,6 +388,13 @@ export interface CategoricalColumnStat {
 
 export type ColumnStat = NumericColumnStat | CategoricalColumnStat;
 
+/**
+ * Additional payload fields to decode into `hit.attributes` on `'hover'` for `.arrowtiles v0.2`
+ * (`lanes`) archives (`null` / omitted = active visual/filter/label columns only; `'all'` = every
+ * `"columns"` lane, matching `'click'` and `.arrowtiles v0.1`).
+ */
+export type HoverFieldsOption = ReadonlyArray<string> | 'all' | null;
+
 /** Domain-agnostic dataset preset passed directly or resolved from archive metadata on `load()`. */
 export interface DeepgraphPreset {
     name?: string;
@@ -407,6 +414,8 @@ export interface DeepgraphPreset {
      * instant `0`-download view switches and layout morphs.
      */
     keepColumns?: ReadonlyArray<string>;
+    /** Optional default payload columns (`string[]` or `'all'`) decoded on `'hover'` for `v0.2` `lanes` archives. */
+    hoverFields?: HoverFieldsOption;
 }
 
 export type DeepgraphPresetResolver = (
@@ -665,6 +674,13 @@ export interface DeepgraphOptions {
     labels?: ReadonlyArray<LabelSpec>;
     /** Initial visual & collision-culling options for `LabelOverlay` pills and click-focus callouts. */
     labelStyle?: LabelStyleOptions;
+    /**
+     * Additional payload fields (`string[]` or `'all'`) to decode into `hit.attributes` on `'hover'`
+     * for `.arrowtiles v0.2` (`lanes`) archives (`null` / omitted decodes only active visual, filter,
+     * and label columns so hovering downloads zero unused attribute lanes, while `'click'` and
+     * `plot.pickAt(...)` always decode all known `"columns"` lanes).
+     */
+    hoverFields?: HoverFieldsOption;
     /** Optional async resolver for dropped/sidecar columns on point inspect (`D8(2)`). */
     resolveRowAttributes?: RowAttributeResolver;
     /**
@@ -679,6 +695,7 @@ export interface LoadDatasetOptions {
     preset?: DeepgraphPresetInput;
     encoding?: DeepgraphEncoding;
     keepColumns?: ReadonlyArray<string>;
+    hoverFields?: HoverFieldsOption;
 }
 
 /** Viewport state expressed in **data coordinates** (`dataBounds` when spatial, active axis `domain` on chart axes). */
@@ -753,6 +770,10 @@ export interface DeepgraphPlot {
     setLabels(labels: ReadonlyArray<LabelSpec> | null, style?: LabelStyleOptions): void;
     /** Updates visual & collision-culling options for `LabelOverlay`. */
     setLabelStyle(style: LabelStyleOptions): void;
+    /** Sets additional payload fields (`string[]`, `'all'`, or `null` for active-only default) decoded on `'hover'` for `v0.2` `lanes` archives. */
+    setHoverFields(fields: HoverFieldsOption): void;
+    /** Returns the configured `'hover'` payload fields (`string[]`, `'all'`, or `null` when using the active-only default). */
+    getHoverFields(): ReadonlyArray<string> | 'all' | null;
     on<K extends keyof DeepgraphEventMap>(
         event: K,
         handler: (payload: DeepgraphEventMap[K]) => void

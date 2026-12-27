@@ -41,6 +41,7 @@ import type {
     EdgeStyleOptions,
     EgoEdgeResolver,
     EgoFocusMode,
+    HoverFieldsOption,
     InteractionMode,
     LabelSpec,
     LabelStyleOptions,
@@ -113,6 +114,14 @@ function hasAnyFilterClause(filter: DeepgraphFilter | null | undefined): boolean
     return false;
 }
 
+function normalizeHoverFields(
+    raw: HoverFieldsOption | undefined
+): ReadonlyArray<string> | 'all' | null {
+    if (raw === 'all') return 'all';
+    if (Array.isArray(raw)) return [...raw];
+    return null;
+}
+
 function storeHoldsPendingAxisChange(store: TileGpuStore): boolean {
     if (!store.hasPendingLanesState) return false;
     const p = store.pendingTargetConfig;
@@ -147,6 +156,9 @@ export class ViewerLayer implements DeepgraphPlot {
     private maxTileCacheBytes?: number | null;
     private defaultKeepColumns?: ReadonlyArray<string>;
     private defaultPreset?: DeepgraphOptions['preset'];
+    private configuredHoverFields: HoverFieldsOption | undefined;
+    private activeHoverFields: ReadonlyArray<string> | 'all' | null = null;
+    private prePendingEncoding: DeepgraphEncoding | null = null;
     private resolveRowAttributes?: RowAttributeResolver;
     private resHover: boolean;
     private resolveEdges?: EgoEdgeResolver;
@@ -227,6 +239,11 @@ export class ViewerLayer implements DeepgraphPlot {
         this.maxTileCacheBytes = options.maxTileCacheBytes;
         this.defaultKeepColumns = options.keepColumns;
         this.defaultPreset = options.preset;
+        this.configuredHoverFields =
+            options.hoverFields !== undefined
+                ? normalizeHoverFields(options.hoverFields)
+                : undefined;
+        this.activeHoverFields = normalizeHoverFields(options.hoverFields);
         this.resolveRowAttributes = options.resolveRowAttributes;
         this.resHover = Boolean(options.resolveRowAttributesOnHover);
         this.resolveEdges = options.resolveEdges;
@@ -393,8 +410,12 @@ export class ViewerLayer implements DeepgraphPlot {
         this.tileStore.onColumnEvictedFromSlot = (tileKey, colName) => {
             this.session?.dropEvictedTileColumn(tileKey, colName);
         };
+        this.tileStore.onRequestedColumnsChanged = (cols) => {
+            this.session?.setRequestedColumns(cols);
+        };
         this.tileStore.onPendingLanesPromoted = () => {
             if (!this.session) return;
+            this.prePendingEncoding = null;
             this.syncCameraBaseZoom();
             const op = this.deferredViewOp;
             this.deferredViewOp = null;
@@ -402,6 +423,24 @@ export class ViewerLayer implements DeepgraphPlot {
             this.syncFilterExtraColumns();
             this.session.cacheChanged = true;
             this.renderLoop.markDirty();
+        };
+        this.tileStore.onPendingLanesFailed = (failedColumns) => {
+            if (!this.session || this.destroyed) return;
+            this.deferredViewOp = null;
+            if (this.prePendingEncoding) {
+                const restore = this.prePendingEncoding;
+                this.prePendingEncoding = null;
+                this.viewState.applyEncoding(
+                    restore,
+                    this.session.summary.stats,
+                    this.tileStore.categoricalDictionaries
+                );
+            }
+            const err = this.session.getLastColumnLoadError(failedColumns);
+            this.syncCameraBaseZoom();
+            this.session.cacheChanged = true;
+            this.renderLoop.markDirty();
+            this.emit('error', err);
         };
 
         if (this.device) {
@@ -517,6 +556,9 @@ export class ViewerLayer implements DeepgraphPlot {
                     preset: options.preset,
                     encoding: options.encoding,
                     keepColumns: options.keepColumns,
+                    ...(options.hoverFields !== undefined
+                        ? { hoverFields: options.hoverFields }
+                        : {}),
                 });
             } catch (err) {
                 viewer.destroy();
@@ -695,11 +737,16 @@ export class ViewerLayer implements DeepgraphPlot {
     }
 
     private getGpuFilterCapabilityContext(
-        axes: { x: { field: string }; y: { field: string } } = this.tileStore.currentConfig
+        cfg: {
+            x: { field: string };
+            y: { field: string };
+            color?: { field: string };
+            size?: { field: string };
+        } = this.tileStore.currentConfig
     ) {
-        const cfg = this.tileStore.pendingTargetConfig ?? this.tileStore.currentConfig;
-        const xField = axes.x.field;
-        const yField = axes.y.field;
+        const fallbackCfg = this.tileStore.pendingTargetConfig ?? this.tileStore.currentConfig;
+        const xField = cfg.x.field;
+        const yField = cfg.y.field;
         const isXSpatial = xField === 'x_u16' || xField === 'y_u16';
         const isYSpatial = yField === 'y_u16' || yField === 'x_u16';
 
@@ -708,25 +755,25 @@ export class ViewerLayer implements DeepgraphPlot {
             isYSpatial,
             xField,
             yField,
-            colorField: cfg.color.field,
-            sizeField: cfg.size.field,
+            colorField: cfg.color?.field ?? fallbackCfg.color.field,
+            sizeField: cfg.size?.field ?? fallbackCfg.size.field,
             schemaFields: this.session?.summary.schemaFields ?? [],
             categories: this.tileStore.categoricalDictionaries,
         };
     }
 
-    private syncFilterExtraColumns(): void {
+    private syncFilterExtraColumns(resetExhaustedFailures = false): void {
         if (!this.session) return;
-        const targetAxes = this.tileStore.pendingTargetConfig ?? this.tileStore.currentConfig;
+        const targetCfg = this.tileStore.pendingTargetConfig ?? this.tileStore.currentConfig;
         const plan = planGpuFilterExecution(
             this.filterResources.currentFilter,
-            this.getGpuFilterCapabilityContext(targetAxes)
+            this.getGpuFilterCapabilityContext(targetCfg)
         );
         const next1 = plan.supported ? plan.extraFilterField1 : '';
         const next2 = plan.supported ? plan.extraFilterField2 : '';
         const { changed, cols } = this.tileStore.setFilterExtraColumns(next1, next2);
         if (changed) {
-            this.session.setRequestedColumns(cols);
+            this.session.setRequestedColumns(cols, resetExhaustedFailures);
         }
     }
 
@@ -791,7 +838,7 @@ export class ViewerLayer implements DeepgraphPlot {
         return true;
     }
 
-    private resPickedHit(
+    private resolvePickedHit(
         picked: {
             winner: GpuPickWinner | null;
             nearNeighbor: { marker: HighlightMarkerSpec; distCssPx: number } | null;
@@ -805,8 +852,23 @@ export class ViewerLayer implements DeepgraphPlot {
         pickMode: 'hover' | 'full' = 'full'
     ) {
         return picked.useNeighborHit
-            ? this.resNbHit(picked.nearNeighbor!.marker, cssX, cssY, gen, runResolver, signal)
-            : this.resWinHit(picked.winner!, cssX, cssY, gen, runResolver, signal, pickMode);
+            ? this.resolveNeighborHit(
+                  picked.nearNeighbor!.marker,
+                  cssX,
+                  cssY,
+                  gen,
+                  runResolver,
+                  signal
+              )
+            : this.resolveWinnerHit(
+                  picked.winner!,
+                  cssX,
+                  cssY,
+                  gen,
+                  runResolver,
+                  signal,
+                  pickMode
+              );
     }
 
     private abortCtrl(key: 'ldCtrl' | 'hCtrl' | 'egoHCtrl' | 'egoCCtrl' | 'cCtrl'): void {
@@ -1477,6 +1539,7 @@ export class ViewerLayer implements DeepgraphPlot {
 
         const gen = ++this.loadGeneration;
         this.deferredViewOp = null;
+        this.prePendingEncoding = null;
         this.abortCtrl('ldCtrl');
         const loadController = new AbortController();
         this.ldCtrl = loadController;
@@ -1540,6 +1603,10 @@ export class ViewerLayer implements DeepgraphPlot {
                     this.tileStore.unloadTile(tileId);
                     this.renderLoop.markDirty();
                 },
+                onError: (err) => {
+                    if (this.destroyed || this.session !== session) return;
+                    this.emit('error', err);
+                },
             });
         } catch (err) {
             if (this.destroyed) {
@@ -1564,6 +1631,13 @@ export class ViewerLayer implements DeepgraphPlot {
         }
 
         this.session = session;
+        const rawHoverFields =
+            options.hoverFields !== undefined
+                ? options.hoverFields
+                : this.configuredHoverFields !== undefined
+                  ? this.configuredHoverFields
+                  : session.preset?.hoverFields ?? null;
+        this.activeHoverFields = normalizeHoverFields(rawHoverFields);
         if (this.enableRowIdIndex || this.egoFocusMode === 'isolate') {
             this.enableRowIdIndex = true;
             session.setRetainRowIds(true);
@@ -1632,16 +1706,28 @@ export class ViewerLayer implements DeepgraphPlot {
         return name === 'AbortError' || /PMTilesClient destroyed|instance.*destroyed/i.test(msg);
     }
 
-    private collectHoverDecodeColumns(): string[] {
+    private collectHoverDecodeColumns(): string[] | 'all' {
+        if (this.activeHoverFields === 'all') {
+            return 'all';
+        }
         const cols = new Set<string>(this.tileStore.getActiveColumns());
         cols.delete('xy_u16');
+        const validSet =
+            this.session && this.session.summary.schemaFields.length > 0
+                ? new Set(this.session.summary.schemaFields)
+                : null;
         const add = (f: string | null | undefined) => {
-            if (f && f !== 'x_u16' && f !== 'y_u16' && f !== 'xy_u16') cols.add(f);
+            if (!f || f === 'x_u16' || f === 'y_u16' || f === 'xy_u16') return;
+            if (validSet && !validSet.has(f)) return;
+            cols.add(f);
         };
         const filt = this.filterResources.currentFilter;
         if (filt?.ranges) for (const k of Object.keys(filt.ranges)) add(k);
         if (filt?.categories) for (const k of Object.keys(filt.categories)) add(k);
         add(this.labelOverlay.currentLabelField);
+        if (Array.isArray(this.activeHoverFields)) {
+            for (const f of this.activeHoverFields) add(f);
+        }
         return Array.from(cols);
     }
 
@@ -1698,7 +1784,7 @@ export class ViewerLayer implements DeepgraphPlot {
         };
     }
 
-    private async resWinHit(
+    private async resolveWinnerHit(
         winner: GpuPickWinner,
         cssX: number,
         cssY: number,
@@ -1756,7 +1842,7 @@ export class ViewerLayer implements DeepgraphPlot {
         );
     }
 
-    private async resNbHit(
+    private async resolveNeighborHit(
         neighbor: HighlightMarkerSpec,
         cssX: number,
         cssY: number,
@@ -1930,7 +2016,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 return null;
             }
             if (!picked.winner && !picked.useNeighborHit) return null;
-            const resolved = await this.resPickedHit(
+            const resolved = await this.resolvePickedHit(
                 picked,
                 cssX,
                 cssY,
@@ -1996,7 +2082,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 return;
             }
 
-            const resolved = await this.resPickedHit(
+            const resolved = await this.resolvePickedHit(
                 picked,
                 cssX,
                 cssY,
@@ -2117,7 +2203,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 this.hCtrl = controller;
 
                 try {
-                    const resolved = await this.resPickedHit(
+                    const resolved = await this.resolvePickedHit(
                         picked,
                         cssX,
                         cssY,
@@ -2184,7 +2270,21 @@ export class ViewerLayer implements DeepgraphPlot {
 
     public canApplyFilterOnGpu(filter: DeepgraphFilter | null): boolean {
         if (!filter) return true;
-        if (!planGpuFilterExecution(filter, this.getGpuFilterCapabilityContext()).supported) {
+        if (
+            !planGpuFilterExecution(
+                filter,
+                this.getGpuFilterCapabilityContext(this.tileStore.currentConfig)
+            ).supported
+        ) {
+            return false;
+        }
+        if (
+            this.tileStore.pendingTargetConfig &&
+            !planGpuFilterExecution(
+                filter,
+                this.getGpuFilterCapabilityContext(this.tileStore.pendingTargetConfig)
+            ).supported
+        ) {
             return false;
         }
         if (
@@ -2221,7 +2321,7 @@ export class ViewerLayer implements DeepgraphPlot {
             this.filterResources.currentFilter = hasClauses ? cloned : null;
         }
         this.filterResources.bumpNonGeoFilterRevision();
-        this.syncFilterExtraColumns();
+        this.syncFilterExtraColumns(true);
         this.renderLoop.markDirty();
     }
 
@@ -2426,6 +2526,20 @@ export class ViewerLayer implements DeepgraphPlot {
         this.renderLoop.markDirty();
     }
 
+    public setHoverFields(fields: HoverFieldsOption): void {
+        if (this.destroyed) return;
+        const normalized = normalizeHoverFields(fields);
+        this.configuredHoverFields = normalized;
+        this.activeHoverFields = normalized;
+        this.activeHoverWinnerKey = null;
+    }
+
+    public getHoverFields(): ReadonlyArray<string> | 'all' | null {
+        return Array.isArray(this.activeHoverFields)
+            ? [...this.activeHoverFields]
+            : this.activeHoverFields;
+    }
+
     private buildHitFromSelectedMarker(m: HighlightMarkerSpec): PointHitEvent {
         const sp =
             m.spatialX !== undefined && m.spatialY !== undefined
@@ -2505,10 +2619,17 @@ export class ViewerLayer implements DeepgraphPlot {
         prevSpatialX: boolean,
         prevSpatialY: boolean,
         prevFlip: boolean,
-        forceCache = false
+        forceCache = false,
+        prevEncodingSnap?: DeepgraphEncoding | null
     ): void {
         if (!this.session) return;
-        this.viewState.syncToTileStore(this.tileStore, this.session, true);
+        const hadPending = this.tileStore.hasPendingLanesState;
+        this.viewState.syncToTileStore(this.tileStore, this.session, true, true);
+        if (!hadPending && this.tileStore.hasPendingLanesState && prevEncodingSnap) {
+            this.prePendingEncoding = prevEncodingSnap;
+        } else if (!this.tileStore.hasPendingLanesState) {
+            this.prePendingEncoding = null;
+        }
         if (!storeHoldsPendingAxisChange(this.tileStore)) {
             this.deferredViewOp = null;
         }
@@ -2527,13 +2648,16 @@ export class ViewerLayer implements DeepgraphPlot {
 
     public setEncoding(encoding: DeepgraphEncoding): void {
         if (!this.session || this.destroyed) return;
+        const prevEncodingSnap = !this.tileStore.hasPendingLanesState
+            ? this.viewState.toEncoding()
+            : null;
         const { isSpatialX, isSpatialY, effectiveFlipY } = this.viewState;
         this.viewState.applyEncoding(
             encoding,
             this.session.summary.stats,
             this.tileStore.categoricalDictionaries
         );
-        this.commitViewStateChange(isSpatialX, isSpatialY, effectiveFlipY);
+        this.commitViewStateChange(isSpatialX, isSpatialY, effectiveFlipY, false, prevEncodingSnap);
     }
 
     public getEncoding(): DeepgraphEncoding {
@@ -2542,6 +2666,10 @@ export class ViewerLayer implements DeepgraphPlot {
 
     public setViewOptions(patch: ViewOptionsPatch): void {
         if (this.destroyed) return;
+        const prevEncodingSnap =
+            this.session && !this.tileStore.hasPendingLanesState
+                ? this.viewState.toEncoding()
+                : null;
         const { isSpatialX, isSpatialY, effectiveFlipY } = this.viewState;
         this.viewState.patch(patch);
         if (!this.session) return;
@@ -2553,7 +2681,8 @@ export class ViewerLayer implements DeepgraphPlot {
             isSpatialX,
             isSpatialY,
             effectiveFlipY,
-            patch.detailOffset !== undefined
+            patch.detailOffset !== undefined,
+            prevEncodingSnap
         );
     }
 

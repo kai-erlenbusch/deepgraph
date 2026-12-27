@@ -719,7 +719,7 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             const slot = store.slots[slotIdx]!;
             assert.equal(slot.visible, true);
             const initialSpawnTime = slot.spawnTime;
-            const initialSampleXY = slot.sXY;
+            const initialSampleXY = slot.samplePackedXY;
             assert.ok(initialSampleXY !== null);
 
             // 2. Requesting an uncached column (`val_f32`) while tile 0/0/0 is visible holds drawn config
@@ -755,7 +755,7 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             assert.equal(store.hasPendingLanesState, false);
             assert.equal(store.currentConfig.color.field, 'val_f32');
             assert.equal(slot.spawnTime, initialSpawnTime, 'spawnTime must NOT reset on column append');
-            assert.equal(slot.sXY, initialSampleXY, 'samplePackedXY must NOT be reallocated on column append');
+            assert.equal(slot.samplePackedXY, initialSampleXY, 'samplePackedXY must NOT be reallocated on column append');
             assert.equal(slot.buffers.has('val_f32'), true);
             assert.equal(
                 slot.buffers.has('sort_val'),
@@ -864,6 +864,153 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             tile2.needsColumnAppend = true;
             store.updateVisibleTiles([tile, tile2]);
             assert.equal(slot2.visible, true, 'tile 1/0/0 becomes visible once sort_val arrives');
+
+            store.dispose();
+        } finally {
+            if (prevUsage === undefined) delete (globalThis as any).GPUBufferUsage;
+            else (globalThis as any).GPUBufferUsage = prevUsage;
+        }
+    });
+
+    it('shrinks requestedColumns across all 4 promotion/completion sites and preserves resident view on 0-tile column failure', async () => {
+        const prevUsage = (globalThis as any).GPUBufferUsage;
+        (globalThis as any).GPUBufferUsage = { STORAGE: 0x80, COPY_DST: 0x08, COPY_SRC: 0x04 };
+        try {
+            const { TileGpuStore } = await import('../../src/core/TileGpuStore.ts');
+            const { planGpuFilterExecution } = await import('../../src/core/FilterGpuResources.ts');
+            const mockDevice: any = {
+                createBuffer: ({ size, label }: any) => ({
+                    size,
+                    label,
+                    destroyed: false,
+                    destroy() {
+                        this.destroyed = true;
+                    },
+                }),
+                queue: { writeBuffer: () => {} },
+            };
+
+            const store = new TileGpuStore(mockDevice, { minX: -1, maxX: 1, minY: -1, maxY: 1 }, 64);
+            store.setArchiveMode(true, ['c1', 'c2', 'c3', 'ax1', 'ax2', 'ax3', 'f1', 'f2']);
+            const reqHistory: string[][] = [];
+            const failedCalls: string[][] = [];
+            store.onRequestedColumnsChanged = (cols) => reqHistory.push([...cols].sort());
+            store.onPendingLanesFailed = (cols) => failedCalls.push([...cols].sort());
+
+            const mkBuf = () => new Float32Array([1, 2, 3, 4]).buffer;
+            const tile: any = {
+                key: '0/0/0',
+                numRows: 4,
+                needsUpdate: true,
+                columns: { xy_u16: new Uint32Array([1, 2, 3, 4]).buffer, c1: mkBuf() },
+            };
+            store.updateEncoding(
+                {
+                    ...store.currentConfig,
+                    color: { field: 'c1', range: 'viridis', domain: [0, 1] },
+                    size: { field: 'x_u16', domain: [0, 1], range: [1, 2], zoomReveal: null },
+                },
+                false
+            );
+            store.updateVisibleTiles([tile]);
+            reqHistory.length = 0;
+
+            // Site 1: Colour change `c1 -> c2` promotes in `updateVisibleTiles` and shrinks `c1` from requestedColumns!
+            store.updateEncoding(
+                { ...store.currentConfig, color: { field: 'c2', range: 'plasma', domain: [0, 1] } },
+                false
+            );
+            assert.equal(store.getRequestedColumns().includes('c1'), true);
+            assert.equal(store.getRequestedColumns().includes('c2'), true);
+            tile.appendedColumns = { c2: mkBuf() };
+            tile.needsColumnAppend = true;
+            store.updateVisibleTiles([tile]);
+            assert.deepEqual(reqHistory[reqHistory.length - 1], ['c2', 'xy_u16']);
+
+            // Site 2: Filter switched ON (`f1`) then OFF (`''`) shrinks `f1` immediately!
+            reqHistory.length = 0;
+            store.setFilterExtraColumns('f1', '');
+            tile.appendedColumns = { f1: mkBuf() };
+            tile.needsColumnAppend = true;
+            store.updateVisibleTiles([tile]);
+            assert.deepEqual(reqHistory[reqHistory.length - 1], ['c2', 'f1', 'xy_u16']);
+            reqHistory.length = 0;
+            store.setFilterExtraColumns('', '');
+            assert.deepEqual(reqHistory[reqHistory.length - 1], ['c2', 'xy_u16']);
+
+            // Item 5: While non-spatial chart axes `(ax1, ax2)` are loading in `pendingTargetConfig`,
+            // planning a filter with 2 extra columns `(f1, f2)` MUST fail (`supported === false`)!
+            store.updateEncoding(
+                {
+                    ...store.currentConfig,
+                    x: { field: 'ax1', transform: 'linear', domain: [0, 1], range: [-1, 1] },
+                    y: { field: 'ax2', transform: 'linear', domain: [0, 1], range: [-1, 1] },
+                },
+                true
+            );
+            assert.ok(store.pendingTargetConfig);
+            const pTarget = store.pendingTargetConfig!;
+            const targetPlan = planGpuFilterExecution(
+                { ranges: { f1: [0, 1], f2: [0, 1] } },
+                {
+                    isXSpatial: pTarget.x.field === 'x_u16' || pTarget.x.field === 'y_u16',
+                    isYSpatial: pTarget.y.field === 'y_u16' || pTarget.y.field === 'x_u16',
+                    xField: pTarget.x.field,
+                    yField: pTarget.y.field,
+                    colorField: pTarget.color.field,
+                    sizeField: pTarget.size.field,
+                    schemaFields: ['c1', 'c2', 'c3', 'ax1', 'ax2', 'ax3', 'f1', 'f2'],
+                    categories: {},
+                }
+            );
+            assert.equal(targetPlan.supported, false);
+
+            // Sites 3 & 4: Mid-flight `queuedAxes` promotion AND 2-second transition completion shrink old axes!
+            tile.appendedColumns = { ax1: mkBuf(), ax2: mkBuf() };
+            tile.needsColumnAppend = true;
+            store.updateVisibleTiles([tile]);
+            assert.equal(store.isTransitioning, true);
+            await new Promise((r) => setTimeout(r, 25));
+            const tStart = (store as any).transitionStartMs as number;
+            // Queue a 3rd view `(ax3, y_u16)` mid-flight: `ax3` loads in `pendingLanes`, then enters `queuedAxes`!
+            store.updateEncoding(
+                {
+                    ...store.currentConfig,
+                    x: { field: 'ax3', transform: 'linear', domain: [0, 1], range: [-1, 1] },
+                    y: { field: 'y_u16', transform: 'linear', domain: [0, 1], range: [1, -1] },
+                },
+                true
+            );
+            tile.appendedColumns = { ax3: mkBuf() };
+            tile.needsColumnAppend = true;
+            store.updateVisibleTiles([tile]);
+            assert.ok(store.queuedAxes !== null);
+            reqHistory.length = 0;
+            // Advance past the <= 250 ms settle -> Site 3 (`queuedAxes` promoted) fires `onRequestedColumnsChanged`!
+            store.advanceTransitions(tStart + 500);
+            assert.equal(store.queuedAxes, null);
+            assert.equal(store.isTransitioning, true);
+            assert.ok(reqHistory.length >= 1);
+            reqHistory.length = 0;
+            // Advance past the 2000 ms transition -> Site 4 (transition completed) prunes old axes!
+            store.advanceTransitions(tStart + 3000);
+            assert.equal(store.isTransitioning, false);
+            assert.deepEqual(reqHistory[reqHistory.length - 1], ['ax3', 'c2', 'xy_u16']);
+
+            // 0-tile column failure: `c3` never arrives and `canForcePromotePending = true`
+            // -> keeps `c2` drawn, shrinks `c3` out of `requestedColumns`, and fires `onPendingLanesFailed(['c3'])`!
+            reqHistory.length = 0;
+            failedCalls.length = 0;
+            store.updateEncoding(
+                { ...store.currentConfig, color: { field: 'c3', range: 'viridis', domain: [0, 1] } },
+                false
+            );
+            assert.equal(store.hasPendingLanesState, true);
+            store.updateVisibleTiles([tile], true);
+            assert.equal(store.hasPendingLanesState, false);
+            assert.equal(store.currentConfig.color.field, 'c2');
+            assert.deepEqual(failedCalls, [['ax3', 'c3']]);
+            assert.deepEqual(reqHistory[reqHistory.length - 1], ['ax3', 'c2', 'xy_u16']);
 
             store.dispose();
         } finally {

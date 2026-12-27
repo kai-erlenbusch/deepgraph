@@ -141,7 +141,7 @@ export class RenderLoop {
             session.cacheChanged ||
             store.isTransitioning ||
             Boolean(store.queuedAxes) ||
-            store.hasPendingLanesState ||
+            (store.hasPendingLanesState && !session.hasPendingColumnAppends) ||
             store.isDiscScaleSettled === false ||
             this.edgeOverlay.isPulseAnimated ||
             this.lastViewKey !== this.buildViewKey()
@@ -311,7 +311,7 @@ export class RenderLoop {
                     this.lastCamHash !== camHash ||
                     session.cacheChanged ||
                     this.hasPendingUpdates ||
-                    (this.tileStore.hasPendingLanesState && !session.hasInflightColumnAppends)
+                    (this.tileStore.hasPendingLanesState && !session.hasPendingColumnAppends)
                 ) {
                     const frustumBox: BoundingBox = {
                         minX: cam.position.x + cam.left / cam.zoom,
@@ -331,7 +331,7 @@ export class RenderLoop {
                     t1 = performance.now();
                     this.hasPendingUpdates = this.tileStore.updateVisibleTiles(
                         this.activeVisibleTiles,
-                        !session.hasInflightColumnAppends
+                        !session.hasPendingColumnAppends
                     );
                     session.enforceCacheLimits?.();
                     this.lastCamHash = camHash;
