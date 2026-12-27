@@ -16,6 +16,7 @@ import type { BoundingBox, CustomRangeSource, TileSource } from './lib/types.ts'
 import type {
     ArchiveInspectOptions,
     InspectedArchiveMetadata,
+    V02LaneKind,
     WorkerSpatialQuerySpec,
 } from './workerCodec.ts';
 
@@ -410,7 +411,8 @@ export interface SchemaField {
 export interface ClientLaneDescriptor {
     index: number;
     name: string;
-    kind: 'columns' | 'area' | 'groups';
+    kind: V02LaneKind;
+    isKnown: boolean;
     schemaBytes: Uint8Array;
     packing: 'none' | 'shuffle' | 'delta-shuffle';
     fields: SchemaField[];
@@ -767,10 +769,11 @@ export class PMTilesClient {
             const transfers: ArrayBuffer[] = [];
             const workerLanes = params.lanes.map((l) => {
                 const buf = l.schemaBytes.slice().buffer as ArrayBuffer;
-                transfers.push(buf);
+                if (buf.byteLength > 0) transfers.push(buf);
                 return {
                     name: l.name,
                     kind: l.kind,
+                    isKnown: l.isKnown,
                     packing: l.packing,
                     schemaBuffer: buf,
                     requireChecksum: true,
@@ -1086,6 +1089,14 @@ export class PMTilesClient {
         if (this.destroyed) return Promise.resolve(null);
         if (signal?.aborted) {
             return Promise.reject(new DOMException('Aborted', 'AbortError'));
+        }
+        if (this.v02Lanes) {
+            const desc = this.v02Lanes[laneIndex];
+            if (!desc || !desc.isKnown) {
+                return Promise.reject(
+                    new Error(`Cannot fetch unknown or out-of-range v0.2 lane ${laneIndex}`)
+                );
+            }
         }
         if (usePickCache && tileKey) {
             const hit = this.getPickPiece(tileKey, laneIndex);

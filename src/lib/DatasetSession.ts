@@ -156,6 +156,13 @@ export class DatasetSession {
             const categories = sd.categories;
 
             if (v02Catalog) {
+                if (v02Catalog.skippedLanes.length > 0) {
+                    console.warn(
+                        `[ArrowTiles] Skipping ${v02Catalog.skippedLanes.length} unknown v0.2 lane(s): ${v02Catalog.skippedLanes
+                            .map((l) => `#${l.index} '${l.name}' (kind='${l.kind}')`)
+                            .join(', ')}`
+                    );
+                }
                 tileClient.configureV02Lanes({
                     lanes: v02Catalog.lanes,
                     columnToLane: v02Catalog.columnToLane,

@@ -6,6 +6,7 @@ import {
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
     inspectArchiveMetadata,
+    isKnownV02LaneKind,
     parseArrowSchemaFields,
     parseLaneTablesFromPayloads,
     parseTileTablesFromPayloads,
@@ -13,6 +14,7 @@ import {
     safeZstdDecompress,
     testProbeRowIdsInFilter,
     type LanePackingMode,
+    type V02LaneKind,
     type WorkerLaneConfig,
     type WorkerTileRowIndex,
 } from './workerCodec.ts';
@@ -105,14 +107,20 @@ if (isWorkerScope) {
             globalSchemaBuffer = null;
             isLegacyV00 = false;
             const rawLanes = Array.isArray(data.lanes) ? data.lanes : [];
-            laneConfigs = rawLanes.map((l: any, idx: number) => ({
-                index: idx,
-                name: String(l.name ?? `lane_${idx}`),
-                kind: l.kind as 'columns' | 'area' | 'groups',
-                schemaBytes: new Uint8Array(l.schemaBuffer),
-                packing: (l.packing ?? 'none') as LanePackingMode,
-                requireChecksum: l.requireChecksum !== false,
-            }));
+            laneConfigs = rawLanes.map((l: any, idx: number) => {
+                const kind: V02LaneKind = typeof l.kind === 'string' ? l.kind : '';
+                const isKnown =
+                    typeof l.isKnown === 'boolean' ? l.isKnown : isKnownV02LaneKind(kind);
+                return {
+                    index: idx,
+                    name: String(l.name ?? `lane_${idx}`),
+                    kind,
+                    isKnown,
+                    schemaBytes: l.schemaBuffer ? new Uint8Array(l.schemaBuffer) : new Uint8Array(0),
+                    packing: (l.packing ?? 'none') as LanePackingMode,
+                    requireChecksum: l.requireChecksum !== false,
+                };
+            });
             workerCategoryDicts = {};
             cachedDecodeRow = null;
             cachedTileRowIndex.clear();

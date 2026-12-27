@@ -79,11 +79,18 @@ function splitLeadingIpcMessage(
 }
 
 export type LanePackingMode = 'none' | 'shuffle' | 'delta-shuffle';
+export type KnownV02LaneKind = 'columns' | 'area' | 'groups';
+export type V02LaneKind = KnownV02LaneKind | (string & {});
+
+export function isKnownV02LaneKind(kind: unknown): kind is KnownV02LaneKind {
+    return kind === 'columns' || kind === 'area' || kind === 'groups';
+}
 
 export interface WorkerLaneConfig {
     index: number;
     name: string;
-    kind: 'columns' | 'area' | 'groups';
+    kind: V02LaneKind;
+    isKnown: boolean;
     schemaBytes: Uint8Array;
     packing: LanePackingMode;
     requireChecksum: boolean;
@@ -488,14 +495,22 @@ export function flechetteTypeToString(type: any): string {
 export interface ValidatedV02LaneDescriptor {
     index: number;
     name: string;
-    kind: 'columns' | 'area' | 'groups';
+    kind: V02LaneKind;
+    isKnown: boolean;
     schemaBytes: Uint8Array;
     packing: LanePackingMode;
     fields: ParsedArrowSchemaField[];
 }
 
+export interface SkippedV02LaneSummary {
+    index: number;
+    name: string;
+    kind: string;
+}
+
 export interface ValidatedV02Catalog {
     lanes: ValidatedV02LaneDescriptor[];
+    skippedLanes: SkippedV02LaneSummary[];
     columnToLane: Record<string, number>;
     columnFields: ParsedArrowSchemaField[];
     placeLaneIndex: number;
@@ -542,7 +557,8 @@ export function validateArchiveHeaderMetadata(rawMeta: Record<string, any>): {
     rawLaneSpecs: {
         index: number;
         name: string;
-        kind: 'columns' | 'area' | 'groups';
+        kind: V02LaneKind;
+        isKnown: boolean;
         packing: LanePackingMode;
         schemaBytes: Uint8Array;
     }[];
@@ -639,13 +655,25 @@ export function validateArchiveHeaderMetadata(rawMeta: Record<string, any>): {
         if (!isPlainObj(raw)) {
             throw new Error(`lanes[${index}] must be a JSON object`);
         }
-        const { name, kind, schema, packing } = raw;
+        const { name, kind } = raw;
         if (typeof name !== 'string' || name.length === 0 || seenNames.has(name)) {
             throw new Error(`lanes[${index}].name must be a unique non-empty string`);
         }
-        if (kind !== 'columns' && kind !== 'area' && kind !== 'groups') {
-            throw new Error(`lanes[${index}].kind '${String(kind)}' is unknown`);
+        if (typeof kind !== 'string' || kind.length === 0) {
+            throw new Error(`lanes[${index}].kind must be a non-empty string`);
         }
+        seenNames.add(name);
+        if (!isKnownV02LaneKind(kind)) {
+            return {
+                index,
+                name,
+                kind,
+                isKnown: false,
+                packing: 'none' as LanePackingMode,
+                schemaBytes: new Uint8Array(0),
+            };
+        }
+        const { schema, packing } = raw;
         if (
             packing !== undefined &&
             packing !== null &&
@@ -655,11 +683,11 @@ export function validateArchiveHeaderMetadata(rawMeta: Record<string, any>): {
             throw new Error(`lanes[${index}].packing '${String(packing)}' is unknown`);
         }
         const schemaBytes = decodeSchemaBase64(schema, `lanes[${index}].schema`, true);
-        seenNames.add(name);
         return {
             index,
             name,
-            kind: kind as 'columns' | 'area' | 'groups',
+            kind,
+            isKnown: true,
             packing: (packing ?? 'none') as LanePackingMode,
             schemaBytes,
         };
@@ -673,7 +701,8 @@ export function validateV02LaneCatalog(
     rawLaneSpecs: {
         index: number;
         name: string;
-        kind: 'columns' | 'area' | 'groups';
+        kind: V02LaneKind;
+        isKnown?: boolean;
         packing: LanePackingMode;
         schemaBytes: Uint8Array;
     }[],
@@ -682,6 +711,7 @@ export function validateV02LaneCatalog(
 ): ValidatedV02Catalog {
     const lanes: ValidatedV02LaneDescriptor[] = rawLaneSpecs.map((spec, idx) => ({
         ...spec,
+        isKnown: spec.isKnown ?? isKnownV02LaneKind(spec.kind),
         fields: parsedLaneFields[idx] ?? [],
     }));
     const columnToLane: Record<string, number> = {};
@@ -956,8 +986,16 @@ export function validateV02LaneCatalog(
     if (new Set(usedSummaryLanes).size !== usedSummaryLanes.length) {
         throw new Error('Two entries of metadata.area or metadata.groups reuse the same lane');
     }
+    const skippedLanes: SkippedV02LaneSummary[] = [];
     for (const lane of lanes) {
-        if (lane.kind !== 'columns' && !usedSummaryLanes.includes(lane.index)) {
+        if (!lane.isKnown) {
+            skippedLanes.push({ index: lane.index, name: lane.name, kind: lane.kind });
+            continue;
+        }
+        if (
+            (lane.kind === 'area' || lane.kind === 'groups') &&
+            !usedSummaryLanes.includes(lane.index)
+        ) {
             throw new Error(
                 `Summary lane '${lane.name}' is not referenced by metadata.area or metadata.groups`
             );
@@ -966,6 +1004,7 @@ export function validateV02LaneCatalog(
 
     return {
         lanes,
+        skippedLanes,
         columnToLane,
         columnFields,
         placeLaneIndex,
@@ -1276,7 +1315,9 @@ export function inspectArchiveMetadata(
         (typeof rawMeta?.stats === 'string' ? JSON.parse(rawMeta.stats) : rawMeta?.stats);
     const { isLegacyV00, isV02, rawLaneSpecs } = validateArchiveHeaderMetadata(rawMeta);
     if (isV02) {
-        const parsedLaneFields = rawLaneSpecs.map((l) => parseArrowSchemaFields(l.schemaBytes));
+        const parsedLaneFields = rawLaneSpecs.map((l) =>
+            l.isKnown ? parseArrowSchemaFields(l.schemaBytes) : []
+        );
         const v02Catalog = validateV02LaneCatalog(
             rawMeta,
             rawLaneSpecs,
@@ -1436,6 +1477,11 @@ export function parseLaneTablesFromPayloads(
         const cfg = laneConfigs[laneIdx];
         if (!cfg) {
             throw new Error(`Unknown v0.2 lane index ${laneIdx}`);
+        }
+        if (!cfg.isKnown) {
+            throw new Error(
+                `Lane '${cfg.name}' (#${laneIdx}) has unknown kind '${cfg.kind}' and cannot be decoded`
+            );
         }
         let rawData: Uint8Array =
             buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);

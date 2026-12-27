@@ -559,6 +559,7 @@ describe('workerCodec — Flechette IPC, 1D RTO & Zstd Bomb Guard', () => {
                 index: 0,
                 name: `test_${mode}`,
                 kind: 'columns',
+                isKnown: true,
                 schemaBytes: unalignedSchema,
                 packing: mode,
                 requireChecksum: true,
@@ -721,6 +722,7 @@ describe('workerCodec — Flechette IPC, 1D RTO & Zstd Bomb Guard', () => {
             index: l.index,
             name: l.name,
             kind: l.kind,
+            isKnown: l.isKnown,
             schemaBytes: l.schemaBytes,
             packing: l.packing,
             requireChecksum: true,
@@ -854,5 +856,317 @@ describe('workerCodec — Flechette IPC, 1D RTO & Zstd Bomb Guard', () => {
             rootAreaTotalN += Number(area0N.at(i));
         }
         assert.equal(rootAreaTotalN, 240, 'root Z=0 area grid accounts for all 240 rows');
+    });
+
+    it('skips unknown v0.2 lane kinds while preserving lane indices and exact 80-tile / 3,009-row parity across small_unknown_{first,middle,last}', async () => {
+        const fs = await import('node:fs');
+        const path = await import('node:path');
+        const zlib = await import('node:zlib');
+        const zlibAny = zlib as any;
+        const { PMTiles, SharedPromiseCache, Compression, findTile, tileIdToZxy } =
+            await import('pmtiles');
+        const {
+            inspectArchiveMetadata,
+            validateArchiveHeaderMetadata,
+            parseLaneTablesFromPayloads,
+            extractTileColumnsFromTables,
+            decodeRowFromTables,
+        } = await import('../../src/workerCodec.ts');
+
+        const openBuf = (relPath: string) => {
+            const bytes = fs.readFileSync(path.resolve(process.cwd(), relPath));
+            const ab = bytes.buffer.slice(
+                bytes.byteOffset,
+                bytes.byteOffset + bytes.byteLength
+            ) as ArrayBuffer;
+            const src = {
+                getKey: () => relPath,
+                getBytes: async (offset: number, length: number) => ({
+                    data: ab.slice(offset, offset + length),
+                }),
+            };
+            const decomp = async (buf: ArrayBuffer, comp: any): Promise<ArrayBuffer> => {
+                if (comp === Compression.None || (comp as number) === 1) return buf;
+                if (comp === Compression.Gzip || (comp as number) === 2) {
+                    const out = zlib.gunzipSync(new Uint8Array(buf));
+                    return out.buffer.slice(
+                        out.byteOffset,
+                        out.byteOffset + out.byteLength
+                    ) as ArrayBuffer;
+                }
+                if ((comp as number) === 4) {
+                    const out = zlibAny.zstdDecompressSync(new Uint8Array(buf));
+                    return out.buffer.slice(
+                        out.byteOffset,
+                        out.byteOffset + out.byteLength
+                    ) as ArrayBuffer;
+                }
+                throw new Error(`Unsupported compression ${comp}`);
+            };
+            const cache = new SharedPromiseCache(256, true, decomp);
+            return { pm: new PMTiles(src, cache, decomp), src, cache };
+        };
+
+        async function readPiece(
+            inst: ReturnType<typeof openBuf>,
+            hdr: any,
+            laneIdx: number,
+            tileId: number
+        ): Promise<Uint8Array | null> {
+            const pieceId = laneIdx * 2199023255552 + tileId;
+            let dirOff = hdr.rootDirectoryOffset;
+            let dirLen = hdr.rootDirectoryLength;
+            for (let depth = 0; depth <= 3; depth++) {
+                const dir = await inst.cache.getDirectory(inst.src, dirOff, dirLen, hdr);
+                const entry = findTile(dir, pieceId);
+                if (!entry) return null;
+                if (entry.runLength > 0) {
+                    const res = await inst.src.getBytes(
+                        hdr.tileDataOffset + entry.offset,
+                        entry.length
+                    );
+                    return new Uint8Array(res.data);
+                }
+                dirOff = hdr.leafDirectoryOffset + entry.offset;
+                dirLen = entry.length;
+            }
+            return null;
+        }
+
+        const plain = openBuf('tests/fixtures/small_plain.arrowtiles');
+        const plainHdr = await plain.pm.getHeader();
+        const plainMeta: any = await plain.pm.getMetadata();
+        const plainInspected = inspectArchiveMetadata(plainMeta);
+        const plainCat = plainInspected.v02Catalog!;
+        assert.ok(plainCat !== null);
+        assert.equal(plainCat.skippedLanes.length, 0);
+
+        // Negative gates (DONE WHEN #2): missing/empty kind, repeated/empty name, known lane with unknown packing/missing schema, 0.3, unknown required_features
+        const sampleLane = plainMeta.lanes[0];
+        assert.throws(
+            () =>
+                validateArchiveHeaderMetadata({
+                    ...plainMeta,
+                    lanes: [{ name: 'bad_no_kind', schema: sampleLane.schema }],
+                }),
+            /lanes\[0\]\.kind must be a non-empty string/i
+        );
+        assert.throws(
+            () =>
+                validateArchiveHeaderMetadata({
+                    ...plainMeta,
+                    lanes: [{ name: 'bad_empty_kind', kind: '', schema: sampleLane.schema }],
+                }),
+            /lanes\[0\]\.kind must be a non-empty string/i
+        );
+        assert.throws(
+            () =>
+                validateArchiveHeaderMetadata({
+                    ...plainMeta,
+                    lanes: [{ name: '', kind: 'by_row' }, ...plainMeta.lanes],
+                }),
+            /lanes\[0\]\.name must be a unique non-empty string/i
+        );
+        assert.throws(
+            () =>
+                validateArchiveHeaderMetadata({
+                    ...plainMeta,
+                    lanes: [{ name: sampleLane.name, kind: 'by_row' }, ...plainMeta.lanes],
+                }),
+            /unique non-empty string/i
+        );
+        assert.throws(
+            () =>
+                validateArchiveHeaderMetadata({
+                    ...plainMeta,
+                    lanes: [
+                        { ...sampleLane, packing: 'lz4' },
+                        ...plainMeta.lanes.slice(1),
+                    ],
+                }),
+            /packing.*lz4.*unknown/i
+        );
+        assert.throws(
+            () =>
+                validateArchiveHeaderMetadata({
+                    ...plainMeta,
+                    lanes: [
+                        { name: sampleLane.name, kind: 'columns' },
+                        ...plainMeta.lanes.slice(1),
+                    ],
+                }),
+            /schema/i
+        );
+        assert.throws(
+            () => validateArchiveHeaderMetadata({ ...plainMeta, version: '0.3' }),
+            /minor version.*0\.3/i
+        );
+        assert.throws(
+            () =>
+                validateArchiveHeaderMetadata({
+                    ...plainMeta,
+                    required_features: ['lanes', 'links'],
+                }),
+            /required_features.*links/i
+        );
+
+        // Collect all 80 tileIds from small_plain's place lane
+        const zstdDec = (b: Uint8Array) => new Uint8Array(zlibAny.zstdDecompressSync(b));
+        const plainRoot = await plain.cache.getDirectory(
+            plain.src,
+            plainHdr.rootDirectoryOffset,
+            plainHdr.rootDirectoryLength,
+            plainHdr
+        );
+        const placeStart = plainCat.placeLaneIndex * 2199023255552;
+        const placeEnd = (plainCat.placeLaneIndex + 1) * 2199023255552;
+        const tileIds = plainRoot
+            .filter((e) => e.runLength > 0 && e.tileId >= placeStart && e.tileId < placeEnd)
+            .flatMap((e) =>
+                Array.from({ length: e.runLength }, (_, k) => e.tileId - placeStart + k)
+            );
+        assert.equal(tileIds.length, 80);
+
+        const plainConfigs = plainCat.lanes.map((l) => ({
+            index: l.index,
+            name: l.name,
+            kind: l.kind,
+            isKnown: l.isKnown,
+            schemaBytes: l.schemaBytes,
+            packing: l.packing,
+            requireChecksum: true,
+        }));
+        const plainColLanes = plainCat.lanes
+            .filter((l) => l.kind === 'columns')
+            .map((l) => l.index);
+        const reqCols = ['xy_u16', ...plainInspected.sessionData.schemaFields];
+        const cats = plainInspected.sessionData.categories;
+        const origins = plainInspected.sessionData.colOrigins;
+
+        const variants: { file: string; expectedUnknownIndices: number[] }[] = [
+            {
+                file: 'tests/fixtures/small_unknown_first.arrowtiles',
+                expectedUnknownIndices: [0, 1],
+            },
+            {
+                file: 'tests/fixtures/small_unknown_middle.arrowtiles',
+                expectedUnknownIndices: [
+                    plainMeta.lanes.findIndex((l: any) => l.name === 'area.0'),
+                    plainMeta.lanes.findIndex((l: any) => l.name === 'area.0') + 1,
+                ],
+            },
+            {
+                file: 'tests/fixtures/small_unknown_last.arrowtiles',
+                expectedUnknownIndices: [plainMeta.lanes.length, plainMeta.lanes.length + 1],
+            },
+        ];
+
+        for (const variant of variants) {
+            const unk = openBuf(variant.file);
+            const unkHdr = await unk.pm.getHeader();
+            const unkMeta: any = await unk.pm.getMetadata();
+            const unkInspected = inspectArchiveMetadata(unkMeta);
+            const unkCat = unkInspected.v02Catalog!;
+            assert.ok(unkCat !== null);
+
+            // Lane list keeps unknown lanes in-place (`plain + 2` total lanes)
+            assert.equal(unkCat.lanes.length, plainCat.lanes.length + 2);
+            assert.deepEqual(
+                unkCat.skippedLanes.map((l) => l.index),
+                variant.expectedUnknownIndices
+            );
+            assert.deepEqual(
+                unkCat.lanes.map((l) => l.index),
+                Array.from({ length: unkCat.lanes.length }, (_, i) => i)
+            );
+            assert.deepEqual(
+                unkInspected.sessionData.schemaFields,
+                plainInspected.sessionData.schemaFields
+            );
+
+            const unkConfigs = unkCat.lanes.map((l) => ({
+                index: l.index,
+                name: l.name,
+                kind: l.kind,
+                isKnown: l.isKnown,
+                schemaBytes: l.schemaBytes,
+                packing: l.packing,
+                requireChecksum: true,
+            }));
+            const unkColLanes = unkCat.lanes
+                .filter((l) => l.kind === 'columns')
+                .map((l) => l.index);
+
+            // Attempting to decode an unknown lane throws cleanly
+            assert.throws(
+                () =>
+                    parseLaneTablesFromPayloads(
+                        [new Uint8Array([1, 2, 3])],
+                        [variant.expectedUnknownIndices[0]],
+                        unkConfigs,
+                        zstdDec
+                    ),
+                /unknown kind/i
+            );
+
+            // Full 80-tile, 3,009-row comparison against small_plain!
+            let totalRows = 0;
+            for (const tid of tileIds) {
+                const [z, x, y] = tileIdToZxy(tid);
+                const plainSlices = await Promise.all(
+                    plainColLanes.map((lIdx) => readPiece(plain, plainHdr, lIdx, tid))
+                );
+                const unkSlices = await Promise.all(
+                    unkColLanes.map((lIdx) => readPiece(unk, unkHdr, lIdx, tid))
+                );
+                const plainTables = parseLaneTablesFromPayloads(
+                    plainSlices,
+                    plainColLanes,
+                    plainConfigs,
+                    zstdDec
+                );
+                const unkTables = parseLaneTablesFromPayloads(
+                    unkSlices,
+                    unkColLanes,
+                    unkConfigs,
+                    zstdDec
+                );
+                assert.equal(unkTables[0].numRows, plainTables[0].numRows);
+
+                const extPlain = extractTileColumnsFromTables(
+                    plainTables,
+                    reqCols,
+                    undefined,
+                    origins,
+                    cats
+                );
+                const extUnk = extractTileColumnsFromTables(
+                    unkTables,
+                    reqCols,
+                    undefined,
+                    origins,
+                    cats
+                );
+                for (const c of reqCols) {
+                    assert.deepEqual(
+                        new Uint8Array(extUnk.columns[c]),
+                        new Uint8Array(extPlain.columns[c]),
+                        `${variant.file} tile ${z}/${x}/${y} column ${c} mismatch`
+                    );
+                }
+
+                for (let r = 0; r < plainTables[0].numRows; r++) {
+                    const rPlain = decodeRowFromTables(plainTables, r, cats);
+                    const rUnk = decodeRowFromTables(unkTables, r, cats);
+                    assert.deepEqual(
+                        rUnk,
+                        rPlain,
+                        `${variant.file} tile ${z}/${x}/${y} row ${r} mismatch`
+                    );
+                    totalRows++;
+                }
+            }
+            assert.equal(totalRows, 3009);
+        }
     });
 });

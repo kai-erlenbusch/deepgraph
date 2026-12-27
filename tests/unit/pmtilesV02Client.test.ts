@@ -45,7 +45,13 @@ function installInProcessCodecWorker(): () => void {
                         index: idx,
                         name: l.name,
                         kind: l.kind,
-                        schemaBytes: new Uint8Array(l.schemaBuffer),
+                        isKnown: Boolean(
+                            l.isKnown ??
+                                (l.kind === 'columns' ||
+                                    l.kind === 'area' ||
+                                    l.kind === 'groups')
+                        ),
+                        schemaBytes: l.schemaBuffer ? new Uint8Array(l.schemaBuffer) : new Uint8Array(0),
                         packing: l.packing,
                         requireChecksum: l.requireChecksum !== false,
                     }));
@@ -61,7 +67,11 @@ function installInProcessCodecWorker(): () => void {
                 }
                 if (data.action === 'inspect_archive_metadata') {
                     try {
-                        const inspected = inspectArchiveMetadata(data.rawMeta, data.parsedStatsRaw);
+                        const inspected = inspectArchiveMetadata(
+                            data.rawMeta,
+                            data.parsedStatsRaw,
+                            data.opts
+                        );
                         this.onmessage({
                             data: { id: data.id, action: 'inspect_archive_metadata', inspected },
                         });
@@ -501,6 +511,155 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
 
             client.destroy();
         } finally {
+            restoreWorker();
+        }
+    });
+
+    it('opens small_unknown_{first,middle,last} via DatasetSession with 1 warning per file and 0 byte requests to unknown lanes across load, hover, and click', async () => {
+        const restoreWorker = installInProcessCodecWorker();
+        const warnings: string[] = [];
+        const origWarn = console.warn;
+        console.warn = (...args: any[]) => {
+            warnings.push(args.map(String).join(' '));
+        };
+        try {
+            const { DatasetSession } = await import('../../src/lib/DatasetSession.ts');
+            const { PMTiles, SharedPromiseCache, Compression } = await import('pmtiles');
+
+            for (const file of [
+                'tests/fixtures/small_unknown_first.arrowtiles',
+                'tests/fixtures/small_unknown_middle.arrowtiles',
+                'tests/fixtures/small_unknown_last.arrowtiles',
+            ]) {
+                warnings.length = 0;
+                const rawBytes = fs.readFileSync(path.resolve(process.cwd(), file));
+                const ab = rawBytes.buffer.slice(
+                    rawBytes.byteOffset,
+                    rawBytes.byteOffset + rawBytes.byteLength
+                ) as ArrayBuffer;
+
+                // Locate exact byte intervals of unknown lanes in the PMTiles directory
+                const probeSrc = {
+                    getKey: () => `probe_${file}`,
+                    getBytes: async (o: number, l: number) => ({ data: ab.slice(o, o + l) }),
+                };
+                const probeDecomp = async (b: ArrayBuffer, c: any): Promise<ArrayBuffer> => {
+                    if (c === Compression.None || (c as number) === 1) return b;
+                    if (c === Compression.Gzip || (c as number) === 2) {
+                        const out = zlib.gunzipSync(new Uint8Array(b));
+                        return out.buffer.slice(
+                            out.byteOffset,
+                            out.byteOffset + out.byteLength
+                        ) as ArrayBuffer;
+                    }
+                    const out = zlibAny.zstdDecompressSync(new Uint8Array(b));
+                    return out.buffer.slice(
+                        out.byteOffset,
+                        out.byteOffset + out.byteLength
+                    ) as ArrayBuffer;
+                };
+                const probeCache = new SharedPromiseCache(128, true, probeDecomp);
+                const probePm = new PMTiles(probeSrc, probeCache, probeDecomp);
+                const hdr = await probePm.getHeader();
+                const meta: any = await probePm.getMetadata();
+                const rootDir = await probeCache.getDirectory(
+                    probeSrc,
+                    hdr.rootDirectoryOffset,
+                    hdr.rootDirectoryLength,
+                    hdr
+                );
+                const unknownLaneSet = new Set<number>(
+                    meta.lanes
+                        .map((l: any, i: number) =>
+                            l.kind !== 'columns' && l.kind !== 'area' && l.kind !== 'groups'
+                                ? i
+                                : -1
+                        )
+                        .filter((i: number) => i >= 0)
+                );
+                assert.equal(unknownLaneSet.size, 2);
+                const forbiddenSpans = rootDir
+                    .filter(
+                        (e) =>
+                            e.runLength > 0 &&
+                            unknownLaneSet.has(Math.floor(e.tileId / V02_LANE_STEP))
+                    )
+                    .map((e) => ({
+                        start: hdr.tileDataOffset + e.offset,
+                        end: hdr.tileDataOffset + e.offset + e.length,
+                    }));
+                assert.ok(forbiddenSpans.length >= 2);
+
+                const requestedSpans: { start: number; end: number }[] = [];
+                const session = await DatasetSession.open(
+                    {
+                        key: `sess_${file}`,
+                        getBytes: async (offset, length) => {
+                            requestedSpans.push({ start: offset, end: offset + length });
+                            return { data: ab.slice(offset, offset + length) };
+                        },
+                    },
+                    { maxTileCache: 1500 }
+                );
+
+                // Exactly ONE console.warn per file naming both skipped lanes
+                assert.equal(warnings.length, 1, `expected 1 warning for ${file}, got ${warnings.length}`);
+                assert.match(warnings[0], /links/);
+                assert.match(warnings[0], /bare/);
+
+                const firstField = session.summary.schemaFields[0];
+                session.setRequestedColumns(['xy_u16', firstField]);
+                const frustum = { minX: -10, maxX: 10, minY: -10, maxY: 10 };
+                const deadline = Date.now() + 8000;
+                for (let z = 0; z <= session.archiveMaxZoom; z++) {
+                    session.getVisibleTiles(frustum, z, false, true, true);
+                    while (
+                        (session.tileClient as any).loadingTiles.size > 0 &&
+                        Date.now() < deadline
+                    ) {
+                        await new Promise((r) => setTimeout(r, 5));
+                    }
+                }
+                assert.equal((session.tileClient as any).activeTiles.size, 80);
+
+                // Hover and full click decodes must also touch 0 unknown-lane bytes
+                const hoverHit = await session.decodeTileRow(0, 0, 0, 0, session.summary.categories, undefined, {
+                    mode: 'hover',
+                    columns: [firstField],
+                    fallbackXY: { xU16: 32768, yU16: 32768 },
+                });
+                assert.ok(hoverHit !== null);
+                const clickHit = await session.decodeTileRow(0, 0, 0, 0, session.summary.categories, undefined, {
+                    mode: 'full',
+                });
+                assert.ok(clickHit !== null);
+
+                // Direct fetchSingleV02Piece on an unknown lane is explicitly rejected
+                for (const unkIdx of unknownLaneSet) {
+                    await assert.rejects(
+                        session.tileClient.fetchSingleV02Piece(0, 0, unkIdx, '0/0/0', 1, undefined, false, false),
+                        /unknown/i
+                    );
+                }
+
+                // Verify ZERO tile/piece Range requests overlap any unknown lane piece
+                // (excluding pmtiles's fixed [0, 16384) header+root-dir boot read on <16 KiB headers)!
+                for (const req of requestedSpans) {
+                    if (req.start === 0 && req.end === 16384) continue;
+                    for (const bad of forbiddenSpans) {
+                        const overlaps = req.start < bad.end && bad.start < req.end;
+                        assert.equal(
+                            overlaps,
+                            false,
+                            `${file}: Range [${req.start}, ${req.end}) overlapped unknown lane [${bad.start}, ${bad.end})`
+                        );
+                    }
+                }
+
+                session.destroy();
+            }
+        } finally {
+            console.warn = origWarn;
             restoreWorker();
         }
     });
