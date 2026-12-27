@@ -716,12 +716,46 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
       });
       expect(rangeSrv.getLogs('real_v02.arrowtiles').length).toBe(0);
 
-      // Also verify blink-free x/y axis switch to uncached w=2 (val_i16) & w=8 (val_f64) packed lanes (`0` place re-downloads!)
+      // Also verify blink-free x/y axis switch to uncached w=2 (val_i16) & w=8 (val_f64) packed lanes
+      // WITH `transform: 'literal'` + immediate `plot.fitView()` held mid-flight:
+      // - `0` `baseZoom` explosion or blank canvas while `val_i16`/`val_f64` are in flight!
+      // - `0` `place` re-downloads!
+      // - deferred `fitView()` frames the literal axes cleanly once `pendingLanes` promotes!
+      const valI16Pieces = v02Info.pieces.filter((p) => p.laneName === 'val_i16');
       rangeSrv.clearLogs();
-      await page.evaluate(async () => {
+      const literalGate = rangeSrv.armHoldGate((req) =>
+        valI16Pieces.some((p) => overlapsPiece(req, p))
+      );
+      const preLiteralPng = (await canvas.screenshot({ type: 'png' })).toString('base64');
+      await page.evaluate(() => {
         const plot = (window as any).__plot;
+        plot.setEncoding({
+          x: { field: 'val_i16', transform: 'literal' },
+          y: { field: 'val_f64', transform: 'literal' },
+        });
+        plot.fitView();
+      });
+      await literalGate.waitForHit();
+      await page.waitForTimeout(50);
+
+      // Mid-flight check: spatial points MUST stay visible at unchanged zoom (`0` blank flash, `0` deep-tile storm!)
+      const midLiteralState = await page.evaluate(() => {
+        const diag = (window as any).__diag;
+        return {
+          pending: diag.tileStore.hasPendingLanesState,
+          camZoom: diag.camera.zoom,
+        };
+      });
+      expect(midLiteralState.pending).toBe(true);
+      expect(midLiteralState.camZoom).toBeCloseTo(1.61, 2);
+      const midLiteralPng = (await canvas.screenshot({ type: 'png' })).toString('base64');
+      const midLiteralCmp = await compareCanvasPngs(page, preLiteralPng, midLiteralPng);
+      expect(midLiteralCmp.litPixelsB).toBeGreaterThan(200);
+      expect(midLiteralCmp.diffPixels).toBe(0);
+
+      literalGate.release();
+      const postLiteralState = await page.evaluate(async () => {
         const store = (window as any).__diag.tileStore;
-        plot.setViewOptions({ xField: 'val_i16', yField: 'val_f64' });
         const deadline = performance.now() + 10_000;
         while (performance.now() < deadline) {
           if (
@@ -733,7 +767,18 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
           }
           await new Promise((r) => setTimeout(r, 15));
         }
+        await new Promise((r) => requestAnimationFrame(() => r(null)));
+        return {
+          camZoom: (window as any).__diag.camera.zoom,
+          xField: store.currentConfig.x.field,
+          yField: store.currentConfig.y.field,
+        };
       });
+      expect(postLiteralState.xField).toBe('val_i16');
+      expect(postLiteralState.yField).toBe('val_f64');
+      // Deferred `fitView()` framed the wider literal data range (`val_i16` span >> 2)
+      expect(postLiteralState.camZoom).not.toBeCloseTo(1.61, 2);
+
       const axisAppendReqs = rangeSrv.getLogs('real_v02.arrowtiles');
       expect(axisAppendReqs.length).toBeGreaterThan(0);
       for (const req of axisAppendReqs) {
@@ -745,7 +790,9 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
         }
       }
       await page.evaluate(async () => {
-        (window as any).__plot.setViewOptions({ xField: null, yField: null });
+        const plot = (window as any).__plot;
+        plot.setEncoding({ x: null, y: null });
+        plot.fitView();
         await new Promise((r) => setTimeout(r, 40));
       });
 
@@ -806,11 +853,20 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
             const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
             const tm: any = diag.getTileManager();
             const deadline = performance.now() + 15_000;
-            // Step zoom pyramid loaded cleanly
+            // Wait until PMTilesClient finishes AND RenderLoop uploads slots into TileGpuStore
             while (performance.now() < deadline) {
-              if (tm.loadingTiles.size === 0 && tm.activeTiles.size > 0) break;
+              if (
+                tm.loadingTiles.size === 0 &&
+                tm.activeTiles.size > 0 &&
+                !tm.cacheChanged &&
+                !diag.tileStore.hasPendingLanesState &&
+                diag.tileStore.getActivePointsCount() > 0
+              ) {
+                break;
+              }
               await new Promise((r) => setTimeout(r, 15));
             }
+            await new Promise((r) => requestAnimationFrame(() => r(null)));
             await new Promise((r) => setTimeout(r, 400));
             const activeTiles = tm.activeTiles.size;
             (window as any).__smallPlot = plot;
@@ -1174,9 +1230,18 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
             const tm: any = diag.getTileManager();
             const deadline = performance.now() + 10_000;
             while (performance.now() < deadline) {
-              if (tm.loadingTiles.size === 0 && tm.activeTiles.size > 0) break;
+              if (
+                tm.loadingTiles.size === 0 &&
+                tm.activeTiles.size > 0 &&
+                !tm.cacheChanged &&
+                !diag.tileStore.hasPendingLanesState &&
+                diag.tileStore.getActivePointsCount() > 0
+              ) {
+                break;
+              }
               await new Promise((r) => setTimeout(r, 15));
             }
+            await new Promise((r) => requestAnimationFrame(() => r(null)));
             const pts = diag.tileStore.getActivePointsCount();
             plot.destroy();
             return { pts, schemaFields: plot.getMetadata()?.schemaFields ?? [] };
@@ -1204,9 +1269,18 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
             const tm: any = diag.getTileManager();
             const deadline = performance.now() + 10_000;
             while (performance.now() < deadline) {
-              if (tm.loadingTiles.size === 0 && tm.activeTiles.size > 0) break;
+              if (
+                tm.loadingTiles.size === 0 &&
+                tm.activeTiles.size > 0 &&
+                !tm.cacheChanged &&
+                !diag.tileStore.hasPendingLanesState &&
+                diag.tileStore.getActivePointsCount() > 0
+              ) {
+                break;
+              }
               await new Promise((r) => setTimeout(r, 15));
             }
+            await new Promise((r) => requestAnimationFrame(() => r(null)));
             const counts = await plot.getCategoryCounts('model');
             const pts = diag.tileStore.getActivePointsCount();
             plot.destroy();
@@ -1236,9 +1310,18 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
             const tm: any = diag.getTileManager();
             const deadline = performance.now() + 10_000;
             while (performance.now() < deadline) {
-              if (tm.loadingTiles.size === 0 && tm.activeTiles.size > 0) break;
+              if (
+                tm.loadingTiles.size === 0 &&
+                tm.activeTiles.size > 0 &&
+                !tm.cacheChanged &&
+                !diag.tileStore.hasPendingLanesState &&
+                diag.tileStore.getActivePointsCount() > 0
+              ) {
+                break;
+              }
               await new Promise((r) => setTimeout(r, 15));
             }
+            await new Promise((r) => requestAnimationFrame(() => r(null)));
             const pts = diag.tileStore.getActivePointsCount();
             const version = plot.getMetadata()?.version;
             plot.destroy();
@@ -1270,9 +1353,18 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
             const tm: any = diag.getTileManager();
             const deadline = performance.now() + 15_000;
             while (performance.now() < deadline) {
-              if (tm.loadingTiles.size === 0 && tm.activeTiles.size > 0) break;
+              if (
+                tm.loadingTiles.size === 0 &&
+                tm.activeTiles.size > 0 &&
+                !tm.cacheChanged &&
+                !diag.tileStore.hasPendingLanesState &&
+                diag.tileStore.getActivePointsCount() > 0
+              ) {
+                break;
+              }
               await new Promise((r) => setTimeout(r, 15));
             }
+            await new Promise((r) => requestAnimationFrame(() => r(null)));
             const pts = diag.tileStore.getActivePointsCount();
             const meta = plot.getMetadata();
             plot.destroy();

@@ -747,6 +747,16 @@ export class PMTilesClient {
 
     public dropEvictedTileColumn(tileKey: string, colName: string): void {
         this.tileCols.get(tileKey)?.delete(colName);
+        const tile = this.activeTiles.get(tileKey);
+        const pendingBuf = tile?.appendedColumns?.[colName];
+        if (tile && pendingBuf) {
+            this.recCols({ [colName]: pendingBuf });
+            delete tile.appendedColumns![colName];
+            if (Object.keys(tile.appendedColumns!).length === 0) {
+                delete tile.appendedColumns;
+                tile.needsColumnAppend = false;
+            }
+        }
     }
 
     public async queryCategoryCounts(
@@ -1163,16 +1173,13 @@ export class PMTilesClient {
         return run;
     }
 
-    private clearTileUserMasks(): void {
+    private clearMasks(ego: boolean): void {
         for (const tile of this.activeTiles.values()) {
-            delete tile.rowMaskSlices;
-            delete tile.rowMaskCatBitsets;
-        }
-    }
-
-    private clearTileEgoMasks(): void {
-        for (const tile of this.activeTiles.values()) {
-            delete tile.egoRowMaskSlices;
+            if (ego) delete tile.egoRowMaskSlices;
+            else {
+                delete tile.rowMaskSlices;
+                delete tile.rowMaskCatBitsets;
+            }
         }
     }
 
@@ -1198,7 +1205,7 @@ export class PMTilesClient {
         const myGen = ++this.uFiltGen;
         if (ids === null) {
             this.hasActiveRowIdFilter = false;
-            this.clearTileUserMasks();
+            this.clearMasks(false);
         }
         return this.enqFilt(() =>
             this.execRowIdFilter(false, ids, probeRowIds, myGen)
@@ -1242,18 +1249,15 @@ export class PMTilesClient {
         if (isStale()) return emptyRes();
 
         if (ids === null) {
-            if (isEgo) {
-                this.hasEgoFilt = false;
-                this.clearTileEgoMasks();
-            } else {
+            if (isEgo) this.hasEgoFilt = false;
+            else {
                 this.hasActiveRowIdFilter = false;
                 this.filtBytes = 0;
-                this.clearTileUserMasks();
             }
+            this.clearMasks(isEgo);
             const hasAny = await this.clrWFilt(action);
             if (isStale()) return emptyRes();
-            if (isEgo) this.clearTileEgoMasks();
-            else this.clearTileUserMasks();
+            this.clearMasks(isEgo);
             if (
                 !hasAny &&
                 !this.retainRowIds &&
@@ -1371,12 +1375,9 @@ export class PMTilesClient {
         const myGen = ++this.eFiltGen;
         if (egoIds === null) {
             this.hasEgoFilt = false;
-            this.clearTileEgoMasks();
+            this.clearMasks(true);
         }
-        return this.enqFilt(async () => {
-            const r = await this.execRowIdFilter(true, egoIds, null, myGen);
-            return { masks: r.masks, hasEffectiveMask: r.hasEffectiveMask };
-        });
+        return this.enqFilt(() => this.execRowIdFilter(true, egoIds, null, myGen));
     }
 
     /**
@@ -1414,22 +1415,22 @@ export class PMTilesClient {
         totalMatched: number;
         truncated: boolean;
     }> {
-        if (this.destroyed) {
-            return { rowIds: [], rowIdsBigInt: [], totalMatched: 0, truncated: false };
-        }
+        const emptySel = (truncated = false) => ({
+            rowIds: [] as number[],
+            rowIdsBigInt: [] as bigint[],
+            totalMatched: 0,
+            truncated,
+        });
+        if (this.destroyed) return emptySel();
         const cap =
             maxCount !== undefined && Number.isFinite(maxCount) && maxCount >= 0
                 ? Math.trunc(maxCount)
                 : Infinity;
-        if (cap === 0) {
-            return { rowIds: [], rowIdsBigInt: [], totalMatched: 0, truncated: true };
-        }
+        if (cap === 0) return emptySel(true);
 
         this.setRetainRowIds(true);
         await this.ensureIdx();
-        if (this.destroyed) {
-            return { rowIds: [], rowIdsBigInt: [], totalMatched: 0, truncated: false };
-        }
+        if (this.destroyed) return emptySel();
 
         const visibleKeys = Array.from(this.currentlyVisibleIds);
         const results = await Promise.all(
@@ -1450,21 +1451,13 @@ export class PMTilesClient {
                 };
             })
         );
-        if (this.destroyed || this.allWorkers.length === 0) {
-            return { rowIds: [], rowIdsBigInt: [], totalMatched: 0, truncated: false };
-        }
+        if (this.destroyed || this.allWorkers.length === 0) return emptySel();
         const xfers = results.map((r) => r.idsBuffer).filter((b) => b.byteLength > 0);
-        const merged = await this.sendRpc(
+        return this.sendRpc(
             { action: 'merge_selection_chunks', results, cap },
             xfers,
             this.allWorkers[0]
         );
-        return {
-            rowIds: merged.rowIds,
-            rowIdsBigInt: merged.rowIdsBigInt,
-            totalMatched: merged.totalMatched,
-            truncated: merged.truncated,
-        };
     }
 
     public setRootBounds(rootBounds: BoundingBox): void {
@@ -1788,33 +1781,6 @@ export class PMTilesClient {
         })();
     }
 
-    private decRowBufs(
-        workerCacheKey: string,
-        rawSlices: (ArrayBuffer | null)[],
-        rowIndex: number,
-        categories: Record<string, string[]>,
-        signal?: AbortSignal,
-        laneIndices?: ReadonlyArray<number>,
-        fallbackXY?: { xU16: number; yU16: number }
-    ): Promise<DecodedTileRow | null> {
-        if (this.destroyed) return Promise.resolve(null);
-        const { copies, transfers } = prepareSliceTransfers(rawSlices);
-        return this.sendRpc(
-            {
-                action: 'decode_row',
-                key: workerCacheKey,
-                buffers: copies,
-                laneIndices,
-                rowIndex,
-                categories,
-                fallbackXY,
-            },
-            transfers,
-            undefined,
-            signal
-        );
-    }
-
     public async decodeTileRow(
         z: number,
         x: number,
@@ -1894,14 +1860,20 @@ export class PMTilesClient {
             true
         );
         if (!rawSlices || rawSlices.every((s) => !s) || this.destroyed) return null;
-        return this.decRowBufs(
-            workerCacheKey,
-            rawSlices,
-            rowIndex,
-            categories,
-            signal,
-            laneIndices,
-            options?.fallbackXY
+        const { copies, transfers } = prepareSliceTransfers(rawSlices);
+        return this.sendRpc(
+            {
+                action: 'decode_row',
+                key: workerCacheKey,
+                buffers: copies,
+                laneIndices,
+                rowIndex,
+                categories,
+                fallbackXY: options?.fallbackXY,
+            },
+            transfers,
+            undefined,
+            signal
         );
     }
 
@@ -2018,29 +1990,16 @@ export class PMTilesClient {
         if (data.error) {
             console.error('Worker error:', data.error);
         }
-        if (!data.columns || !data.columns['xy_u16']) {
-            const resolver = this.resolvers.get(resolverKey);
-            if (resolver) {
-                this.resolvers.delete(resolverKey);
-                if (resolver.signal && resolver.onAbort) {
-                    resolver.signal.removeEventListener('abort', resolver.onAbort);
-                }
-                resolver.reject(new Error(data.error || 'No xBuffer/yBuffer'));
-            }
-            this.pumpW(worker);
-            return;
-        }
-
-        const numRows = data.numRows;
         const req = this.resolvers.get(resolverKey);
         if (req) {
             this.resolvers.delete(resolverKey);
             if (req.signal && req.onAbort) {
                 req.signal.removeEventListener('abort', req.onAbort);
             }
-            if (data.error) {
-                req.reject(new Error(data.error));
+            if (data.error || !data.columns?.xy_u16) {
+                req.reject(new Error(data.error || 'No xBuffer/yBuffer'));
             } else {
+                const numRows = data.numRows;
                 if (data.dictionaries && this.onDictionariesLoaded) {
                     this.onDictionariesLoaded(data.dictionaries);
                 }
@@ -2077,50 +2036,30 @@ export class PMTilesClient {
                 };
                 req.resolve(tileData);
 
-                const tWorkerEnd = performance.now();
+                const ft = this.fetchTelemetry;
                 const netMs = Math.max(0, req.tNetEnd - req.t0);
-                // Prefer pure synchronous worker decode time (`data.decodeMs`) to exclude main-thread queue & cold WASM compile
                 const workerMs =
                     typeof data.decodeMs === 'number' && Number.isFinite(data.decodeMs)
                         ? Math.max(0, data.decodeMs)
-                        : Math.max(0, tWorkerEnd - (req.tWorkerStart || req.tNetEnd));
-
-                const isSteadySample = Boolean(data.wasWarm) && req.wasDirectoryWarm;
-                if (!isSteadySample) {
-                    this.fetchTelemetry.coldBootMs = Math.max(
-                        this.fetchTelemetry.coldBootMs,
-                        netMs + workerMs
-                    );
+                        : Math.max(0, performance.now() - (req.tWorkerStart || req.tNetEnd));
+                const totalMs = netMs + workerMs;
+                if (data.wasWarm && req.wasDirectoryWarm) {
+                    if (ft.steadyTotals.push(totalMs) > 50) ft.steadyTotals.shift();
                 } else {
-                    this.fetchTelemetry.steadyTotals.push(netMs + workerMs);
-                    if (this.fetchTelemetry.steadyTotals.length > 50) {
-                        this.fetchTelemetry.steadyTotals.shift();
-                    }
+                    ft.coldBootMs = Math.max(ft.coldBootMs, totalMs);
                 }
-
-                this.fetchTelemetry.net.push(netMs);
-                this.fetchTelemetry.worker.push(workerMs);
-                if (this.fetchTelemetry.net.length > 50) {
-                    this.fetchTelemetry.net.shift();
-                    this.fetchTelemetry.worker.shift();
+                ft.net.push(netMs);
+                if (ft.worker.push(workerMs) > 50) {
+                    ft.net.shift();
+                    ft.worker.shift();
                 }
-
-                // Compute SLO P95 over steady-state samples once available (so cold WASM/directory boot never pins SLO red)
-                const sloSource =
-                    this.fetchTelemetry.steadyTotals.length > 0
-                        ? this.fetchTelemetry.steadyTotals
-                        : this.fetchTelemetry.net.map(
-                              (n, i) => n + (this.fetchTelemetry.worker[i] ?? 0)
-                          );
-                const sortedTotals = [...sloSource].sort((a, b) => a - b);
-                const p95Idx = Math.min(
-                    sortedTotals.length - 1,
-                    Math.floor(sortedTotals.length * 0.95)
-                );
-                this.fetchTelemetry.p95 = sortedTotals[p95Idx] ?? 0;
-                this.fetchTelemetry.isSloViolated =
-                    this.fetchTelemetry.steadyTotals.length > 0 &&
-                    this.fetchTelemetry.p95 > this.fetchTelemetry.sloBudgetMs;
+                const sloSrc =
+                    ft.steadyTotals.length > 0
+                        ? ft.steadyTotals
+                        : ft.net.map((n, i) => n + (ft.worker[i] ?? 0));
+                const sorted = [...sloSrc].sort((a, b) => a - b);
+                ft.p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? 0;
+                ft.isSloViolated = ft.steadyTotals.length > 0 && ft.p95 > ft.sloBudgetMs;
             }
         } else {
             // Request was aborted before worker responded — drop any cached row index on that worker
@@ -2504,7 +2443,8 @@ async function execPieceTier(
     cache: SharedPromiseCache,
     src: Source,
     items: PendingPieceReq[],
-    isTier0: boolean
+    isTier0: boolean,
+    initialAttempt: 0 | 1 = 0
 ): Promise<void> {
     const live = items.filter((it) => {
         if (c.destroyed || it.signal.aborted) {
@@ -2629,21 +2569,16 @@ async function execPieceTier(
             );
         });
 
-        void Promise.all(tasks).then(async () => {
-            if (sawEtag && retry.length > 0 && !c.destroyed) {
-                cache.invalidate(src);
-                c.fastFetch?.invalidateLeafCache();
-                try {
-                    await execPieceTier(c, cache, src, retry, isTier0);
-                } catch (e) {
-                    for (const t of retry) t.reject(e);
-                }
-            }
-        });
+        await Promise.all(tasks);
+        if (sawEtag && retry.length > 0 && !c.destroyed) {
+            cache.invalidate(src);
+            c.fastFetch?.invalidateLeafCache();
+            await execPieceTier(c, cache, src, retry, isTier0, 1);
+        }
     };
 
     try {
-        await runAttempt(0);
+        await runAttempt(initialAttempt);
     } catch (err) {
         for (const it of live) {
             it.reject(it.signal.aborted ? abortErr() : err);

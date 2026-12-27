@@ -798,6 +798,73 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             assert.equal(store.hasPendingLanesState, false);
             assert.equal(store.currentConfig.color.field, 'val_f32');
 
+            // 5. Abandoned stale columns present on `tile.columns` / `tile.appendedColumns` (neither active nor kept)
+            // are never uploaded/leaked into GPU VRAM in v0.2 lanes mode, and notify `onColumnEvictedFromSlot`!
+            evictedCols.length = 0;
+            const tile2: any = {
+                key: '1/0/0',
+                numRows: 4,
+                needsUpdate: true,
+                columns: {
+                    xy_u16: new Uint32Array([1, 2, 3, 4]).buffer,
+                    val_f32: new Float32Array([1, 2, 3, 4]).buffer,
+                    sort_val: new Float32Array([9, 9, 9, 9]).buffer, // stale unkept column!
+                },
+            };
+            store.updateVisibleTiles([tile, tile2]);
+            const slot2 = store.slots[store.tileKeyToSlot.get('1/0/0')!]!;
+            assert.equal(slot2.buffers.has('val_f32'), true);
+            assert.equal(
+                slot2.buffers.has('sort_val'),
+                false,
+                'stale unkept column on late-arriving tile must NOT allocate a GPUBuffer'
+            );
+            assert.deepEqual(evictedCols, [['1/0/0', 'sort_val']]);
+
+            // 6. During a 2-second non-spatial axis transition (`isTransitioning === true`), a slot missing
+            // `previousConfig.x.field` MUST report `visible = false` until the transition source column arrives!
+            store.updateVisibleTiles([tile]); // only tile 0/0/0 visible first
+            store.updateEncoding(
+                {
+                    ...store.currentConfig,
+                    x: { field: 'sort_val', transform: 'linear', domain: [0, 1], range: [-1, 1] },
+                },
+                false
+            );
+            tile.appendedColumns = { sort_val: new Float32Array([0.1, 0.2, 0.3, 0.4]).buffer };
+            tile.needsColumnAppend = true;
+            store.updateVisibleTiles([tile]);
+            assert.equal(store.currentConfig.x.field, 'sort_val');
+
+            // Start animated transition `sort_val -> val_f64` while only tile 0/0/0 is visible
+            store.updateEncoding(
+                {
+                    ...store.currentConfig,
+                    x: { field: 'val_f64', transform: 'linear', domain: [0, 10], range: [-1, 1] },
+                },
+                true
+            );
+            tile.appendedColumns = { val_f64: new Float32Array([5, 6, 7, 8]).buffer };
+            tile.needsColumnAppend = true;
+            store.updateVisibleTiles([tile]);
+            assert.equal(store.isTransitioning, true);
+            assert.equal(store.previousConfig.x.field, 'sort_val');
+
+            // Now pan so tile2 (`1/0/0`, which has `val_f64` appended, WITHOUT `sort_val`) enters visibleTiles:
+            tile2.appendedColumns = { val_f64: new Float32Array([5, 6, 7, 8]).buffer };
+            tile2.needsColumnAppend = true;
+            store.updateVisibleTiles([tile, tile2]);
+            assert.equal(slot.visible, true, 'tile 0/0/0 has both sort_val and val_f64 -> visible');
+            assert.equal(
+                slot2.visible,
+                false,
+                'tile 1/0/0 lacks transition source axis sort_val -> must stay hidden until appended'
+            );
+            tile2.appendedColumns = { sort_val: new Float32Array([0.1, 0.2, 0.3, 0.4]).buffer };
+            tile2.needsColumnAppend = true;
+            store.updateVisibleTiles([tile, tile2]);
+            assert.equal(slot2.visible, true, 'tile 1/0/0 becomes visible once sort_val arrives');
+
             store.dispose();
         } finally {
             if (prevUsage === undefined) delete (globalThis as any).GPUBufferUsage;

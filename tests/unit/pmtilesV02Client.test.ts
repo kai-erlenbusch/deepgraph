@@ -1188,4 +1188,207 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
             restoreWorker();
         }
     });
+
+    it('bounds persistent EtagMismatch on getBytes to 1 retry (2 attempts total), exercises true mid-flight coalesced AbortSignal ref-counting, and cleans evicted multi-column lane appends', async () => {
+        const restoreWorker = installInProcessCodecWorker();
+        try {
+            const v02Buf = fs.readFileSync(
+                path.resolve(__dirname, '..', 'fixtures', 'real_builder_v02.arrowtiles')
+            );
+            const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                const code = comp as number;
+                if (comp === Compression.None || code === 1) return ab;
+                if (comp === Compression.Gzip || code === 2) {
+                    return decompressSync(new Uint8Array(ab)).slice().buffer as ArrayBuffer;
+                }
+                const out = zlibAny.zstdDecompressSync(new Uint8Array(ab));
+                return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+            };
+            const hdrPm = new PMTiles(
+                {
+                    getKey: () => 'hdr_only',
+                    getBytes: async (o, l) => ({
+                        data: v02Buf.buffer.slice(
+                            v02Buf.byteOffset + o,
+                            v02Buf.byteOffset + o + l
+                        ) as ArrayBuffer,
+                    }),
+                },
+                new SharedPromiseCache(32, true, decomp),
+                decomp
+            );
+            const hdr = await hdrPm.getHeader();
+            const meta: any = await hdrPm.getMetadata();
+
+            // 1. Persistent EtagMismatch on tile data Range read MUST stop after 1 retry (2 attempts, never infinite recursion!)
+            let persistentEtagAttempts = 0;
+            const etagClient = new PMTilesClient(
+                {
+                    key: 'persistent_etag_test',
+                    getBytes: async (off, len, _signal, etag) => {
+                        if (etag && off >= hdr.tileDataOffset) {
+                            persistentEtagAttempts++;
+                            throw new EtagMismatch();
+                        }
+                        return {
+                            data: v02Buf.buffer.slice(
+                                v02Buf.byteOffset + off,
+                                v02Buf.byteOffset + Math.min(v02Buf.length, off + len)
+                            ) as ArrayBuffer,
+                            etag: `"etag-${persistentEtagAttempts}"`,
+                        };
+                    },
+                },
+                [],
+                { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+            );
+            await etagClient.getHeaderAndMetadata();
+            const insp = await etagClient.inspectMetadataInWorker(meta, meta.stats);
+            etagClient.configureV02Lanes({
+                lanes: insp.v02Catalog!.lanes,
+                columnToLane: insp.v02Catalog!.columnToLane,
+                placeLaneIndex: insp.v02Catalog!.placeLaneIndex,
+                rowIdLaneIndex: insp.v02Catalog!.rowIdLaneIndex,
+                groupsColumnToLane: insp.v02Catalog!.groupsColumnToLane,
+                archiveMaxZoom: hdr.maxZoom,
+                rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+            });
+            await assert.rejects(
+                etagClient.fetchSingleV02Piece(0, 0, 2, '0/0/0', 100, undefined, false, false)
+            );
+            assert.equal(
+                persistentEtagAttempts,
+                2,
+                'persistent EtagMismatch must execute initial attempt + exactly 1 retry (2 total)'
+            );
+            etagClient.destroy();
+
+            // 2. True mid-flight coalesced Range AbortSignal ref-counting:
+            // Pause inside getBytes AFTER coalescing pA + pB into 1 shared Range request!
+            let holdRelease: () => void = () => {};
+            let hitInFlightResolve: ((sig: AbortSignal | undefined) => void) | null = null;
+            const makeMidFlightPromise = () =>
+                new Promise<AbortSignal | undefined>((r) => {
+                    hitInFlightResolve = r;
+                });
+
+            let rangeCallCount = 0;
+            const midClient = new PMTilesClient(
+                {
+                    key: 'midflight_abort_test',
+                    getBytes: async (off, len, signal) => {
+                        if (off >= hdr.tileDataOffset) {
+                            rangeCallCount++;
+                            if (hitInFlightResolve) {
+                                const notify = hitInFlightResolve;
+                                hitInFlightResolve = null;
+                                await new Promise<void>((r) => {
+                                    holdRelease = r;
+                                    notify(signal);
+                                });
+                            }
+                            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+                        }
+                        return {
+                            data: v02Buf.buffer.slice(
+                                v02Buf.byteOffset + off,
+                                v02Buf.byteOffset + Math.min(v02Buf.length, off + len)
+                            ) as ArrayBuffer,
+                        };
+                    },
+                },
+                [],
+                { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+            );
+            await midClient.getHeaderAndMetadata();
+            midClient.configureV02Lanes({
+                lanes: insp.v02Catalog!.lanes,
+                columnToLane: insp.v02Catalog!.columnToLane,
+                placeLaneIndex: insp.v02Catalog!.placeLaneIndex,
+                rowIdLaneIndex: insp.v02Catalog!.rowIdLaneIndex,
+                groupsColumnToLane: insp.v02Catalog!.groupsColumnToLane,
+                archiveMaxZoom: hdr.maxZoom,
+                rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+            });
+
+            // 2a. Aborting 1 of 2 subscribers MID-FLIGHT keeps shared Range signal unaborted and resolves sibling!
+            let inFlightSigP = makeMidFlightPromise();
+            const sigA = new AbortController();
+            const sigB = new AbortController();
+            const pA = midClient.fetchSingleV02Piece(1, zxyToTileId(1, 0, 0), 3, '1/0/0', 100, sigA.signal, false, false);
+            const pB = midClient.fetchSingleV02Piece(1, zxyToTileId(1, 0, 1), 3, '1/0/1', 100, sigB.signal, false, false);
+            const sharedSig1 = await inFlightSigP;
+            assert.equal(rangeCallCount, 1, '1/0/0 and 1/0/1 in lane 3 must coalesce into 1 Range call');
+            assert.equal(sharedSig1?.aborted, false);
+            sigA.abort();
+            await new Promise((r) => setTimeout(r, 5));
+            assert.equal(
+                sharedSig1?.aborted,
+                false,
+                'aborting 1 of 2 coalesced subscribers mid-flight must NOT abort shared Range fetch'
+            );
+            holdRelease();
+            await assert.rejects(pA, /Abort/i);
+            const resB = await pB;
+            assert.ok(resB instanceof ArrayBuffer && resB.byteLength > 0);
+
+            // 2b. Aborting ALL subscribers MID-FLIGHT immediately aborts shared Range signal!
+            inFlightSigP = makeMidFlightPromise();
+            const sigC = new AbortController();
+            const sigD = new AbortController();
+            const pC = midClient.fetchSingleV02Piece(1, zxyToTileId(1, 0, 0), 4, '1/0/0', 100, sigC.signal, false, false);
+            const pD = midClient.fetchSingleV02Piece(1, zxyToTileId(1, 0, 1), 4, '1/0/1', 100, sigD.signal, false, false);
+            const sharedSig2 = await inFlightSigP;
+            sigC.abort();
+            sigD.abort();
+            await new Promise((r) => setTimeout(r, 5));
+            assert.equal(
+                sharedSig2?.aborted,
+                true,
+                'aborting all coalesced subscribers mid-flight MUST abort shared Range fetch'
+            );
+            holdRelease();
+            await assert.rejects(pC, /Abort/i);
+            await assert.rejects(pD, /Abort/i);
+
+            // 3. Multi-column lane + dropEvictedTileColumn cleans unuploaded appendedColumns cleanly
+            // Bundle `sort_val` and `sibling_alias` onto lane 2 (`pickCache` re-extracts with 0 network reads)
+            const multiLaneMap = { ...insp.v02Catalog!.columnToLane, sibling_alias: 2 };
+            midClient.configureV02Lanes({
+                lanes: insp.v02Catalog!.lanes,
+                columnToLane: multiLaneMap,
+                placeLaneIndex: insp.v02Catalog!.placeLaneIndex,
+                rowIdLaneIndex: insp.v02Catalog!.rowIdLaneIndex,
+                groupsColumnToLane: insp.v02Catalog!.groupsColumnToLane,
+                archiveMaxZoom: hdr.maxZoom,
+                rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+            });
+            midClient.setRequestedColumns(['xy_u16', 'sort_val']);
+            midClient.getVisibleTiles({ minX: -1, maxX: 1, minY: -1, maxY: 1 }, 0, false, true, true);
+            const dl = Date.now() + 3000;
+            while ((midClient as any).loadingTiles.size > 0 && Date.now() < dl) {
+                await new Promise((r) => setTimeout(r, 5));
+            }
+            const rootTile = (midClient as any).activeTiles.get('0/0/0');
+            assert.ok(rootTile);
+            midClient.releaseTileCpuBuffers(rootTile);
+            const callsBeforeSibling = rangeCallCount;
+            // Requesting `sibling_alias` (mapped to already-cached lane 2!) issues 0 network Range calls
+            midClient.setRequestedColumns(['xy_u16', 'sort_val', 'sibling_alias']);
+            while (midClient.hasInflightColumnAppends && Date.now() < dl) {
+                await new Promise((r) => setTimeout(r, 5));
+            }
+            assert.equal(rangeCallCount, callsBeforeSibling, 'multi-column lane must reuse pickCache with 0 Range reads');
+            assert.ok(rootTile.appendedColumns?.sibling_alias instanceof ArrayBuffer);
+            // Evicting unuploaded `sibling_alias` drops both `tileCols` entry AND dangling `appendedColumns`!
+            midClient.dropEvictedTileColumn('0/0/0', 'sibling_alias');
+            assert.equal((midClient as any).tileCols.get('0/0/0').has('sibling_alias'), false);
+            assert.equal(rootTile.appendedColumns, undefined);
+            assert.equal(rootTile.needsColumnAppend, false);
+
+            midClient.destroy();
+        } finally {
+            restoreWorker();
+        }
+    });
 });

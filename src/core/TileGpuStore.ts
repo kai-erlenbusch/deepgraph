@@ -170,31 +170,18 @@ export function resolveBackgroundRgb(
         : [17.0 / 255.0, 17.0 / 255.0, 17.0 / 255.0];
 }
 
+const pair2 = (p: readonly [number, number]): [number, number] => [Number(p[0]), Number(p[1])];
+
 export function cloneZoomReveal(zr: ZoomRevealSpec | null | undefined): ZoomRevealSpec | null {
     if (!zr) return null;
-    if (Array.isArray(zr)) {
-        return [Number(zr[0]), Number(zr[1])];
-    }
+    if (Array.isArray(zr)) return pair2(zr);
     return {
-        thresholds: [Number(zr.thresholds[0]), Number(zr.thresholds[1])],
-        ...(zr.logZoomStops
-            ? {
-                  logZoomStops:
-                      zr.logZoomStops.length === 3
-                          ? [
-                                Number(zr.logZoomStops[0]),
-                                Number(zr.logZoomStops[1]),
-                                Number(zr.logZoomStops[2]),
-                            ]
-                          : [Number(zr.logZoomStops[0]), Number(zr.logZoomStops[1])],
-              }
-            : {}),
+        thresholds: pair2(zr.thresholds),
+        ...(zr.logZoomStops ? { logZoomStops: zr.logZoomStops.map(Number) as [number, number] | [number, number, number] } : {}),
         ...(zr.midProgress !== undefined ? { midProgress: Number(zr.midProgress) } : {}),
         ...(zr.feather !== undefined ? { feather: Number(zr.feather) } : {}),
     };
 }
-
-const pair2 = (p: readonly [number, number]): [number, number] => [Number(p[0]), Number(p[1])];
 
 export function cloneOpticalTone(
     ot: OpticalToneMapping | null | undefined
@@ -638,33 +625,14 @@ export class TileGpuStore {
 
     public getActiveColumns(config: InternalEncodingConfig = this.currentConfig): string[] {
         const cols = new Set<string>(['xy_u16']);
-        const addIfColumn = (f: string | undefined) => {
-            if (this.isRealCol(f)) {
-                cols.add(f);
-            }
-        };
-
-        addIfColumn(config.x.field);
-        addIfColumn(config.y.field);
-        addIfColumn(config.color.field);
-        addIfColumn(config.size.field);
-        addIfColumn(this.filterExtraField1);
-        addIfColumn(this.filterExtraField2);
-
-        if (this.isTransitioning) {
-            addIfColumn(this.previousConfig.x.field);
-            addIfColumn(this.previousConfig.y.field);
-        }
-        if (this.queuedAxes) {
-            addIfColumn(this.queuedAxes.x.field);
-            addIfColumn(this.queuedAxes.y.field);
+        for (const c of this.collectRequiredCols(config, this.filterExtraField1, this.filterExtraField2)) {
+            cols.add(c);
         }
         if (!this.isLanesMode) {
-            for (let i = 0; i < this.keepColumns.length; i++) {
-                addIfColumn(this.keepColumns[i]);
+            for (const c of this.keepColumns) {
+                if (this.isRealCol(c)) cols.add(c);
             }
         }
-
         return Array.from(cols);
     }
 
@@ -682,15 +650,22 @@ export class TileGpuStore {
         extra2: string
     ): string[] {
         const out = new Set<string>();
-        for (const f of [
-            cfg.x.field,
-            cfg.y.field,
-            cfg.color.field,
-            cfg.size.field,
-            extra1,
-            extra2,
-        ]) {
+        const add = (f: string | undefined) => {
             if (this.isRealCol(f)) out.add(f);
+        };
+        add(cfg.x.field);
+        add(cfg.y.field);
+        add(cfg.color.field);
+        add(cfg.size.field);
+        add(extra1);
+        add(extra2);
+        if (this.isTransitioning) {
+            add(this.previousConfig.x.field);
+            add(this.previousConfig.y.field);
+        }
+        if (this.queuedAxes) {
+            add(this.queuedAxes.x.field);
+            add(this.queuedAxes.y.field);
         }
         return Array.from(out);
     }
@@ -983,15 +958,22 @@ export class TileGpuStore {
 
     private isSlotReadyForCurrentAxes(slot: GpuTileSlot): boolean {
         if (slot.activeRows <= 0 || !slot.buffers.has('xy_u16')) return false;
-        const xf = this.currentConfig.x.field;
-        const yf = this.currentConfig.y.field;
-        if (this.isRealCol(xf) && !slot.buffers.has(xf)) return false;
-        if (this.isRealCol(yf) && !slot.buffers.has(yf)) return false;
-        if (this.isLanesMode) {
-            const cf = this.currentConfig.color.field;
-            const sf = this.currentConfig.size.field;
-            if (this.isRealCol(cf) && !slot.buffers.has(cf)) return false;
-            if (this.isRealCol(sf) && !slot.buffers.has(sf)) return false;
+        const hasCol = (f: string | undefined): boolean =>
+            !this.isRealCol(f) || slot.buffers.has(f);
+        if (!hasCol(this.currentConfig.x.field) || !hasCol(this.currentConfig.y.field)) {
+            return false;
+        }
+        if (
+            this.isTransitioning &&
+            (!hasCol(this.previousConfig.x.field) || !hasCol(this.previousConfig.y.field))
+        ) {
+            return false;
+        }
+        if (
+            this.isLanesMode &&
+            (!hasCol(this.currentConfig.color.field) || !hasCol(this.currentConfig.size.field))
+        ) {
+            return false;
         }
         if (this.filterExtraField1 && !slot.buffers.has(this.filterExtraField1)) return false;
         if (this.filterExtraField2 && !slot.buffers.has(this.filterExtraField2)) return false;
@@ -1214,6 +1196,13 @@ export class TileGpuStore {
 
         let uploadedThisFrame = 0;
         const activeCols = this.getRequestedColumns();
+        const laneRetainSet = this.isLanesMode ? new Set<string>(activeCols) : null;
+        if (laneRetainSet) {
+            laneRetainSet.add('xy_u16');
+            for (const c of this.keepColumns) {
+                if (this.isRealCol(c)) laneRetainSet.add(c);
+            }
+        }
 
         for (const tile of visibleTiles) {
             let slotIdx = this.tileKeyToSlot.get(tile.key);
@@ -1234,22 +1223,15 @@ export class TileGpuStore {
             if (slotIdx === undefined) {
                 slotIdx = this.findFreeSlot();
                 if (slotIdx === -1) continue;
-
-                const [zStr, txStr, tyStr] = tile.key.split('/');
-                const z = parseInt(zStr, 10);
-                const scale = Math.pow(0.5, z); // Exact IEEE-754 Float64 power-of-two!
-                const tileOffsetX = parseInt(txStr, 10) * scale;
-                const tileOffsetY = parseInt(tyStr, 10) * scale;
-
-                const newSlot: GpuTileSlot = {
+                this.slots[slotIdx] = {
                     key: tile.key,
-                    totalRows: tile.numRows,
+                    totalRows: 0,
                     activeRows: 0,
                     visible: false,
-                    tileOffsetX,
-                    tileOffsetY,
-                    tileScale: scale,
-                    spawnTime: performance.now() * 0.001,
+                    tileOffsetX: 0,
+                    tileOffsetY: 0,
+                    tileScale: 1,
+                    spawnTime: 0,
                     buffers: new Map(),
                     sCnt: 0,
                     sRev: 0,
@@ -1257,17 +1239,29 @@ export class TileGpuStore {
                     sXY: null,
                     sCols: new Map(),
                 };
-                this.ensureSlotSampleIndices(newSlot, tile.numRows);
-                this.slots[slotIdx] = newSlot;
                 this.tileKeyToSlot.set(tile.key, slotIdx);
                 tile.needsUpdate = true;
             }
 
             const slot = this.slots[slotIdx]!;
+            const uploadColMap = (
+                map: Record<string, ArrayBuffer> | undefined,
+                rows: number,
+                skipExisting: boolean
+            ) => {
+                if (!map) return;
+                for (const [col, cpuBuf] of Object.entries(map)) {
+                    if (!cpuBuf || (skipExisting && slot.buffers.has(col))) continue;
+                    if (laneRetainSet && !laneRetainSet.has(col)) {
+                        if (!slot.buffers.has(col)) this.onColumnEvictedFromSlot?.(tile.key, col);
+                        continue;
+                    }
+                    this.uploadColumnBuffer(slot, col, cpuBuf, rows);
+                }
+            };
             if (tile.needsUpdate) {
                 const [zStr, txStr, tyStr] = tile.key.split('/');
-                const z = parseInt(zStr, 10);
-                const scale = Math.pow(0.5, z);
+                const scale = Math.pow(0.5, parseInt(zStr, 10));
                 slot.tileOffsetX = parseInt(txStr, 10) * scale;
                 slot.tileOffsetY = parseInt(tyStr, 10) * scale;
                 slot.tileScale = scale;
@@ -1278,24 +1272,10 @@ export class TileGpuStore {
 
                 for (const col of activeCols) {
                     const cpuBuf = tile.columns?.[col];
-                    if (cpuBuf) {
-                        this.uploadColumnBuffer(slot, col, cpuBuf, tile.numRows);
-                    }
+                    if (cpuBuf) this.uploadColumnBuffer(slot, col, cpuBuf, tile.numRows);
                 }
-                // Also upload any extra decoded columns present on `tile.columns` before releasing CPU RAM
-                if (tile.columns) {
-                    for (const [col, cpuBuf] of Object.entries(tile.columns)) {
-                        if (!slot.buffers.has(col) && cpuBuf) {
-                            this.uploadColumnBuffer(slot, col, cpuBuf, tile.numRows);
-                        }
-                    }
-                }
-
-                if (tile.appendedColumns) {
-                    for (const [col, cpuBuf] of Object.entries(tile.appendedColumns)) {
-                        if (cpuBuf) this.uploadColumnBuffer(slot, col, cpuBuf, tile.numRows);
-                    }
-                }
+                uploadColMap(tile.columns, tile.numRows, true);
+                uploadColMap(tile.appendedColumns, tile.numRows, false);
 
                 if (this.onSlotMaskUploaded) {
                     if (isNewSlot) {
@@ -1326,13 +1306,7 @@ export class TileGpuStore {
                 uploadedThisFrame++;
             } else if (tile.needsColumnAppend) {
                 // Blink-free incremental column append: preserve slot.spawnTime and slot.samplePackedXY!
-                if (tile.appendedColumns) {
-                    for (const [col, cpuBuf] of Object.entries(tile.appendedColumns)) {
-                        if (cpuBuf) {
-                            this.uploadColumnBuffer(slot, col, cpuBuf, slot.totalRows);
-                        }
-                    }
-                }
+                uploadColMap(tile.appendedColumns, slot.totalRows, false);
                 tile.needsColumnAppend = false;
                 if (this.onReleaseCpuTileBuffers) {
                     this.onReleaseCpuTileBuffers(tile);
@@ -1344,6 +1318,10 @@ export class TileGpuStore {
             }
 
             slot.visible = this.isSlotReadyForCurrentAxes(slot);
+        }
+
+        if (uploadedThisFrame > 0 && this.isLanesMode && !this.pendingLanes) {
+            this.pruneUnusedColumnBuffers();
         }
 
         if (this.pendingLanes) {
@@ -1589,21 +1567,31 @@ function solveDiscScale(
         return st.currentDiscScaleFactor;
     }
 
+    const projAxis = (
+        ax: InternalAxisConfig,
+        col: Float32Array | undefined,
+        k: number,
+        rtc: { base: number; step: number },
+        isY: boolean,
+        subX: number,
+        subY: number
+    ): number => {
+        const sp = ax.field === 'x_u16' || ax.field === 'y_u16';
+        if (sp) {
+            const swap = ax.field === (isY ? 'x_u16' : 'y_u16');
+            return rtc.base + (swap ? (isY ? subX : subY) : isY ? subY : subX) * rtc.step;
+        }
+        const v = col![k];
+        return Number.isNaN(v)
+            ? Number.NaN
+            : projectSampleNonSpatialRtc(v, ax.domain[0], ax.domain[1], rtc.base, rtc.step, ax.transform === 'literal');
+    };
     const isXSpatial = xAxis.field === 'x_u16' || xAxis.field === 'y_u16';
     const isYSpatial = yAxis.field === 'y_u16' || yAxis.field === 'x_u16';
-    const isXLiteral = !isXSpatial && xAxis.transform === 'literal';
-    const isYLiteral = !isYSpatial && yAxis.transform === 'literal';
-    const xIsY16 = xAxis.field === 'y_u16';
-    const yIsX16 = yAxis.field === 'x_u16';
-
     const isTransitioning = st.isTransitioning;
     const transitionT = st.transitionT;
     const prevIsXSpatial = prevCfg.x.field === 'x_u16' || prevCfg.x.field === 'y_u16';
     const prevIsYSpatial = prevCfg.y.field === 'y_u16' || prevCfg.y.field === 'x_u16';
-    const prevIsXLiteral = !prevIsXSpatial && prevCfg.x.transform === 'literal';
-    const prevIsYLiteral = !prevIsYSpatial && prevCfg.y.transform === 'literal';
-    const prevXIsY16 = prevCfg.x.field === 'y_u16';
-    const prevYIsX16 = prevCfg.y.field === 'x_u16';
 
     const colorSrc = colorField === 'x_u16' ? 1 : colorField === 'y_u16' ? 2 : 0;
     const sizeSrc = sizeField === 'x_u16' ? 1 : sizeField === 'y_u16' ? 2 : 0;
@@ -1778,23 +1766,9 @@ function solveDiscScale(
             const globalX = slot.tileOffsetX + subX * slot.tileScale;
             const globalY = slot.tileOffsetY + subY * slot.tileScale;
 
-            let relWorldX: number;
-            if (isXSpatial) {
-                relWorldX = rtcX.base + (xIsY16 ? subY : subX) * rtcX.step;
-            } else {
-                const xv = xCol![k];
-                if (Number.isNaN(xv)) continue;
-                relWorldX = projectSampleNonSpatialRtc(xv, xAxis.domain[0], xAxis.domain[1], rtcX.base, rtcX.step, isXLiteral);
-            }
-
-            let fromTopY: number;
-            if (isYSpatial) {
-                fromTopY = rtcY.base + (yIsX16 ? subX : subY) * rtcY.step;
-            } else {
-                const yv = yCol![k];
-                if (Number.isNaN(yv)) continue;
-                fromTopY = projectSampleNonSpatialRtc(yv, yAxis.domain[0], yAxis.domain[1], rtcY.base, rtcY.step, isYLiteral);
-            }
+            let relWorldX = projAxis(xAxis, xCol, k, rtcX, false, subX, subY);
+            let fromTopY = projAxis(yAxis, yCol, k, rtcY, true, subX, subY);
+            if (Number.isNaN(relWorldX) || Number.isNaN(fromTopY)) continue;
 
             if (cullUserRejected && filter) {
                 if (
@@ -1852,22 +1826,9 @@ function solveDiscScale(
             }
 
             if (isTransitioning && prevRtcX && prevRtcY) {
-                let prevRelX: number;
-                if (prevIsXSpatial) {
-                    prevRelX = prevRtcX.base + (prevXIsY16 ? subY : subX) * prevRtcX.step;
-                } else {
-                    const pxv = prevXCol![k];
-                    if (Number.isNaN(pxv)) continue;
-                    prevRelX = projectSampleNonSpatialRtc(pxv, prevCfg.x.domain[0], prevCfg.x.domain[1], prevRtcX.base, prevRtcX.step, prevIsXLiteral);
-                }
-                let prevFromTopY: number;
-                if (prevIsYSpatial) {
-                    prevFromTopY = prevRtcY.base + (prevYIsX16 ? subX : subY) * prevRtcY.step;
-                } else {
-                    const pyv = prevYCol![k];
-                    if (Number.isNaN(pyv)) continue;
-                    prevFromTopY = projectSampleNonSpatialRtc(pyv, prevCfg.y.domain[0], prevCfg.y.domain[1], prevRtcY.base, prevRtcY.step, prevIsYLiteral);
-                }
+                const prevRelX = projAxis(prevCfg.x, prevXCol, k, prevRtcX, false, subX, subY);
+                const prevFromTopY = projAxis(prevCfg.y, prevYCol, k, prevRtcY, true, subX, subY);
+                if (Number.isNaN(prevRelX) || Number.isNaN(prevFromTopY)) continue;
                 relWorldX = prevRelX + (relWorldX - prevRelX) * transitionT;
                 fromTopY = prevFromTopY + (fromTopY - prevFromTopY) * transitionT;
             }

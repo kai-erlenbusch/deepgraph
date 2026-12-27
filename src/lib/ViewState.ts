@@ -301,31 +301,24 @@ export class ViewState {
         };
 
         if (encoding.color !== undefined) {
-            if (encoding.color === null) {
+            const c = encoding.color;
+            if (c === null) {
                 this.colorField = '';
-            } else if (typeof encoding.color === 'string') {
-                this.colorField = encoding.color;
-                const b = statBounds(this.colorField);
-                if (b) [this.colorMin, this.colorMax] = b;
             } else {
-                const fieldChanged = encoding.color.field !== this.colorField;
-                this.colorField = encoding.color.field;
-                if (encoding.color.scale !== undefined) {
-                    this.colorScale = Array.isArray(encoding.color.scale)
-                        ? [...encoding.color.scale]
-                        : encoding.color.scale;
+                const obj = typeof c === 'string' ? null : c;
+                const nextF = typeof c === 'string' ? c : c.field;
+                const chg = nextF !== this.colorField;
+                this.colorField = nextF;
+                if (obj?.scale !== undefined) {
+                    this.colorScale = Array.isArray(obj.scale) ? [...obj.scale] : obj.scale;
                 }
-                if (encoding.color.invert !== undefined) {
-                    this.invertScale = encoding.color.invert;
-                }
-                if (encoding.color.domain) {
-                    [this.colorMin, this.colorMax] = encoding.color.domain;
-                } else if (fieldChanged) {
-                    const b = statBounds(this.colorField);
+                if (obj?.invert !== undefined) this.invertScale = obj.invert;
+                if (obj?.domain) [this.colorMin, this.colorMax] = obj.domain;
+                else if (!obj || chg) {
+                    const b = statBounds(nextF);
                     if (b) [this.colorMin, this.colorMax] = b;
                 }
             }
-
             if (
                 encoding.aggregation === undefined &&
                 categories?.[this.colorField] &&
@@ -336,30 +329,24 @@ export class ViewState {
         }
 
         if (encoding.size !== undefined) {
-            if (encoding.size === null) {
+            const s = encoding.size;
+            if (s === null) {
                 this.sizeField = '';
                 this.sizeZoomReveal = null;
-            } else if (typeof encoding.size === 'string') {
-                const fieldChanged = encoding.size !== this.sizeField;
-                this.sizeField = encoding.size;
-                if (fieldChanged) this.sizeZoomReveal = null;
-                const b = statBounds(this.sizeField);
-                if (b) [this.sizeMin, this.sizeMax] = b;
             } else {
-                const fieldChanged = encoding.size.field !== this.sizeField;
-                this.sizeField = encoding.size.field;
-                if (encoding.size.domain) {
-                    [this.sizeMin, this.sizeMax] = encoding.size.domain;
-                } else if (fieldChanged) {
-                    const b = statBounds(this.sizeField);
+                const obj = typeof s === 'string' ? null : s;
+                const nextF = typeof s === 'string' ? s : s.field;
+                const chg = nextF !== this.sizeField;
+                this.sizeField = nextF;
+                if (obj?.domain) [this.sizeMin, this.sizeMax] = obj.domain;
+                else if (!obj || chg) {
+                    const b = statBounds(nextF);
                     if (b) [this.sizeMin, this.sizeMax] = b;
                 }
-                if (encoding.size.range) {
-                    this.sizeRange = [encoding.size.range[0], encoding.size.range[1]];
-                }
-                if (encoding.size.zoomReveal !== undefined) {
-                    this.sizeZoomReveal = cloneZoomReveal(encoding.size.zoomReveal);
-                } else if (fieldChanged) {
+                if (obj?.range) this.sizeRange = [obj.range[0], obj.range[1]];
+                if (obj?.zoomReveal !== undefined) {
+                    this.sizeZoomReveal = cloneZoomReveal(obj.zoomReveal);
+                } else if (chg) {
                     this.sizeZoomReveal = null;
                 }
             }
