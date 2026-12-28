@@ -42,22 +42,30 @@ import {
 import {
     compileSlotBitmaskSlices,
     compileTileCategoryBitsets,
+    computeAreaResidualCells,
     decodeRowFromTables,
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
     FLECHETTE_IPC_OPTIONS,
     getPackedByteWidth,
+    listMode2AreaMatches,
+    matchMode2AreaGrid,
     MAX_ZSTD_UNCOMPRESSED_BYTES,
+    parseAreaGridAndSumTables,
     parseArrowSchemaFields,
     parseLaneTablesFromPayloads,
     parseTileTablesFromPayloads,
+    projectRowToAreaCell64,
     safeZstdDecompress,
+    selectDisjointAreaRegions,
     unpackTableInPlace,
     validateArchiveHeaderMetadata,
     validateV02LaneCatalog,
     validateZstdFrameHeader,
+    type DecodedAreaGrid,
     type LanePackingMode,
     type WorkerLaneConfig,
+    type WorkerTileAreaRows,
 } from '../../src/workerCodec.ts';
 import { isGaiaSourceHint } from '../../apps/gaia/gaiaPreset.ts';
 
@@ -1167,6 +1175,467 @@ describe('workerCodec — Flechette IPC, 1D RTO & Zstd Bomb Guard', () => {
                 }
             }
             assert.equal(totalRows, 3009);
+        }
+    });
+});
+
+describe('Step 2A — SPEC.md §7.5 Mode 2 area grid matching, 64-bit cell projection, mixed quadrants & real Gaia subtraction', () => {
+    it('matches Mode 2 area grids declaratively (!grid.split && sum.column === field && !sum.weight) with 0 domain hardcoding', () => {
+        const areaMeta = {
+            cells: 32,
+            grids: [
+                {
+                    lane: 9,
+                    sums: [
+                        { name: 'val_a', column: 'metric_alpha', lane: 10 },
+                        {
+                            name: 'weighted_alpha',
+                            column: 'metric_alpha',
+                            weight: { column: 'w_col' },
+                            lane: 11,
+                        },
+                    ],
+                },
+                {
+                    lane: 12,
+                    split: { column: 'mag_col', step: 2 },
+                    sums: [
+                        { name: 'split_unweighted', column: 'split_only_col', lane: 13 },
+                        {
+                            name: 'flux',
+                            weight: { column: 'mag_col', pow10: -0.4 },
+                            lane: 14,
+                        },
+                    ],
+                },
+            ],
+        };
+
+        const all = listMode2AreaMatches(areaMeta);
+        assert.deepEqual(Object.keys(all), ['metric_alpha']);
+        assert.deepEqual(matchMode2AreaGrid(areaMeta, 'metric_alpha'), {
+            cells: 32,
+            gridLane: 9,
+            sumLane: 10,
+            column: 'metric_alpha',
+        });
+        // Split grids, weighted sums, and unsummarized columns must NOT match Mode 2
+        assert.equal(matchMode2AreaGrid(areaMeta, 'split_only_col'), null);
+        assert.equal(matchMode2AreaGrid(areaMeta, 'unsummarized_col'), null);
+        assert.equal(matchMode2AreaGrid(areaMeta, ''), null);
+        assert.equal(matchMode2AreaGrid(null, 'metric_alpha'), null);
+    });
+
+    it('matches exact BigInt SPEC.md §7.5.3 cell projection across all 65,536 u16 values at extreme e = 28 (a=20, C=256, z=0) and e < 0', () => {
+        const cells = 256; // q = 8
+        const areaZ = 20;
+        const z = 0;
+        const e = 28n;
+        const twoPowE = 1n << e;
+        const maxInside = twoPowE - 1n;
+
+        for (let u = 0; u <= 65535; u++) {
+            const insideBig = (BigInt(u) * twoPowE) / 65535n;
+            const clampedBig = insideBig > maxInside ? maxInside : insideBig;
+            const expectedAx = Number(clampedBig >> 8n);
+            const expectedCx = Number(clampedBig & 255n);
+
+            const proj = projectRowToAreaCell64(z, 0, 0, u, 65535 - u, areaZ, cells);
+            assert.equal(proj.ax, expectedAx, `ax mismatch at u=${u}`);
+            assert.equal(proj.cx, expectedCx, `cx mismatch at u=${u}`);
+        }
+
+        // Edge clamp at u = 65535 must stay inside tile tx (never spill into tx + 1!)
+        const edge = projectRowToAreaCell64(2, 3, 1, 65535, 65535, 5, 32);
+        // tx=3 at z=2 covers ax in [24..31] at areaZ=5
+        assert.equal(edge.ax, 31);
+        assert.equal(edge.cx, 31);
+        assert.equal(edge.ay, 15);
+        assert.equal(edge.cy, 31);
+
+        // Finer loaded descendant (e < 0: areaZ = 1, C = 4 -> q = 2, z = 5 -> e = 1 + 2 - 5 = -2)
+        const finer = projectRowToAreaCell64(5, 19, 27, 65535, 0, 1, 4);
+        // gx = floor(19 / 4) = 4 -> ax = 1, cx = 0; gy = floor(27 / 4) = 6 -> ay = 1, cy = 2
+        assert.equal(finer.ax, 1);
+        assert.equal(finer.cx, 0);
+        assert.equal(finer.ay, 1);
+        assert.equal(finer.cy, 2);
+        assert.equal(finer.cell, 2 * 4 + 0);
+    });
+
+    it('handles mixed child quadrants (ready child grid + rendered leaf child + unloaded leaf fallback + in-flight child hold) without overlap or holes', () => {
+        // Parent 0/0/0 has a ready area grid.
+        // Its 4 children at z = 1:
+        // - 1/0/0 (top-left): has its own ready area grid -> covered by 1/0/0!
+        // - 1/1/0 (top-right): absent area grid (sparse leaf) AND 1/1/0 points ARE rendered -> nothing hidden!
+        // - 1/0/1 (bottom-left): absent area grid (sparse leaf) AND 1/0/1 points are NOT rendered yet -> fallback to 0/0/0 bottom-left!
+        // - 1/1/1 (bottom-right): area grid still in flight (neither ready nor absent) -> fallback to 0/0/0 bottom-right + requested in neededTiles!
+        const plan = selectDisjointAreaRegions({
+            normBounds: { minU: 0, maxU: 1, minV: 0, maxV: 1 },
+            targetAreaZ: 1,
+            archiveMaxZoom: 4,
+            readyAreaKeys: new Set(['0/0/0', '1/0/0']),
+            absentAreaKeys: new Set(['1/1/0', '1/0/1']),
+            renderedPointKeys: new Set(['0/0/0', '1/1/0']),
+            knownEmptyPointKeys: new Set(),
+        });
+
+        // Bottom two quadrants (1/0/1 + 1/1/1) merge into 0/0/0 [0..1] x [0.5..1], plus 1/0/0 [0..1] x [0..1] (= norm [0..0.5] x [0..0.5]),
+        // while top-right 1/1/0 ([0.5..1] x [0..0.5]) emits NO region at all!
+        assert.equal(plan.regions.length, 2);
+        const parentFallback = plan.regions.find((r) => r.key === '0/0/0');
+        const childGrid = plan.regions.find((r) => r.key === '1/0/0');
+        assert.ok(parentFallback);
+        assert.ok(childGrid);
+        assert.deepEqual(
+            [parentFallback.normX0, parentFallback.normX1, parentFallback.normY0, parentFallback.normY1],
+            [0, 1, 0.5, 1]
+        );
+        assert.deepEqual(
+            [childGrid.normX0, childGrid.normX1, childGrid.normY0, childGrid.normY1],
+            [0, 0.5, 0, 0.5]
+        );
+        // Only 1/1/1 should be requested (`1/1/0` and `1/0/1` are already known absent)
+        assert.deepEqual(
+            plan.neededTiles.map((t) => t.key),
+            ['1/1/1']
+        );
+    });
+
+    it('preserves negative residual sums when n_rem > 0, clamps Float32 rounding leftovers to 0 when n_rem <= 0, and preserves 1D-RTO high-offset precision', () => {
+        const C = 4;
+        const n = new Uint32Array(16);
+        const sum = new Float64Array(16);
+        // Cell 0: 3 rows with negative values (-30, -20, -10 -> sum = -60); 1 row (-30) loaded -> n_rem = 2, remSum = -30 (mean = -15)
+        n[0] = 3;
+        sum[0] = -60.0;
+        // Cell 1: 2 rows fully loaded, plus +0.0625 Float32 leftover -> n_rem = 0 -> must clamp BOTH count and sum to 0!
+        n[1] = 2;
+        sum[1] = 200.0625;
+        // Cell 2: High-offset narrow-span 1D RTO (colOrigin = 1_700_000_000, values 1_700_000_001.25 and 1_700_000_003.75)
+        const origin = 1_700_000_000.0;
+        n[2] = 2;
+        sum[2] = (origin + 1.25) + (origin + 3.75);
+
+        const decodedGrids = new Map<string, DecodedAreaGrid>([
+            ['0/0/0', { cells: C, n, sum, byteLength: n.byteLength + sum.byteLength }],
+        ]);
+
+        // Loaded tile 0/0/0 has:
+        // - row 0 in cell 0: val = -30.0
+        // - row 1 in cell 0: val = NaN (must be excluded from BOTH n and sum!)
+        // - row 2 & 3 in cell 1 (`cx=1, cy=0 -> u = 20000, v = 1000`): vals = 100, 100
+        // - row 4 in cell 2 (`cx=2, cy=0 -> u = 40000, v = 1000`): val = origin + 1.25
+        const xyU32 = new Uint32Array([
+            1000 | (1000 << 16),
+            1000 | (1000 << 16),
+            20000 | (1000 << 16),
+            20000 | (1000 << 16),
+            40000 | (1000 << 16),
+        ]);
+        const valsNeg = new Float64Array([-30.0, Number.NaN, 100.0, 100.0, 0.0]);
+        const tileRowsNeg = new Map<string, WorkerTileAreaRows>([
+            [
+                '0/0/0',
+                {
+                    z: 0,
+                    tx: 0,
+                    ty: 0,
+                    numRows: 4, // first 4 rows for negative test
+                    xyU32,
+                    cols: new Map([['rv', valsNeg]]),
+                },
+            ],
+        ]);
+
+        const outNeg = computeAreaResidualCells({
+            cells: C,
+            colName: 'rv',
+            colOrigin: 0,
+            distinctAreaTiles: [{ z: 0, tx: 0, ty: 0, key: '0/0/0' }],
+            decodedGrids,
+            renderedTileKeys: ['0/0/0'],
+            tileRowsMap: tileRowsNeg,
+        });
+        assert.equal(outNeg[0], 2); // NaN row was NOT subtracted!
+        assert.equal(outNeg[1], -30.0); // Negative residual sum preserved!
+        assert.equal(outNeg[2], 0); // Cell 1 n_rem == 0
+        assert.equal(outNeg[3], 0); // Cell 1 Float32 leftover clamped to exact 0!
+
+        // Now test high-offset narrow-span 1D RTO on cell 2
+        const valsRto = new Float64Array([Number.NaN, Number.NaN, Number.NaN, Number.NaN, origin + 1.25]);
+        const tileRowsRto = new Map<string, WorkerTileAreaRows>([
+            [
+                '0/0/0',
+                {
+                    z: 0,
+                    tx: 0,
+                    ty: 0,
+                    numRows: 5,
+                    xyU32,
+                    cols: new Map([['ts', valsRto]]),
+                },
+            ],
+        ]);
+        const outRto = computeAreaResidualCells({
+            cells: C,
+            colName: 'ts',
+            colOrigin: origin,
+            distinctAreaTiles: [{ z: 0, tx: 0, ty: 0, key: '0/0/0' }],
+            decodedGrids,
+            renderedTileKeys: ['0/0/0'],
+            tileRowsMap: tileRowsRto,
+        });
+        assert.equal(outRto[2 * 2], 1); // 1 row remaining in cell 2
+        assert.ok(Math.abs(outRto[2 * 2 + 1] - 3.75) < 1e-5); // Exact 3.75 preserved despite 1.7e9 offset!
+    });
+
+    it('verifies exact 0-row leftover and Z=0..2 -> Z=4 (e=9 > 5) residual accuracy across all 149,942 stars of real gaia_sample.arrowtiles', async () => {
+        const __dirname = path.dirname(fileURLToPath(import.meta.url));
+        const gaiaV02Path = path.resolve(
+            __dirname,
+            '..',
+            '..',
+            '..',
+            'duckdb-arrowtiles',
+            'logs',
+            'assets',
+            'v02_test_files',
+            'gaia_sample.arrowtiles'
+        );
+        if (!fs.existsSync(gaiaV02Path)) return;
+
+        const zstdDec = (raw: Uint8Array): Uint8Array =>
+            new Uint8Array((zlib as any).zstdDecompressSync(raw));
+        const fd = fs.openSync(gaiaV02Path, 'r');
+        try {
+            const src = {
+                getKey: () => gaiaV02Path,
+                getBytes: async (offset: number, length: number) => {
+                    const buf = Buffer.alloc(length);
+                    const n = fs.readSync(fd, buf, 0, length, offset);
+                    return {
+                        data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + n) as ArrayBuffer,
+                    };
+                },
+            };
+            const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                const code = comp as number;
+                if (comp === Compression.None || code === 1) return ab;
+                if (comp === Compression.Gzip || code === 2) {
+                    const out = decompressSync(new Uint8Array(ab));
+                    return out.slice().buffer as ArrayBuffer;
+                }
+                const out = zstdDec(new Uint8Array(ab));
+                return out.slice().buffer as ArrayBuffer;
+            };
+            const cache = new SharedPromiseCache(512, true, decomp);
+            const pm = new PMTiles(src, cache, decomp);
+            const header = await pm.getHeader();
+            const metadata: any = await pm.getMetadata();
+
+            const hdrMeta = validateArchiveHeaderMetadata(metadata);
+            const parsedFields = hdrMeta.rawLaneSpecs.map((s) =>
+                s.isKnown ? parseArrowSchemaFields(s.schemaBytes) : []
+            );
+            const catalog = validateV02LaneCatalog(
+                metadata,
+                hdrMeta.rawLaneSpecs,
+                parsedFields,
+                metadata.stats
+            );
+            const match = catalog.mode2AreaMatches['teff_gspphot'];
+            assert.ok(match, 'Expected teff_gspphot Mode 2 area match in gaia_sample.arrowtiles');
+            assert.equal(match.cells, 32);
+
+            const laneConfigs: WorkerLaneConfig[] = catalog.lanes.map((l) => ({
+                index: l.index,
+                name: l.name,
+                kind: l.kind,
+                isKnown: l.isKnown,
+                schemaBytes: l.schemaBytes,
+                packing: l.packing,
+                requireChecksum: true,
+            }));
+
+            const STEP = 2199023255552;
+            const entriesByLane = new Map<number, Map<number, { offset: number; length: number }>>();
+            const walkDir = async (dirOff: number, dirLen: number) => {
+                if (!dirLen || dirLen <= 0) return;
+                const entries = await cache.getDirectory(src, dirOff, dirLen, header);
+                for (const e of entries) {
+                    if (e.runLength > 0) {
+                        for (let r = 0; r < e.runLength; r++) {
+                            const pid = e.tileId + r;
+                            const lane = Math.floor(pid / STEP);
+                            const tid = pid - lane * STEP;
+                            let m = entriesByLane.get(lane);
+                            if (!m) {
+                                m = new Map();
+                                entriesByLane.set(lane, m);
+                            }
+                            m.set(tid, {
+                                offset: header.tileDataOffset + e.offset,
+                                length: e.length,
+                            });
+                        }
+                    } else {
+                        await walkDir(header.leafDirectoryOffset + e.offset, e.length);
+                    }
+                }
+            };
+            await walkDir(header.rootDirectoryOffset, header.rootDirectoryLength);
+
+            const readRaw = (loc: { offset: number; length: number }): Uint8Array => {
+                const buf = Buffer.alloc(loc.length);
+                fs.readSync(fd, buf, 0, loc.length, loc.offset);
+                return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+            };
+
+            const placeMap = entriesByLane.get(catalog.placeLaneIndex)!;
+            const teffColLane = catalog.columnToLane['teff_gspphot'];
+            const teffMap = entriesByLane.get(teffColLane)!;
+            const tileRowsMap = new Map<string, WorkerTileAreaRows>();
+            const allTileKeys: string[] = [];
+            const tier0Keys: string[] = [];
+            const areaColsSet = new Set(['teff_gspphot']);
+
+            for (const [tid, pLoc] of placeMap.entries()) {
+                const [z, tx, ty] = tileIdToZxy(tid);
+                const key = `${z}/${tx}/${ty}`;
+                const tLoc = teffMap.get(tid)!;
+                const tables = parseLaneTablesFromPayloads(
+                    [readRaw(pLoc), readRaw(tLoc)],
+                    [catalog.placeLaneIndex, teffColLane],
+                    laneConfigs,
+                    zstdDec
+                );
+                const ext = extractTileColumnsFromTables(
+                    tables,
+                    ['xy_u16', 'teff_gspphot'],
+                    undefined,
+                    undefined,
+                    undefined,
+                    true,
+                    { retainXY: true, areaColumns: areaColsSet }
+                );
+                const ac = ext.areaColBuffers!['teff_gspphot'];
+                tileRowsMap.set(key, {
+                    z,
+                    tx,
+                    ty,
+                    numRows: ext.numRows,
+                    xyU32: new Uint32Array(ext.areaXyBuffer!),
+                    cols: new Map([
+                        [
+                            'teff_gspphot',
+                            ac.isFloat64
+                                ? new Float64Array(ac.buffer)
+                                : new Float32Array(ac.buffer),
+                        ],
+                    ]),
+                });
+                allTileKeys.push(key);
+                if (z <= 2) tier0Keys.push(key);
+            }
+
+            const gridPieceMap = entriesByLane.get(match.gridLane)!;
+            const sumPieceMap = entriesByLane.get(match.sumLane)!;
+            const decodedGrids = new Map<string, DecodedAreaGrid>();
+            const allAreaCoords: { z: number; tx: number; ty: number; key: string }[] = [];
+
+            for (const [tid, gLoc] of gridPieceMap.entries()) {
+                const sLoc = sumPieceMap.get(tid)!;
+                const [z, tx, ty] = tileIdToZxy(tid);
+                const key = `${z}/${tx}/${ty}`;
+                const grid = parseAreaGridAndSumTables(
+                    readRaw(gLoc),
+                    readRaw(sLoc),
+                    match.gridLane,
+                    match.sumLane,
+                    match.cells,
+                    laneConfigs,
+                    zstdDec
+                );
+                decodedGrids.set(key, grid);
+                allAreaCoords.push({ z, tx, ty, key });
+            }
+            assert.ok(allAreaCoords.length > 20);
+
+            // 1. Subtracting 100% of tiles (Z=0..7) must leave EXACTLY 0 count and 0.0 sum in EVERY cell!
+            const zeroResidual = computeAreaResidualCells({
+                cells: 32,
+                colName: 'teff_gspphot',
+                colOrigin: 0,
+                distinctAreaTiles: allAreaCoords,
+                decodedGrids,
+                renderedTileKeys: allTileKeys,
+                tileRowsMap,
+            });
+            for (let i = 0; i < zeroResidual.length; i++) {
+                assert.equal(zeroResidual[i], 0, `Non-zero leftover at index ${i}`);
+            }
+
+            // 2. Subtracting Z=0..2 from Z=4 area grids (e = 4 + 5 - 0 = 9 > 5!) must match exact hidden Z=3..7 stars!
+            const z4Areas = allAreaCoords.filter((c) => c.z === 4);
+            assert.ok(z4Areas.length > 0);
+            const z4Res = computeAreaResidualCells({
+                cells: 32,
+                colName: 'teff_gspphot',
+                colOrigin: 5000,
+                distinctAreaTiles: z4Areas,
+                decodedGrids,
+                renderedTileKeys: tier0Keys,
+                tileRowsMap,
+            });
+
+            // Independently accumulate ground-truth Z >= 3 hidden stars into Z=4 32x32 cells
+            const z4IdxByKey = new Map(z4Areas.map((c, idx) => [c.key, idx]));
+            const truthN = new Uint32Array(z4Areas.length * 1024);
+            const truthSum = new Float64Array(z4Areas.length * 1024);
+            for (const rows of tileRowsMap.values()) {
+                if (rows.z <= 2) continue;
+                const col = rows.cols.get('teff_gspphot')!;
+                for (let i = 0; i < rows.numRows; i++) {
+                    const val = col[i];
+                    if (!Number.isFinite(val)) continue;
+                    const xy = rows.xyU32![i];
+                    const p = projectRowToAreaCell64(
+                        rows.z,
+                        rows.tx,
+                        rows.ty,
+                        xy & 0xffff,
+                        xy >>> 16,
+                        4,
+                        32
+                    );
+                    const aIdx = z4IdxByKey.get(`4/${p.ax}/${p.ay}`);
+                    if (aIdx !== undefined) {
+                        truthN[aIdx * 1024 + p.cell] += 1;
+                        truthSum[aIdx * 1024 + p.cell] += val;
+                    }
+                }
+            }
+
+            let checkedNonEmpty = 0;
+            for (let c = 0; c < truthN.length; c++) {
+                assert.equal(z4Res[c * 2], truthN[c], `Hidden count mismatch at cell ${c}`);
+                if (truthN[c] > 0) {
+                    checkedNonEmpty++;
+                    const gotMean = z4Res[c * 2 + 1] / truthN[c] + 5000;
+                    const wantMean = truthSum[c] / truthN[c];
+                    // Stored Float32 sum rounding is within ~1e-3 K on 3000..10000 K
+                    assert.ok(
+                        Math.abs(gotMean - wantMean) < 0.05,
+                        `Hidden mean mismatch at cell ${c}: got ${gotMean}, want ${wantMean}`
+                    );
+                } else {
+                    assert.equal(z4Res[c * 2 + 1], 0);
+                }
+            }
+            assert.ok(checkedNonEmpty > 50);
+        } finally {
+            fs.closeSync(fd);
         }
     });
 });

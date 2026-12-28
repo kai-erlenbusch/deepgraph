@@ -3,12 +3,14 @@ import {
     aggregateGroupsForLoadedTiles,
     compileSlotBitmaskSlices,
     compileTileCategoryBitsets,
+    computeAreaResidualCells,
     decodeRowFromTables,
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
     inspectArchiveMetadata,
     isKnownV02LaneKind,
     mergeSpatialSelectionChunksInWorker,
+    parseAreaGridAndSumTables,
     parseArrowSchemaFields,
     parseGroupsLaneTable,
     parseLaneTablesFromPayloads,
@@ -16,11 +18,15 @@ import {
     parseTileTablesFromPayloads,
     queryTileSpatialSelection,
     safeZstdDecompress,
+    selectDisjointAreaRegions,
     testProbeRowIdsInFilter,
+    type DecodedAreaGrid,
     type DecodedGroupsTable,
+    type ExtractedAreaColumnBuffer,
     type LanePackingMode,
     type V02LaneKind,
     type WorkerLaneConfig,
+    type WorkerTileAreaRows,
     type WorkerTileRowIndex,
 } from './workerCodec.ts';
 
@@ -52,6 +58,39 @@ let activeFilterU32: Uint32Array | null = null;
 let activeFilterU64: BigUint64Array | null = null;
 let hasActiveEgoFilter = false;
 let egoFilterU64: BigUint64Array | null = null;
+
+const MAX_CACHED_DECODED_AREA_GRIDS = 512;
+let workerMode2AreaCols = new Set<string>();
+const cachedTileAreaRows = new Map<string, WorkerTileAreaRows>();
+const cachedDecodedAreaGrids = new Map<string, DecodedAreaGrid>();
+let decodedAreaGridBytes = 0;
+
+function clearWorkerAreaCaches(clearTileRows = true): void {
+    if (clearTileRows) {
+        cachedTileAreaRows.clear();
+    }
+    cachedDecodedAreaGrids.clear();
+    decodedAreaGridBytes = 0;
+}
+
+function cacheDecodedAreaGridLru(cacheKey: string, grid: DecodedAreaGrid): void {
+    const prev = cachedDecodedAreaGrids.get(cacheKey);
+    if (prev) {
+        cachedDecodedAreaGrids.delete(cacheKey);
+        decodedAreaGridBytes = Math.max(0, decodedAreaGridBytes - prev.byteLength);
+    }
+    while (cachedDecodedAreaGrids.size >= MAX_CACHED_DECODED_AREA_GRIDS) {
+        const oldestKey = cachedDecodedAreaGrids.keys().next().value;
+        if (oldestKey === undefined) break;
+        const evicted = cachedDecodedAreaGrids.get(oldestKey);
+        cachedDecodedAreaGrids.delete(oldestKey);
+        if (evicted) {
+            decodedAreaGridBytes = Math.max(0, decodedAreaGridBytes - evicted.byteLength);
+        }
+    }
+    cachedDecodedAreaGrids.set(cacheKey, grid);
+    decodedAreaGridBytes += grid.byteLength;
+}
 
 function computeRetainedIndexBytes(): number {
     let total = 0;
@@ -113,10 +152,12 @@ if (isWorkerScope) {
             globalSchemaBuffer = data.schemaBuffer ? new Uint8Array(data.schemaBuffer) : null;
             isLegacyV00 = Boolean(data.isLegacyV00);
             laneConfigs = [];
+            workerMode2AreaCols = new Set<string>();
             workerCategoryDicts = {};
             cachedDecodeRow = null;
             cachedGroupsTables.clear();
             cachedTileRowIndex.clear();
+            clearWorkerAreaCaches(true);
             return;
         }
 
@@ -138,10 +179,16 @@ if (isWorkerScope) {
                     requireChecksum: l.requireChecksum !== false,
                 };
             });
+            workerMode2AreaCols = new Set<string>(
+                Array.isArray(data.mode2AreaColumns)
+                    ? data.mode2AreaColumns.filter((c: unknown) => typeof c === 'string')
+                    : []
+            );
             workerCategoryDicts = {};
             cachedDecodeRow = null;
             cachedGroupsTables.clear();
             cachedTileRowIndex.clear();
+            clearWorkerAreaCaches(true);
             return;
         }
 
@@ -177,6 +224,9 @@ if (isWorkerScope) {
 
         if (data.action === 'clear_row_cache') {
             cachedDecodeRow = null;
+            if (data.clearArea) {
+                clearWorkerAreaCaches(Boolean(data.clearAreaRows));
+            }
             if (data.clearRowIds) {
                 cachedTileRowIndex.clear();
                 hasActiveRowIdFilter = false;
@@ -199,6 +249,54 @@ if (isWorkerScope) {
         if (data.action === 'drop_tile') {
             if (typeof data.key === 'string') {
                 cachedTileRowIndex.delete(data.key);
+                cachedTileAreaRows.delete(data.key);
+            }
+            return;
+        }
+
+        if (data.action === 'drop_tile_column') {
+            if (typeof data.key === 'string' && typeof data.colName === 'string') {
+                cachedTileAreaRows.get(data.key)?.cols.delete(data.colName);
+            }
+            return;
+        }
+
+        if (data.action === 'store_area_tile_cols') {
+            if (typeof data.key === 'string') {
+                let entry = cachedTileAreaRows.get(data.key);
+                if (!entry) {
+                    const parts = data.key.split('/');
+                    entry = {
+                        z: parseInt(parts[0], 10) || 0,
+                        tx: parseInt(parts[1], 10) || 0,
+                        ty: parseInt(parts[2], 10) || 0,
+                        numRows: typeof data.numRows === 'number' ? data.numRows : 0,
+                        xyU32: null,
+                        cols: new Map(),
+                    };
+                    cachedTileAreaRows.set(data.key, entry);
+                }
+                if (typeof data.numRows === 'number' && data.numRows > 0) {
+                    entry.numRows = data.numRows;
+                }
+                if (data.xyBuffer instanceof ArrayBuffer) {
+                    entry.xyU32 = new Uint32Array(data.xyBuffer);
+                    if (entry.numRows <= 0) entry.numRows = entry.xyU32.length;
+                }
+                if (data.colBuffers && typeof data.colBuffers === 'object') {
+                    for (const [colName, rawSpec] of Object.entries<ExtractedAreaColumnBuffer>(
+                        data.colBuffers
+                    )) {
+                        if (rawSpec && rawSpec.buffer instanceof ArrayBuffer) {
+                            entry.cols.set(
+                                colName,
+                                rawSpec.isFloat64
+                                    ? new Float64Array(rawSpec.buffer)
+                                    : new Float32Array(rawSpec.buffer)
+                            );
+                        }
+                    }
+                }
             }
             return;
         }
@@ -680,6 +778,114 @@ if (isWorkerScope) {
             return;
         }
 
+        if (data.action === 'resolve_area_grids') {
+            try {
+                const cells = Number(data.cells ?? 32);
+                const gridLane = Number(data.gridLane);
+                const sumLane = Number(data.sumLane);
+                const colName = String(data.colName ?? '');
+                const colOrigin = Number(data.colOrigin ?? 0);
+                const pairPrefix = `${gridLane}:${sumLane}:`;
+
+                if (Array.isArray(data.newPieces)) {
+                    for (const item of data.newPieces) {
+                        if (
+                            item &&
+                            typeof item.key === 'string' &&
+                            item.gridBuffer instanceof ArrayBuffer &&
+                            item.sumBuffer instanceof ArrayBuffer
+                        ) {
+                            const decoded = parseAreaGridAndSumTables(
+                                item.gridBuffer,
+                                item.sumBuffer,
+                                gridLane,
+                                sumLane,
+                                cells,
+                                laneConfigs,
+                                rawZstdDecompress
+                            );
+                            cacheDecodedAreaGridLru(`${pairPrefix}${item.key}`, decoded);
+                        }
+                    }
+                }
+
+                const readySet = new Set<string>();
+                for (const fullKey of cachedDecodedAreaGrids.keys()) {
+                    if (fullKey.startsWith(pairPrefix)) {
+                        readySet.add(fullKey.slice(pairPrefix.length));
+                    }
+                }
+
+                const plan = selectDisjointAreaRegions({
+                    normBounds: data.normBounds,
+                    targetAreaZ: Number(data.targetAreaZ ?? 0),
+                    archiveMaxZoom: Number(data.archiveMaxZoom ?? 0),
+                    readyAreaKeys: readySet,
+                    absentAreaKeys: new Set<string>(
+                        Array.isArray(data.absentAreaKeys) ? data.absentAreaKeys : []
+                    ),
+                    renderedPointKeys: new Set<string>(
+                        Array.isArray(data.renderedPointKeys) ? data.renderedPointKeys : []
+                    ),
+                    knownEmptyPointKeys: new Set<string>(
+                        Array.isArray(data.knownEmptyPointKeys) ? data.knownEmptyPointKeys : []
+                    ),
+                });
+
+                const activeGrids = new Map<string, DecodedAreaGrid>();
+                for (const dt of plan.distinctAreaTiles) {
+                    const fullKey = `${pairPrefix}${dt.key}`;
+                    const g = cachedDecodedAreaGrids.get(fullKey);
+                    if (g) {
+                        // Touch active grid in LRU order
+                        cachedDecodedAreaGrids.delete(fullKey);
+                        cachedDecodedAreaGrids.set(fullKey, g);
+                        activeGrids.set(dt.key, g);
+                    }
+                }
+
+                const cellsF32 = computeAreaResidualCells({
+                    cells,
+                    colName,
+                    colOrigin,
+                    distinctAreaTiles: plan.distinctAreaTiles,
+                    decodedGrids: activeGrids,
+                    renderedTileKeys: Array.isArray(data.renderedPointKeys)
+                        ? data.renderedPointKeys
+                        : [],
+                    tileRowsMap: cachedTileAreaRows,
+                });
+
+                const cellsSq = cells * cells;
+                for (const reg of plan.regions) {
+                    reg.cellBaseIndex *= cellsSq;
+                }
+
+                const outBuf = cellsF32.buffer as ArrayBuffer;
+                self.postMessage(
+                    {
+                        id: data.id,
+                        action: 'resolve_area_grids',
+                        cells,
+                        colName,
+                        effectiveAreaZ: plan.effectiveAreaZ,
+                        regions: plan.regions,
+                        neededTiles: plan.neededTiles,
+                        cellsBuffer: outBuf,
+                        decodedGridBytes: decodedAreaGridBytes,
+                    },
+                    { transfer: outBuf.byteLength > 0 ? [outBuf] : [] } as any
+                );
+            } catch (error: any) {
+                self.postMessage({
+                    id: data.id,
+                    action: 'resolve_area_grids',
+                    error: error.message || String(error),
+                });
+            }
+            return;
+        }
+
         if (data.action === 'decode_append') {
             const { reqId, key, buffers, laneIndices, requestedColumns, pooledColumns, colOrigins } =
                 data;
@@ -693,7 +899,10 @@ if (isWorkerScope) {
                     pooledColumns,
                     colOrigins,
                     workerCategoryDicts,
-                    false
+                    false,
+                    workerMode2AreaCols.size > 0
+                        ? { retainXY: false, areaColumns: workerMode2AreaCols }
+                        : undefined
                 );
                 self.postMessage(
                     {
@@ -705,6 +914,7 @@ if (isWorkerScope) {
                         decodeMs: performance.now() - tDecode0,
                         wasWarm,
                         dictionaries: extracted.dictionaries,
+                        areaColBuffers: extracted.areaColBuffers,
                     },
                     { transfer: extracted.transferables }
                 );
@@ -732,7 +942,11 @@ if (isWorkerScope) {
                 requestedColumns,
                 pooledColumns,
                 colOrigins,
-                workerCategoryDicts
+                workerCategoryDicts,
+                true,
+                workerMode2AreaCols.size > 0
+                    ? { retainXY: true, areaColumns: workerMode2AreaCols }
+                    : undefined
             );
 
             let rowMaskSlices: ArrayBuffer[] | undefined;
@@ -796,6 +1010,8 @@ if (isWorkerScope) {
                     egoRowMaskSlices,
                     rowIndexBytes,
                     rowIndexHasAllCats,
+                    areaXyBuffer: extracted.areaXyBuffer,
+                    areaColBuffers: extracted.areaColBuffers,
                 },
                 { transfer: extracted.transferables }
             );

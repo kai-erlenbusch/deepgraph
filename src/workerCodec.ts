@@ -508,6 +508,13 @@ export interface SkippedV02LaneSummary {
     kind: string;
 }
 
+export interface Mode2AreaGridMatch {
+    cells: number;
+    gridLane: number;
+    sumLane: number;
+    column: string;
+}
+
 export interface ValidatedV02Catalog {
     lanes: ValidatedV02LaneDescriptor[];
     skippedLanes: SkippedV02LaneSummary[];
@@ -517,6 +524,69 @@ export interface ValidatedV02Catalog {
     rowIdLaneIndex: number;
     groupsColumnToLane: Record<string, number>;
     area: Record<string, any> | null;
+    mode2AreaMatches: Record<string, Mode2AreaGridMatch>;
+}
+
+export function listMode2AreaMatches(
+    areaMeta: Record<string, any> | null | undefined
+): Record<string, Mode2AreaGridMatch> {
+    const out: Record<string, Mode2AreaGridMatch> = {};
+    if (!areaMeta || typeof areaMeta !== 'object' || Array.isArray(areaMeta)) {
+        return out;
+    }
+    const cells = areaMeta.cells;
+    if (
+        typeof cells !== 'number' ||
+        !Number.isInteger(cells) ||
+        cells < 2 ||
+        cells > 256 ||
+        (cells & (cells - 1)) !== 0
+    ) {
+        return out;
+    }
+    const grids = areaMeta.grids;
+    if (!Array.isArray(grids)) return out;
+
+    for (const grid of grids) {
+        if (!grid || typeof grid !== 'object' || Array.isArray(grid)) continue;
+        // Mode 2 mean-field matches unsplit grids only (`!grid.split`)
+        if (grid.split !== undefined && grid.split !== null) continue;
+        const gridLane = grid.lane;
+        if (typeof gridLane !== 'number' || !Number.isInteger(gridLane) || gridLane < 0) continue;
+        const sums = grid.sums;
+        if (!Array.isArray(sums)) continue;
+        for (const s of sums) {
+            if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+            // Unweighted direct column sum (`sum.column === field && !sum.weight`)
+            if (s.weight !== undefined && s.weight !== null) continue;
+            const col = s.column;
+            const sumLane = s.lane;
+            if (
+                typeof col !== 'string' ||
+                col.length === 0 ||
+                col === 'row_id' ||
+                col === 'x_u16' ||
+                col === 'y_u16' ||
+                typeof sumLane !== 'number' ||
+                !Number.isInteger(sumLane) ||
+                sumLane < 0 ||
+                Object.prototype.hasOwnProperty.call(out, col)
+            ) {
+                continue;
+            }
+            out[col] = { cells, gridLane, sumLane, column: col };
+        }
+    }
+    return out;
+}
+
+export function matchMode2AreaGrid(
+    areaMeta: Record<string, any> | null | undefined,
+    colorField: string
+): Mode2AreaGridMatch | null {
+    if (!colorField) return null;
+    const matches = listMode2AreaMatches(areaMeta);
+    return Object.prototype.hasOwnProperty.call(matches, colorField) ? matches[colorField] : null;
 }
 
 const MAX_V02_LANES = 2048;
@@ -1011,6 +1081,7 @@ export function validateV02LaneCatalog(
         rowIdLaneIndex,
         groupsColumnToLane,
         area: validatedArea,
+        mode2AreaMatches: listMode2AreaMatches(validatedArea),
     };
 }
 
@@ -1655,18 +1726,29 @@ function buildChunkDictRemap(
     return remap;
 }
 
+export interface ExtractedAreaColumnBuffer {
+    buffer: ArrayBuffer;
+    isFloat64: boolean;
+}
+
 export function extractTileColumnsFromTables(
     tables: any[],
     requestedColumns: string[] | undefined,
     pooledColumns?: Record<string, ArrayBuffer>,
     colOrigins?: Record<string, number>,
     globalCategories?: Record<string, string[]>,
-    requireXY = true
+    requireXY = true,
+    areaRetention?: {
+        retainXY?: boolean;
+        areaColumns?: ReadonlySet<string>;
+    }
 ): {
     columns: Record<string, ArrayBuffer>;
     transferables: ArrayBuffer[];
     numRows: number;
     dictionaries?: Record<string, string[]>;
+    areaXyBuffer?: ArrayBuffer;
+    areaColBuffers?: Record<string, ExtractedAreaColumnBuffer>;
 } {
     if (tables.length === 0) {
         throw new Error('No tables found');
@@ -1925,11 +2007,107 @@ export function extractTileColumnsFromTables(
         transferables.push(buf);
     }
 
+    let areaXyBuffer: ArrayBuffer | undefined;
+    if (areaRetention?.retainXY && requireXY && xU16 && yU16) {
+        if (columns['xy_u16']) {
+            areaXyBuffer = columns['xy_u16'].slice(0, numRows * 4);
+        } else {
+            areaXyBuffer = getXYU16Col(xU16, yU16, undefined);
+        }
+        transferables.push(areaXyBuffer);
+    }
+
+    let areaColBuffers: Record<string, ExtractedAreaColumnBuffer> | undefined;
+    const wantedAreaCols = areaRetention?.areaColumns;
+    if (wantedAreaCols && wantedAreaCols.size > 0) {
+        for (const col of reqCols) {
+            if (!wantedAreaCols.has(col)) continue;
+            const colEntry = getRawColEntry(col);
+            const child = colEntry?.child ?? null;
+            if (!child || !child.data || child.data.length === 0) continue;
+            const decMult = colEntry?.decMult ?? 1;
+            const type = child.type;
+            const typeId: number = type?.typeId;
+            // Exact Float32 holds Float16, Float32, Int8/UInt8, and Int16/UInt16 losslessly (SPEC.md §7.3)
+            const losslessInF32 =
+                (typeId === Type.Float && (type?.precision ?? 1) <= 1) ||
+                (typeId === Type.Int && (type?.bitWidth ?? 32) <= 16);
+            const colOrigin =
+                colOrigins &&
+                typeof colOrigins[col] === 'number' &&
+                Number.isFinite(colOrigins[col])
+                    ? colOrigins[col]
+                    : 0;
+
+            if (losslessInF32 && colOrigin === 0 && columns[col]) {
+                const copyBuf = columns[col].slice(0, numRows * 4);
+                if (!areaColBuffers) areaColBuffers = {};
+                areaColBuffers[col] = { buffer: copyBuf, isFloat64: false };
+                transferables.push(copyBuf);
+                continue;
+            }
+
+            const outArr = losslessInF32
+                ? new Float32Array(numRows)
+                : new Float64Array(numRows);
+            const canUseVals =
+                (typeId === Type.Float && (type?.precision ?? 1) > 0) || typeId === Type.Int;
+            let dst = 0;
+            for (const chunk of child.data) {
+                const chunkLen = Math.min(chunk.length, numRows - dst);
+                if (chunkLen <= 0) break;
+                const hasNulls = chunk.nullCount > 0 && chunk.validity != null;
+                const validity: Uint8Array | null = hasNulls ? chunk.validity : null;
+                if (canUseVals && chunk.values) {
+                    const vals = chunk.values;
+                    if (!hasNulls && !(vals instanceof BigInt64Array || vals instanceof BigUint64Array)) {
+                        for (let i = 0; i < chunkLen; i++) {
+                            const rv = vals[i];
+                            outArr[dst + i] = Number.isFinite(rv) ? rv : NaN;
+                        }
+                    } else {
+                        for (let i = 0; i < chunkLen; i++) {
+                            if (hasNulls && (validity![i >> 3] & (1 << (i & 7))) === 0) {
+                                outArr[dst + i] = NaN;
+                            } else {
+                                const rv = vals[i];
+                                const nv = typeof rv === 'bigint' ? Number(rv) : rv;
+                                outArr[dst + i] = Number.isFinite(nv) ? nv : NaN;
+                            }
+                        }
+                    }
+                } else {
+                    for (let i = 0; i < chunkLen; i++) {
+                        const v = chunk.at(i);
+                        if (v === null || v === undefined) {
+                            outArr[dst + i] = NaN;
+                        } else if (typeof v === 'bigint') {
+                            outArr[dst + i] = Number(v);
+                        } else if (typeof v === 'number') {
+                            const nv = v * decMult;
+                            outArr[dst + i] = Number.isFinite(nv) ? nv : NaN;
+                        } else {
+                            outArr[dst + i] = NaN;
+                        }
+                    }
+                }
+                dst += chunkLen;
+            }
+            if (dst < numRows) outArr.fill(NaN, dst);
+            const outBuf = outArr.buffer as ArrayBuffer;
+            if (!areaColBuffers) areaColBuffers = {};
+            areaColBuffers[col] = { buffer: outBuf, isFloat64: !losslessInF32 };
+            transferables.push(outBuf);
+        }
+    }
+
     return {
         columns,
         transferables,
         numRows,
         dictionaries: Object.keys(dictionaries).length > 0 ? dictionaries : undefined,
+        ...(areaXyBuffer ? { areaXyBuffer } : {}),
+        ...(areaColBuffers ? { areaColBuffers } : {}),
     };
 }
 
@@ -2788,4 +2966,657 @@ export function mergeSpatialSelectionChunksInWorker(
         outIdx++;
     }
     return { rowIds, rowIdsBigInt, totalMatched: reportedTotal, truncated: reportedTotal > outLen };
+}
+
+// ============================================================================
+// Step 2A — Format v0.2 §7.5 "area" Grid Decoding, Disjoint Quadtree Partition
+// & Exact Float64 Pre-colOrigins Residual Subtraction (0 B in dist/index.js)
+// ============================================================================
+
+export interface DecodedAreaGrid {
+    cells: number;
+    n: Uint32Array;
+    sum: Float64Array;
+    byteLength: number;
+}
+
+export interface WorkerTileAreaRows {
+    z: number;
+    tx: number;
+    ty: number;
+    numRows: number;
+    xyU32: Uint32Array | null;
+    cols: Map<string, Float32Array | Float64Array>;
+}
+
+export interface AreaTileCoord {
+    z: number;
+    tx: number;
+    ty: number;
+    key: string;
+}
+
+export interface AreaSubRegion {
+    z: number;
+    tx: number;
+    ty: number;
+    key: string;
+    qx0: number;
+    qx1: number;
+    qy0: number;
+    qy1: number;
+    normX0: number;
+    normX1: number;
+    normY0: number;
+    normY1: number;
+    cellBaseIndex: number;
+}
+
+function readTableU16Column(child: any, nRows: number): Uint16Array {
+    const out = new Uint16Array(nRows);
+    if (!child?.data) return out;
+    let dst = 0;
+    for (const ch of child.data) {
+        const len = Math.min(ch.length, nRows - dst);
+        if (len <= 0) break;
+        if (ch.values instanceof Uint16Array) {
+            out.set(ch.values.subarray(0, len), dst);
+        } else {
+            for (let i = 0; i < len; i++) out[dst + i] = Number(ch.at(i) ?? 0) & 0xffff;
+        }
+        dst += len;
+    }
+    return out;
+}
+
+function readTableU32Column(child: any, nRows: number): Uint32Array {
+    const out = new Uint32Array(nRows);
+    if (!child?.data) return out;
+    let dst = 0;
+    for (const ch of child.data) {
+        const len = Math.min(ch.length, nRows - dst);
+        if (len <= 0) break;
+        if (ch.values instanceof Uint32Array) {
+            out.set(ch.values.subarray(0, len), dst);
+        } else {
+            for (let i = 0; i < len; i++) out[dst + i] = Number(ch.at(i) ?? 0) >>> 0;
+        }
+        dst += len;
+    }
+    return out;
+}
+
+function readTableF64Column(child: any, nRows: number): Float64Array {
+    const out = new Float64Array(nRows);
+    if (!child?.data) return out;
+    let dst = 0;
+    for (const ch of child.data) {
+        const len = Math.min(ch.length, nRows - dst);
+        if (len <= 0) break;
+        const vals = ch.values;
+        if (vals instanceof Float64Array || vals instanceof Float32Array) {
+            for (let i = 0; i < len; i++) out[dst + i] = vals[i];
+        } else {
+            for (let i = 0; i < len; i++) out[dst + i] = Number(ch.at(i) ?? 0);
+        }
+        dst += len;
+    }
+    return out;
+}
+
+/**
+ * Decodes an unsplit `.arrowtiles v0.2` `"area"` `(gridLane, sumLane)` piece pair into dense
+ * `C × C` `(n: Uint32Array, sum: Float64Array)` arrays, honoring `sumTable.n` when present
+ * (`SPEC.md §7.5.4–7.5.5`).
+ */
+export function parseAreaGridAndSumTables(
+    gridPayload: ArrayBuffer | Uint8Array,
+    sumPayload: ArrayBuffer | Uint8Array,
+    gridLane: number,
+    sumLane: number,
+    cells: number,
+    laneConfigs: ReadonlyArray<WorkerLaneConfig>,
+    rawDecompressFn: (input: Uint8Array) => Uint8Array
+): DecodedAreaGrid {
+    const totalCells = cells * cells;
+    const outN = new Uint32Array(totalCells);
+    const outSum = new Float64Array(totalCells);
+
+    const tables = parseLaneTablesFromPayloads(
+        [gridPayload, sumPayload],
+        [gridLane, sumLane],
+        laneConfigs,
+        rawDecompressFn
+    );
+    if (tables.length === 0) {
+        return { cells, n: outN, sum: outSum, byteLength: outN.byteLength + outSum.byteLength };
+    }
+    if (tables.length !== 2) {
+        throw new Error('ArrowTiles v0.2 area grid/sum piece pair is incomplete');
+    }
+    const gridTbl = tables[0];
+    const sumTbl = tables[1];
+    const nRows: number = gridTbl.numRows;
+    if (sumTbl.numRows !== nRows) {
+        throw new Error(
+            `ArrowTiles v0.2 area sum row count (${sumTbl.numRows}) mismatches grid row count (${nRows})`
+        );
+    }
+    const cellChild = gridTbl.getChild('cell');
+    const gridNChild = gridTbl.getChild('n');
+    const sumChild = sumTbl.getChild('sum');
+    if (!cellChild || !gridNChild || !sumChild) {
+        throw new Error("Invalid ArrowTiles v0.2 'area' piece schema (missing cell, n, or sum)");
+    }
+    const sumNChild = sumTbl.getChild('n');
+    const cellIds = readTableU16Column(cellChild, nRows);
+    const counts = readTableU32Column(sumNChild ?? gridNChild, nRows);
+    const sums = readTableF64Column(sumChild, nRows);
+
+    for (let i = 0; i < nRows; i++) {
+        const c = cellIds[i];
+        if (c >= totalCells) {
+            throw new Error(`ArrowTiles v0.2 area cell index ${c} exceeds ${totalCells - 1}`);
+        }
+        outN[c] += counts[i];
+        outSum[c] += sums[i];
+    }
+    return {
+        cells,
+        n: outN,
+        sum: outSum,
+        byteLength: outN.byteLength + outSum.byteLength,
+    };
+}
+
+/**
+ * Exact `SPEC.md §7.5.3` row-to-area-cell formula in IEEE-754 `Float64` safe integers
+ * (`65535 * 2^28 = 1.759e13 < Number.MAX_SAFE_INTEGER = 9.007e15`).
+ */
+export function projectRowToAreaCell64(
+    z: number,
+    tx: number,
+    ty: number,
+    xU16: number,
+    yU16: number,
+    areaZ: number,
+    cells: number
+): { ax: number; ay: number; cx: number; cy: number; cell: number } {
+    const q = 31 - Math.clz32(cells);
+    const maskC = cells - 1;
+    const e = areaZ + q - z;
+    let gx: number;
+    let gy: number;
+    if (e < 0) {
+        const div = 2 ** -e;
+        gx = Math.floor(tx / div);
+        gy = Math.floor(ty / div);
+    } else {
+        const twoPowE = 2 ** e;
+        const maxInside = twoPowE - 1;
+        gx = tx * twoPowE + Math.min(maxInside, Math.floor((xU16 * twoPowE) / 65535));
+        gy = ty * twoPowE + Math.min(maxInside, Math.floor((yU16 * twoPowE) / 65535));
+    }
+    const cx = gx & maskC;
+    const cy = gy & maskC;
+    const ax = (gx - cx) / cells;
+    const ay = (gy - cy) / cells;
+    return { ax, ay, cx, cy, cell: (cy << q) | cx };
+}
+
+/**
+ * Walks the `[0, 1]^2` spatial quadtree over `normBounds` (`SPEC.md §7.5`) and selects a
+ * pairwise-disjoint cover of `"area"` tile regions/quadrants, stepping into a child quadrant's
+ * deeper `"area"` grid ONLY when that child has a ready `"area"` piece, clearing leaf quadrants
+ * whose points (and ancestors) are completely rendered, and retaining parent fallback quadrants
+ * while deeper `"area"` pieces are still in flight or where a sparse unloaded leaf lacks its own grid.
+ */
+export function selectDisjointAreaRegions(params: {
+    normBounds: { minU: number; maxU: number; minV: number; maxV: number };
+    targetAreaZ: number;
+    archiveMaxZoom: number;
+    readyAreaKeys: ReadonlySet<string>;
+    absentAreaKeys: ReadonlySet<string>;
+    renderedPointKeys: ReadonlySet<string>;
+    knownEmptyPointKeys: ReadonlySet<string>;
+    maxScreenTiles?: number;
+}): {
+    effectiveAreaZ: number;
+    regions: AreaSubRegion[];
+    distinctAreaTiles: AreaTileCoord[];
+    neededTiles: AreaTileCoord[];
+} {
+    const {
+        normBounds,
+        archiveMaxZoom,
+        readyAreaKeys,
+        absentAreaKeys,
+        renderedPointKeys,
+        knownEmptyPointKeys,
+    } = params;
+    const minU = Math.max(0.0, normBounds.minU);
+    const maxU = Math.min(1.0, normBounds.maxU);
+    const minV = Math.max(0.0, normBounds.minV);
+    const maxV = Math.min(1.0, normBounds.maxV);
+
+    if (archiveMaxZoom <= 0 || minU >= maxU || minV >= maxV) {
+        return { effectiveAreaZ: 0, regions: [], distinctAreaTiles: [], neededTiles: [] };
+    }
+
+    const maxTilesCap = params.maxScreenTiles ?? 160;
+    let effectiveAreaZ = Math.max(0, Math.min(archiveMaxZoom - 1, Math.trunc(params.targetAreaZ)));
+    while (effectiveAreaZ > 0) {
+        const nSide = 2 ** effectiveAreaZ;
+        const tx0 = Math.max(0, Math.floor(minU * nSide));
+        const tx1 = Math.min(nSide - 1, Math.floor(Math.min(0.999999999999, maxU) * nSide));
+        const ty0 = Math.max(0, Math.floor(minV * nSide));
+        const ty1 = Math.min(nSide - 1, Math.floor(Math.min(0.999999999999, maxV) * nSide));
+        const est = Math.max(1, tx1 - tx0 + 1) * Math.max(1, ty1 - ty0 + 1);
+        if (est <= maxTilesCap) break;
+        effectiveAreaZ--;
+    }
+
+    const neededMap = new Map<string, AreaTileCoord>();
+    const pushNeeded = (z: number, tx: number, ty: number, key: string) => {
+        if (z < archiveMaxZoom && !neededMap.has(key)) {
+            neededMap.set(key, { z, tx, ty, key });
+        }
+    };
+
+    const isPointComplete = (key: string): boolean =>
+        renderedPointKeys.has(key) || knownEmptyPointKeys.has(key);
+    const isAreaAbsent = (z: number, key: string): boolean =>
+        z >= archiveMaxZoom || absentAreaKeys.has(key);
+    const isAreaReady = (z: number, key: string): boolean =>
+        z < archiveMaxZoom && readyAreaKeys.has(key);
+
+    const intersectsNorm = (z: number, tx: number, ty: number): boolean => {
+        const s = 0.5 ** z;
+        return (tx + 1) * s > minU && tx * s < maxU && (ty + 1) * s > minV && ty * s < maxV;
+    };
+
+    const makeRegion = (
+        z: number,
+        tx: number,
+        ty: number,
+        key: string,
+        qx0: number,
+        qx1: number,
+        qy0: number,
+        qy1: number
+    ): AreaSubRegion => {
+        const s = 0.5 ** z;
+        return {
+            z,
+            tx,
+            ty,
+            key,
+            qx0,
+            qx1,
+            qy0,
+            qy1,
+            normX0: (tx + qx0) * s,
+            normX1: (tx + qx1) * s,
+            normY0: (ty + qy0) * s,
+            normY1: (ty + qy1) * s,
+            cellBaseIndex: 0,
+        };
+    };
+
+    const emitFallbackQuadrants = (
+        z: number,
+        tx: number,
+        ty: number,
+        key: string,
+        fb00: boolean,
+        fb10: boolean,
+        fb01: boolean,
+        fb11: boolean
+    ): AreaSubRegion[] => {
+        if (fb00 && fb10 && fb01 && fb11) {
+            return [makeRegion(z, tx, ty, key, 0, 1, 0, 1)];
+        }
+        if (fb00 && fb01 && !fb10 && !fb11) {
+            return [makeRegion(z, tx, ty, key, 0, 0.5, 0, 1)];
+        }
+        if (fb10 && fb11 && !fb00 && !fb01) {
+            return [makeRegion(z, tx, ty, key, 0.5, 1, 0, 1)];
+        }
+        const out: AreaSubRegion[] = [];
+        if (fb00 && fb10) out.push(makeRegion(z, tx, ty, key, 0, 1, 0, 0.5));
+        else if (fb00) out.push(makeRegion(z, tx, ty, key, 0, 0.5, 0, 0.5));
+        else if (fb10) out.push(makeRegion(z, tx, ty, key, 0.5, 1, 0, 0.5));
+
+        if (fb01 && fb11) out.push(makeRegion(z, tx, ty, key, 0, 1, 0.5, 1));
+        else if (fb01) out.push(makeRegion(z, tx, ty, key, 0, 0.5, 0.5, 1));
+        else if (fb11) out.push(makeRegion(z, tx, ty, key, 0.5, 1, 0.5, 1));
+        return out;
+    };
+
+    type WalkStatus = 'nothing_hidden' | 'covered' | 'fallback';
+
+    const walk = (
+        z: number,
+        tx: number,
+        ty: number,
+        ancComplete: boolean
+    ): { status: WalkStatus; regions: AreaSubRegion[] } => {
+        const key = `${z}/${tx}/${ty}`;
+        const selfAndAncComplete = ancComplete && isPointComplete(key);
+        const absent = isAreaAbsent(z, key);
+
+        if (absent) {
+            // SPEC.md §7.5.1: No rows exist below `z` in this branch.
+            return selfAndAncComplete
+                ? { status: 'nothing_hidden', regions: [] }
+                : { status: 'fallback', regions: [] };
+        }
+
+        const ready = isAreaReady(z, key);
+        if (!ready && z <= effectiveAreaZ) {
+            pushNeeded(z, tx, ty, key);
+        }
+
+        const canInspectChildren =
+            z < effectiveAreaZ || (selfAndAncComplete && z + 1 <= archiveMaxZoom);
+        if (!canInspectChildren) {
+            return ready
+                ? { status: 'covered', regions: [makeRegion(z, tx, ty, key, 0, 1, 0, 1)] }
+                : { status: 'fallback', regions: [] };
+        }
+
+        const qStatuses: (WalkStatus | 'offscreen')[] = ['offscreen', 'offscreen', 'offscreen', 'offscreen'];
+        const childRegions: AreaSubRegion[] = [];
+        for (let qy = 0; qy <= 1; qy++) {
+            for (let qx = 0; qx <= 1; qx++) {
+                const qi = qy * 2 + qx;
+                const cx = tx * 2 + qx;
+                const cy = ty * 2 + qy;
+                if (!intersectsNorm(z + 1, cx, cy)) {
+                    qStatuses[qi] = 'offscreen';
+                    continue;
+                }
+                if (z < effectiveAreaZ) {
+                    const sub = walk(z + 1, cx, cy, selfAndAncComplete);
+                    qStatuses[qi] = sub.status;
+                    for (let k = 0; k < sub.regions.length; k++) {
+                        childRegions.push(sub.regions[k]);
+                    }
+                } else {
+                    const cKey = `${z + 1}/${cx}/${cy}`;
+                    if (
+                        selfAndAncComplete &&
+                        isPointComplete(cKey) &&
+                        isAreaAbsent(z + 1, cKey)
+                    ) {
+                        qStatuses[qi] = 'nothing_hidden';
+                    } else {
+                        qStatuses[qi] = 'fallback';
+                    }
+                }
+            }
+        }
+
+        let anyFallback = false;
+        let anyCovered = false;
+        for (let qi = 0; qi < 4; qi++) {
+            if (qStatuses[qi] === 'fallback') anyFallback = true;
+            else if (qStatuses[qi] === 'covered') anyCovered = true;
+        }
+
+        if (!anyFallback) {
+            return {
+                status: anyCovered ? 'covered' : 'nothing_hidden',
+                regions: childRegions,
+            };
+        }
+
+        if (ready) {
+            const ownFallback = emitFallbackQuadrants(
+                z,
+                tx,
+                ty,
+                key,
+                qStatuses[0] === 'fallback',
+                qStatuses[1] === 'fallback',
+                qStatuses[2] === 'fallback',
+                qStatuses[3] === 'fallback'
+            );
+            return {
+                status: 'covered',
+                regions:
+                    childRegions.length > 0
+                        ? [...ownFallback, ...childRegions]
+                        : ownFallback,
+            };
+        }
+
+        // Parent `key` is not ready yet: at z > 0 discard partial child regions so an ancestor
+        // fallback never overlaps a ready deeper grandchild; at root z === 0 keep any ready descendants.
+        if (z === 0 && childRegions.length > 0) {
+            return { status: 'covered', regions: childRegions };
+        }
+        return { status: 'fallback', regions: [] };
+    };
+
+    const rootRes = intersectsNorm(0, 0, 0)
+        ? walk(0, 0, 0, true)
+        : { status: 'nothing_hidden' as WalkStatus, regions: [] as AreaSubRegion[] };
+
+    const tileIndexByKey = new Map<string, number>();
+    const distinctAreaTiles: AreaTileCoord[] = [];
+    const cellsSq = 1; // caller multiplies or we store tileIdx; let's store exact cell offset when `cells` is passed, or `tileIndex`!
+    void cellsSq;
+    for (const reg of rootRes.regions) {
+        let tIdx = tileIndexByKey.get(reg.key);
+        if (tIdx === undefined) {
+            tIdx = distinctAreaTiles.length;
+            tileIndexByKey.set(reg.key, tIdx);
+            distinctAreaTiles.push({ z: reg.z, tx: reg.tx, ty: reg.ty, key: reg.key });
+        }
+        reg.cellBaseIndex = tIdx;
+    }
+
+    const neededTiles = Array.from(neededMap.values()).sort(
+        (a, b) => a.z - b.z || a.ty - b.ty || a.tx - b.tx
+    );
+    return {
+        effectiveAreaZ,
+        regions: rootRes.regions,
+        distinctAreaTiles,
+        neededTiles,
+    };
+}
+
+/**
+ * Computes exact `Float64` pre-`colOrigins` residual `(remCount, remShiftedSum)` `vec2<f32>` cells
+ * for `distinctAreaTiles` by subtracting all currently rendered (`slot.visible`) overlapping tiles
+ * (`SPEC.md §7.5.3`, excluding `NaN`/null rows from both `n` and `sum`, clamping residual sum to `0`
+ * whenever `n_rem <= 0`, and shifting `remMean - colOrigin` in `Float64` before `Float32` packing).
+ */
+export function computeAreaResidualCells(params: {
+    cells: number;
+    colName: string;
+    colOrigin: number;
+    distinctAreaTiles: ReadonlyArray<AreaTileCoord>;
+    decodedGrids: ReadonlyMap<string, DecodedAreaGrid>;
+    renderedTileKeys: ReadonlyArray<string>;
+    tileRowsMap: ReadonlyMap<string, WorkerTileAreaRows>;
+}): Float32Array {
+    const {
+        cells,
+        colName,
+        colOrigin,
+        distinctAreaTiles,
+        decodedGrids,
+        renderedTileKeys,
+        tileRowsMap,
+    } = params;
+    const M = distinctAreaTiles.length;
+    const cellsSq = cells * cells;
+    if (M === 0 || cellsSq <= 0) {
+        return new Float32Array(0);
+    }
+
+    const q = 31 - Math.clz32(cells);
+    const maskC = cells - 1;
+    const invC = 1.0 / cells;
+    const COORD_STRIDE = 2_097_152; // > 2^20 max tile coord, ay * 2^21 + ax fits well inside 2^53
+
+    const byZoom = new Map<
+        number,
+        {
+            map: Map<number, number>;
+            minAx: number;
+            maxAx: number;
+            minAy: number;
+            maxAy: number;
+        }
+    >();
+    for (let t = 0; t < M; t++) {
+        const dt = distinctAreaTiles[t];
+        let bucket = byZoom.get(dt.z);
+        if (!bucket) {
+            bucket = {
+                map: new Map(),
+                minAx: dt.tx,
+                maxAx: dt.tx,
+                minAy: dt.ty,
+                maxAy: dt.ty,
+            };
+            byZoom.set(dt.z, bucket);
+        } else {
+            if (dt.tx < bucket.minAx) bucket.minAx = dt.tx;
+            if (dt.tx > bucket.maxAx) bucket.maxAx = dt.tx;
+            if (dt.ty < bucket.minAy) bucket.minAy = dt.ty;
+            if (dt.ty > bucket.maxAy) bucket.maxAy = dt.ty;
+        }
+        bucket.map.set(dt.ty * COORD_STRIDE + dt.tx, t);
+    }
+
+    const subN = new Uint32Array(M * cellsSq);
+    const subSum = new Float64Array(M * cellsSq);
+
+    for (let rIdx = 0; rIdx < renderedTileKeys.length; rIdx++) {
+        const rKey = renderedTileKeys[rIdx];
+        const rows = tileRowsMap.get(rKey);
+        if (!rows || !rows.xyU32 || rows.numRows <= 0) continue;
+        const colVals = rows.cols.get(colName);
+        if (!colVals) continue;
+
+        const { z, tx, ty, xyU32 } = rows;
+        const nRows = Math.min(rows.numRows, xyU32.length, colVals.length);
+        if (nRows <= 0) continue;
+
+        for (const [areaZ, bucket] of byZoom.entries()) {
+            const { map: zoomMap, minAx, maxAx, minAy, maxAy } = bucket;
+            const e = areaZ + q - z;
+
+            if (z >= areaZ) {
+                const shift = 2 ** (z - areaZ);
+                const targetAx = Math.floor(tx / shift);
+                const targetAy = Math.floor(ty / shift);
+                const singleTileIdx = zoomMap.get(targetAy * COORD_STRIDE + targetAx);
+                if (singleTileIdx === undefined) continue;
+
+                const cellBase = singleTileIdx * cellsSq;
+                if (e < 0) {
+                    const div = 2 ** -e;
+                    const gx = Math.floor(tx / div);
+                    const gy = Math.floor(ty / div);
+                    const dst = cellBase + (((gy & maskC) << q) | (gx & maskC));
+                    let cAdd = 0;
+                    let sAdd = 0.0;
+                    for (let i = 0; i < nRows; i++) {
+                        const val = colVals[i];
+                        if (!Number.isFinite(val)) continue;
+                        cAdd++;
+                        sAdd += val;
+                    }
+                    subN[dst] += cAdd;
+                    subSum[dst] += sAdd;
+                } else {
+                    const twoPowE = 2 ** e;
+                    const maxInside = twoPowE - 1;
+                    const baseGx = tx * twoPowE;
+                    const baseGy = ty * twoPowE;
+                    for (let i = 0; i < nRows; i++) {
+                        const val = colVals[i];
+                        if (!Number.isFinite(val)) continue;
+                        const xy = xyU32[i];
+                        const u = xy & 0xffff;
+                        const v = xy >>> 16;
+                        const gx = baseGx + Math.min(maxInside, Math.floor((u * twoPowE) / 65535));
+                        const gy = baseGy + Math.min(maxInside, Math.floor((v * twoPowE) / 65535));
+                        const dst = cellBase + (((gy & maskC) << q) | (gx & maskC));
+                        subN[dst] += 1;
+                        subSum[dst] += val;
+                    }
+                }
+                continue;
+            }
+
+            // Coarse ancestor (`z < areaZ`, so `e = areaZ + q - z > q >= 1`)
+            const tileFactor = 2 ** (areaZ - z);
+            const covMinAx = tx * tileFactor;
+            const covMaxAx = covMinAx + tileFactor - 1;
+            const covMinAy = ty * tileFactor;
+            const covMaxAy = covMinAy + tileFactor - 1;
+            if (
+                covMaxAx < minAx ||
+                covMinAx > maxAx ||
+                covMaxAy < minAy ||
+                covMinAy > maxAy
+            ) {
+                continue;
+            }
+
+            const twoPowE = 2 ** e;
+            const maxInside = twoPowE - 1;
+            const baseGx = tx * twoPowE;
+            const baseGy = ty * twoPowE;
+            for (let i = 0; i < nRows; i++) {
+                const val = colVals[i];
+                if (!Number.isFinite(val)) continue;
+                const xy = xyU32[i];
+                const u = xy & 0xffff;
+                const gx = baseGx + Math.min(maxInside, Math.floor((u * twoPowE) / 65535));
+                const cx = gx & maskC;
+                const ax = (gx - cx) * invC;
+                if (ax < minAx || ax > maxAx) continue;
+                const v = xy >>> 16;
+                const gy = baseGy + Math.min(maxInside, Math.floor((v * twoPowE) / 65535));
+                const cy = gy & maskC;
+                const ay = (gy - cy) * invC;
+                if (ay < minAy || ay > maxAy) continue;
+                const tIdx = zoomMap.get(ay * COORD_STRIDE + ax);
+                if (tIdx === undefined) continue;
+                const dst = tIdx * cellsSq + ((cy << q) | cx);
+                subN[dst] += 1;
+                subSum[dst] += val;
+            }
+        }
+    }
+
+    const outCells = new Float32Array(M * cellsSq * 2);
+    const safeOrigin = Number.isFinite(colOrigin) ? colOrigin : 0.0;
+    for (let t = 0; t < M; t++) {
+        const grid = decodedGrids.get(distinctAreaTiles[t].key);
+        if (!grid) continue;
+        const baseCell = t * cellsSq;
+        for (let c = 0; c < cellsSq; c++) {
+            const idx = baseCell + c;
+            const remN = grid.n[c] - subN[idx];
+            if (remN <= 0) {
+                outCells[idx * 2] = 0.0;
+                outCells[idx * 2 + 1] = 0.0;
+            } else {
+                const remSum64 = grid.sum[c] - subSum[idx];
+                const shiftedMean64 = remSum64 / remN - safeOrigin;
+                outCells[idx * 2] = remN;
+                outCells[idx * 2 + 1] = shiftedMean64 * remN;
+            }
+        }
+    }
+    return outCells;
 }

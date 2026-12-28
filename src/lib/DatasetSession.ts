@@ -1,7 +1,13 @@
 import { PMTilesClient } from '../PMTilesClient.ts';
-import type { BoundingBox, DecodedTileRow, TileData } from '../PMTilesClient.ts';
+import type {
+    BoundingBox,
+    DecodedTileRow,
+    Mode2AreaSyncSpec,
+    ResolvedMode2AreaData,
+    TileData,
+} from '../PMTilesClient.ts';
 import type { AnyColorScaleName } from '../core/TileGpuStore.ts';
-import type { ValidatedV02Catalog } from '../workerCodec.ts';
+import type { Mode2AreaGridMatch, ValidatedV02Catalog } from '../workerCodec.ts';
 import type {
     CategoryCountsSummary,
     DatasetMetadataSummary,
@@ -172,6 +178,7 @@ export class DatasetSession {
                     placeLaneIndex: v02Catalog.placeLaneIndex,
                     rowIdLaneIndex: v02Catalog.rowIdLaneIndex,
                     groupsColumnToLane: v02Catalog.groupsColumnToLane,
+                    mode2AreaMatches: v02Catalog.mode2AreaMatches,
                     archiveMaxZoom: sd.archiveMaxZoom,
                     rootBounds: sd.rootBounds,
                 });
@@ -392,6 +399,28 @@ export class DatasetSession {
 
     public dropEvictedTileColumn(tileKey: string, colName: string): void {
         this.tileClient.dropEvictedTileColumn(tileKey, colName);
+    }
+
+    public get hasPendingAreaWork(): boolean {
+        return this.tileClient.hasPendingAreaWork;
+    }
+
+    public getMode2AreaMatch(colorField: string): Mode2AreaGridMatch | null {
+        return this.tileClient.getMode2AreaMatch(colorField);
+    }
+
+    public setAreaDataListener(
+        cb: ((data: ResolvedMode2AreaData | null) => void) | null
+    ): void {
+        this.tileClient.onAreaDataUpdated = cb;
+    }
+
+    public syncMode2AreaGrids(spec: Mode2AreaSyncSpec | null): void {
+        this.tileClient.syncMode2AreaGrids(spec);
+    }
+
+    public clearMode2AreaActiveResult(): void {
+        this.tileClient.clearMode2AreaActiveResult();
     }
 
     public getCategoryCounts(

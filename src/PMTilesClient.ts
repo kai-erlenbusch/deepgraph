@@ -19,11 +19,30 @@ import type {
     TileSource,
 } from './lib/types.ts';
 import type {
+    AreaSubRegion,
+    AreaTileCoord,
     ArchiveInspectOptions,
+    ExtractedAreaColumnBuffer,
     InspectedArchiveMetadata,
+    Mode2AreaGridMatch,
     V02LaneKind,
     WorkerSpatialQuerySpec,
 } from './workerCodec.ts';
+
+export interface Mode2AreaSyncSpec {
+    colorField: string;
+    colOrigin: number;
+    targetAreaZ: number;
+    normBounds: { minU: number; maxU: number; minV: number; maxV: number };
+    renderedPointKeys: ReadonlyArray<string>;
+}
+
+export interface ResolvedMode2AreaData {
+    column: string;
+    cells: number;
+    regions: AreaSubRegion[];
+    cellsBuffer: Float32Array;
+}
 
 const MAX_COL_POOL_PER_COLUMN = 8;
 const MAX_COL_POOL_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB total cap across recycled column ArrayBuffers
@@ -334,6 +353,8 @@ export interface TileData {
     rowMaskSlices?: ArrayBuffer[];
     rowMaskCatBitsets?: Record<string, Uint32Array>;
     egoRowMaskSlices?: ArrayBuffer[];
+    _areaXyBuffer?: ArrayBuffer;
+    _areaColBuffers?: Record<string, ExtractedAreaColumnBuffer>;
 }
 
 export interface SchemaField {
@@ -448,6 +469,36 @@ export class PMTilesClient {
     private rowIdLane = -1;
     private allColLanes: number[] = [];
     private catCols: string[] = [];
+    private mode2AreaMatches: Record<string, Mode2AreaGridMatch> = {};
+    private pendingAppendAreaCols = new WeakMap<
+        object,
+        Record<string, ExtractedAreaColumnBuffer>
+    >();
+    private tileAreaXyBytes = new Map<string, number>();
+    private tileAreaColBytes = new Map<string, Map<string, number>>();
+    private workerDecodedAreaGridBytes = 0;
+    private areaAbsentByPair = new Map<string, Set<string>>();
+    private areaFetchInflight = new Map<string, Promise<void>>();
+    private areaFetchCtrls = new Set<AbortController>();
+    private areaPendingPieces = new Map<
+        string,
+        Map<string, { gridBuffer: ArrayBuffer; sumBuffer: ArrayBuffer }>
+    >();
+    private areaResolveGeneration = 0;
+    private areaResolveInFlight = false;
+    private areaQueuedJob: {
+        match: Mode2AreaGridMatch;
+        pairKey: string;
+        colOrigin: number;
+        candZ: number;
+        quantizedNormBounds: { minU: number; maxU: number; minV: number; maxV: number };
+        renderedSorted: string[];
+        emptyInBounds: string[];
+        baseSig: string;
+    } | null = null;
+    private areaLastResolvedSig = '';
+    private areaResolvedData: ResolvedMode2AreaData | null = null;
+    public onAreaDataUpdated: ((data: ResolvedMode2AreaData | null) => void) | null = null;
     private nextReqId = 0;
     private destroyed = false;
     private directoryWarm = false;
@@ -611,6 +662,8 @@ export class PMTilesClient {
         this.placeLane = -1;
         this.rowIdLane = -1;
         this.allColLanes = [];
+        this.mode2AreaMatches = {};
+        this.resetAllAreaState(false);
         this.clearRawPickTileCache(false);
         if (schemaBuffer || isLegacyV00) {
             for (const worker of this.allWorkers) {
@@ -720,6 +773,7 @@ export class PMTilesClient {
         placeLaneIndex: number;
         rowIdLaneIndex: number;
         groupsColumnToLane: Record<string, number>;
+        mode2AreaMatches?: Record<string, Mode2AreaGridMatch>;
         archiveMaxZoom: number;
         rootBounds: BoundingBox;
     }): void {
@@ -727,12 +781,14 @@ export class PMTilesClient {
         this.v02Lanes = params.lanes;
         this.colToLane = new Map(Object.entries(params.columnToLane));
         this.groupsLanes = new Map(Object.entries(params.groupsColumnToLane));
+        this.mode2AreaMatches = params.mode2AreaMatches ? { ...params.mode2AreaMatches } : {};
         this.placeLane = params.placeLaneIndex;
         this.rowIdLane = params.rowIdLaneIndex;
         this.allColLanes = params.lanes
             .filter((l) => l.kind === 'columns')
             .map((l) => l.index)
             .sort((a, b) => a - b);
+        const mode2AreaColumns = Object.keys(this.mode2AreaMatches);
 
         for (const worker of this.allWorkers) {
             const transfers: ArrayBuffer[] = [];
@@ -748,7 +804,10 @@ export class PMTilesClient {
                     requireChecksum: true,
                 };
             });
-            worker.postMessage({ action: 'init_lanes', lanes: workerLanes }, transfers);
+            worker.postMessage(
+                { action: 'init_lanes', lanes: workerLanes, mode2AreaColumns },
+                transfers
+            );
         }
     }
 
@@ -818,6 +877,15 @@ export class PMTilesClient {
 
     public dropEvictedTileColumn(tileKey: string, colName: string): void {
         this.tileCols.get(tileKey)?.delete(colName);
+        const cMap = this.tileAreaColBytes.get(tileKey);
+        if (cMap?.delete(colName)) {
+            if (cMap.size === 0) this.tileAreaColBytes.delete(tileKey);
+            this.allWorkers[0]?.postMessage({
+                action: 'drop_tile_column',
+                key: tileKey,
+                colName,
+            });
+        }
         const tile = this.activeTiles.get(tileKey);
         const pendingBuf = tile?.appendedColumns?.[colName];
         if (tile && pendingBuf) {
@@ -826,6 +894,441 @@ export class PMTilesClient {
             if (Object.keys(tile.appendedColumns!).length === 0) {
                 delete tile.appendedColumns;
                 tile.needsColumnAppend = false;
+            }
+        }
+    }
+
+    public get hasPendingAreaWork(): boolean {
+        return (
+            this.areaResolveInFlight ||
+            this.areaQueuedJob !== null ||
+            this.areaFetchInflight.size > 0
+        );
+    }
+
+    public getMode2AreaMatch(colorField: string): Mode2AreaGridMatch | null {
+        if (!colorField || !this.v02Lanes) return null;
+        return Object.prototype.hasOwnProperty.call(this.mode2AreaMatches, colorField)
+            ? this.mode2AreaMatches[colorField]
+            : null;
+    }
+
+    private commitAreaTileColumns(
+        key: string,
+        numRows: number,
+        xyBuffer: ArrayBuffer | undefined,
+        colBuffers: Record<string, ExtractedAreaColumnBuffer> | undefined
+    ): void {
+        if (
+            this.destroyed ||
+            this.allWorkers.length === 0 ||
+            Object.keys(this.mode2AreaMatches).length === 0
+        ) {
+            return;
+        }
+        const transfers: ArrayBuffer[] = [];
+        if (xyBuffer && xyBuffer.byteLength > 0) {
+            this.tileAreaXyBytes.set(key, xyBuffer.byteLength);
+            transfers.push(xyBuffer);
+        }
+        let filteredCols: Record<string, ExtractedAreaColumnBuffer> | undefined;
+        if (colBuffers) {
+            let colMap = this.tileAreaColBytes.get(key);
+            for (const [col, spec] of Object.entries(colBuffers)) {
+                if (!spec?.buffer || spec.buffer.byteLength <= 0) continue;
+                if (!Object.prototype.hasOwnProperty.call(this.mode2AreaMatches, col)) continue;
+                if (!colMap) {
+                    colMap = new Map();
+                    this.tileAreaColBytes.set(key, colMap);
+                }
+                colMap.set(col, spec.buffer.byteLength);
+                if (!filteredCols) filteredCols = {};
+                filteredCols[col] = spec;
+                transfers.push(spec.buffer);
+            }
+        }
+        if (transfers.length > 0) {
+            this.allWorkers[0].postMessage(
+                {
+                    action: 'store_area_tile_cols',
+                    key,
+                    numRows,
+                    ...(xyBuffer ? { xyBuffer } : {}),
+                    ...(filteredCols ? { colBuffers: filteredCols } : {}),
+                },
+                transfers
+            );
+        }
+    }
+
+    private abortAreaPieceFetches(): void {
+        for (const ctrl of this.areaFetchCtrls) ctrl.abort();
+        this.areaFetchCtrls.clear();
+        this.areaFetchInflight.clear();
+    }
+
+    public clearMode2AreaActiveResult(): void {
+        this.areaResolveGeneration++;
+        this.areaQueuedJob = null;
+        this.areaLastResolvedSig = '';
+        this.abortAreaPieceFetches();
+        if (this.areaResolvedData !== null) {
+            this.areaResolvedData = null;
+            this.onAreaDataUpdated?.(null);
+        }
+    }
+
+    private resetAllAreaState(notifyWorker: boolean): void {
+        this.clearMode2AreaActiveResult();
+        this.tileAreaXyBytes.clear();
+        this.tileAreaColBytes.clear();
+        this.workerDecodedAreaGridBytes = 0;
+        this.areaAbsentByPair.clear();
+        this.areaPendingPieces.clear();
+        if (notifyWorker && this.allWorkers.length > 0) {
+            this.allWorkers[0].postMessage({
+                action: 'clear_row_cache',
+                clearArea: true,
+                clearAreaRows: true,
+            });
+        }
+    }
+
+    public syncMode2AreaGrids(spec: Mode2AreaSyncSpec | null): void {
+        if (!spec || this.destroyed || !this.v02Lanes || this.allWorkers.length === 0) {
+            this.clearMode2AreaActiveResult();
+            return;
+        }
+        const match = this.getMode2AreaMatch(spec.colorField);
+        if (!match || this.archiveMaxZoom <= 0) {
+            this.clearMode2AreaActiveResult();
+            return;
+        }
+
+        const minU = Math.max(0.0, spec.normBounds.minU);
+        const maxU = Math.min(1.0, spec.normBounds.maxU);
+        const minV = Math.max(0.0, spec.normBounds.minV);
+        const maxV = Math.min(1.0, spec.normBounds.maxV);
+        if (minU >= maxU || minV >= maxV) {
+            this.clearMode2AreaActiveResult();
+            return;
+        }
+
+        let candZ = Math.max(
+            0,
+            Math.min(this.archiveMaxZoom - 1, Math.trunc(spec.targetAreaZ))
+        );
+        let tx0 = 0;
+        let tx1 = 0;
+        let ty0 = 0;
+        let ty1 = 0;
+        while (true) {
+            const nSide = 2 ** candZ;
+            tx0 = Math.max(0, Math.floor(minU * nSide));
+            tx1 = Math.min(nSide - 1, Math.floor(Math.min(0.999999999999, maxU) * nSide));
+            ty0 = Math.max(0, Math.floor(minV * nSide));
+            ty1 = Math.min(nSide - 1, Math.floor(Math.min(0.999999999999, maxV) * nSide));
+            const est = Math.max(1, tx1 - tx0 + 1) * Math.max(1, ty1 - ty0 + 1);
+            if (candZ <= 0 || est <= 160) break;
+            candZ--;
+        }
+        const invSide = 1.0 / 2 ** candZ;
+        const quantizedNormBounds = {
+            minU: tx0 * invSide,
+            maxU: (tx1 + 1) * invSide,
+            minV: ty0 * invSide,
+            maxV: (ty1 + 1) * invSide,
+        };
+
+        const renderedSorted = [...spec.renderedPointKeys].sort();
+        const maxEmptyZ = Math.min(this.archiveMaxZoom, candZ + 1);
+        const emptyInBounds: string[] = [];
+        for (const eKey of this.knownEmptyTiles) {
+            const parts = eKey.split('/');
+            const ez = parseInt(parts[0], 10);
+            if (ez > maxEmptyZ) continue;
+            const ex = parseInt(parts[1], 10);
+            const ey = parseInt(parts[2], 10);
+            const es = 0.5 ** ez;
+            if (
+                (ex + 1) * es > quantizedNormBounds.minU &&
+                ex * es < quantizedNormBounds.maxU &&
+                (ey + 1) * es > quantizedNormBounds.minV &&
+                ey * es < quantizedNormBounds.maxV
+            ) {
+                emptyInBounds.push(eKey);
+            }
+        }
+        emptyInBounds.sort();
+
+        const pairKey = `${match.gridLane}:${match.sumLane}`;
+        const absentCount = this.areaAbsentByPair.get(pairKey)?.size ?? 0;
+        const pendingCount = this.areaPendingPieces.get(pairKey)?.size ?? 0;
+        const baseSig = `${pairKey}:${match.column}:${spec.colOrigin}|Z${candZ}:${tx0},${tx1},${ty0},${ty1}|R:${renderedSorted.join(',')}|E:${emptyInBounds.length}`;
+        const fullSig = `${baseSig}|A:${absentCount}|P:${pendingCount}`;
+
+        if (
+            fullSig === this.areaLastResolvedSig &&
+            pendingCount === 0 &&
+            this.areaFetchInflight.size === 0
+        ) {
+            return;
+        }
+
+        this.areaQueuedJob = {
+            match,
+            pairKey,
+            colOrigin: spec.colOrigin,
+            candZ,
+            quantizedNormBounds,
+            renderedSorted,
+            emptyInBounds,
+            baseSig,
+        };
+        if (!this.areaResolveInFlight) {
+            void this.pumpAreaResolveLoop();
+        }
+    }
+
+    private ensureAreaPieceFetched(
+        pairKey: string,
+        gridLane: number,
+        sumLane: number,
+        coord: AreaTileCoord,
+        gen: number
+    ): Promise<void> {
+        const absentSet = this.areaAbsentByPair.get(pairKey);
+        if (absentSet?.has(coord.key)) return Promise.resolve();
+        const pendingMap = this.areaPendingPieces.get(pairKey);
+        if (pendingMap?.has(coord.key)) return Promise.resolve();
+
+        const fetchKey = `${pairKey}:${coord.key}`;
+        const existing = this.areaFetchInflight.get(fetchKey);
+        if (existing) return existing;
+
+        const ctrl = new AbortController();
+        this.areaFetchCtrls.add(ctrl);
+        const tileId = zxyToTileId(coord.z, coord.tx, coord.ty);
+        const prio = coord.z <= 2 ? 350 : Math.max(10, 180 - coord.z * 10);
+
+        const markAbsent = () => {
+            let set = this.areaAbsentByPair.get(pairKey);
+            if (!set) {
+                set = new Set();
+                this.areaAbsentByPair.set(pairKey, set);
+            }
+            set.add(coord.key);
+        };
+
+        const p = Promise.all([
+            this.fetchSingleV02Piece(
+                coord.z,
+                tileId,
+                gridLane,
+                null,
+                prio,
+                ctrl.signal,
+                false,
+                false
+            ),
+            this.fetchSingleV02Piece(
+                coord.z,
+                tileId,
+                sumLane,
+                null,
+                prio,
+                ctrl.signal,
+                false,
+                false
+            ),
+        ])
+            .then(([gridBuf, sumBuf]) => {
+                if (this.destroyed || ctrl.signal.aborted || gen !== this.areaResolveGeneration) {
+                    return;
+                }
+                if (!gridBuf || !sumBuf) {
+                    markAbsent();
+                    return;
+                }
+                let pMap = this.areaPendingPieces.get(pairKey);
+                if (!pMap) {
+                    pMap = new Map();
+                    this.areaPendingPieces.set(pairKey, pMap);
+                }
+                pMap.set(coord.key, {
+                    gridBuffer: gridBuf.slice(0),
+                    sumBuffer: sumBuf.slice(0),
+                });
+            })
+            .catch((err: any) => {
+                if (
+                    this.destroyed ||
+                    ctrl.signal.aborted ||
+                    err?.name === 'AbortError' ||
+                    gen !== this.areaResolveGeneration
+                ) {
+                    return;
+                }
+                console.warn(
+                    `[ArrowTiles] Skipping failed v0.2 area piece ${coord.key} (lanes ${gridLane}/${sumLane}):`,
+                    err
+                );
+                markAbsent();
+            })
+            .finally(() => {
+                this.areaFetchCtrls.delete(ctrl);
+                if (this.areaFetchInflight.get(fetchKey) === p) {
+                    this.areaFetchInflight.delete(fetchKey);
+                }
+            });
+
+        this.areaFetchInflight.set(fetchKey, p);
+        return p;
+    }
+
+    private async pumpAreaResolveLoop(): Promise<void> {
+        if (this.areaResolveInFlight) return;
+        this.areaResolveInFlight = true;
+        try {
+            while (!this.destroyed && this.areaQueuedJob && this.allWorkers.length > 0) {
+                const job = this.areaQueuedJob;
+                this.areaQueuedJob = null;
+                const myGen = this.areaResolveGeneration;
+
+                const newPieces: {
+                    key: string;
+                    gridBuffer: ArrayBuffer;
+                    sumBuffer: ArrayBuffer;
+                }[] = [];
+                const transfers: ArrayBuffer[] = [];
+                const pendingMap = this.areaPendingPieces.get(job.pairKey);
+                if (pendingMap && pendingMap.size > 0) {
+                    for (const [k, pair] of pendingMap.entries()) {
+                        newPieces.push({
+                            key: k,
+                            gridBuffer: pair.gridBuffer,
+                            sumBuffer: pair.sumBuffer,
+                        });
+                        transfers.push(pair.gridBuffer, pair.sumBuffer);
+                    }
+                    pendingMap.clear();
+                }
+
+                const absentArr = Array.from(this.areaAbsentByPair.get(job.pairKey) ?? []);
+                let res: any;
+                try {
+                    res = await this.sendRpc(
+                        {
+                            action: 'resolve_area_grids',
+                            cells: job.match.cells,
+                            gridLane: job.match.gridLane,
+                            sumLane: job.match.sumLane,
+                            colName: job.match.column,
+                            colOrigin: job.colOrigin,
+                            newPieces,
+                            normBounds: job.quantizedNormBounds,
+                            targetAreaZ: job.candZ,
+                            archiveMaxZoom: this.archiveMaxZoom,
+                            absentAreaKeys: absentArr,
+                            renderedPointKeys: job.renderedSorted,
+                            knownEmptyPointKeys: job.emptyInBounds,
+                        },
+                        transfers,
+                        this.allWorkers[0]
+                    );
+                } catch (err: any) {
+                    if (this.destroyed || myGen !== this.areaResolveGeneration) break;
+                    console.warn('[ArrowTiles] Area grid worker resolution failed:', err);
+                    // Mark any batch pieces that failed decode as absent so we never retry in an infinite loop
+                    if (newPieces.length > 0) {
+                        let aSet = this.areaAbsentByPair.get(job.pairKey);
+                        if (!aSet) {
+                            aSet = new Set();
+                            this.areaAbsentByPair.set(job.pairKey, aSet);
+                        }
+                        for (const np of newPieces) aSet.add(np.key);
+                        if (!this.areaQueuedJob) this.areaQueuedJob = job;
+                    }
+                    continue;
+                }
+
+                if (this.destroyed || myGen !== this.areaResolveGeneration) break;
+                if (typeof res.decodedGridBytes === 'number') {
+                    this.workerDecodedAreaGridBytes = res.decodedGridBytes;
+                }
+
+                const postAbsent = this.areaAbsentByPair.get(job.pairKey)?.size ?? 0;
+                const postPending = this.areaPendingPieces.get(job.pairKey)?.size ?? 0;
+                this.areaLastResolvedSig = `${job.baseSig}|A:${postAbsent}|P:${postPending}`;
+
+                const cellsBuf =
+                    res.cellsBuffer instanceof ArrayBuffer
+                        ? new Float32Array(res.cellsBuffer)
+                        : new Float32Array(0);
+                this.areaResolvedData = {
+                    column: job.match.column,
+                    cells: job.match.cells,
+                    regions: Array.isArray(res.regions) ? res.regions : [],
+                    cellsBuffer: cellsBuf,
+                };
+                this.onAreaDataUpdated?.(this.areaResolvedData);
+
+                const neededTiles: AreaTileCoord[] = Array.isArray(res.neededTiles)
+                    ? res.neededTiles
+                    : [];
+                if (neededTiles.length > 0) {
+                    const tier0 = neededTiles.filter((t) => t.z <= 2);
+                    const tier1 = neededTiles.filter((t) => t.z > 2);
+                    if (tier0.length > 0) {
+                        await Promise.all(
+                            tier0.map((nt) =>
+                                this.ensureAreaPieceFetched(
+                                    job.pairKey,
+                                    job.match.gridLane,
+                                    job.match.sumLane,
+                                    nt,
+                                    myGen
+                                )
+                            )
+                        );
+                        if (
+                            !this.destroyed &&
+                            myGen === this.areaResolveGeneration &&
+                            !this.areaQueuedJob
+                        ) {
+                            this.areaQueuedJob = job;
+                        }
+                    }
+                    if (tier1.length > 0 && !this.destroyed && myGen === this.areaResolveGeneration) {
+                        void Promise.all(
+                            tier1.map((nt) =>
+                                this.ensureAreaPieceFetched(
+                                    job.pairKey,
+                                    job.match.gridLane,
+                                    job.match.sumLane,
+                                    nt,
+                                    myGen
+                                )
+                            )
+                        ).then(() => {
+                            if (
+                                !this.destroyed &&
+                                myGen === this.areaResolveGeneration &&
+                                !this.areaQueuedJob
+                            ) {
+                                this.areaQueuedJob = job;
+                                if (!this.areaResolveInFlight) {
+                                    void this.pumpAreaResolveLoop();
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        } finally {
+            this.areaResolveInFlight = false;
+            if (!this.destroyed && this.areaQueuedJob) {
+                void this.pumpAreaResolveLoop();
             }
         }
     }
@@ -1688,6 +2191,7 @@ export class PMTilesClient {
         pooledRawPayloadBytes: number;
         rawPickCacheEntries: number;
         rawPickCacheBytes: number;
+        workerAreaRetainedBytes: number;
         totalRetainedCpuBytes: number;
     } {
         let uploadedTileCount = 0;
@@ -1718,6 +2222,15 @@ export class PMTilesClient {
         for (const b of this.tileRowIndexBytes.values()) {
             workerRowIndexBytes += b;
         }
+        let workerAreaRetainedBytes = this.workerDecodedAreaGridBytes;
+        for (const b of this.tileAreaXyBytes.values()) {
+            workerAreaRetainedBytes += b;
+        }
+        for (const cMap of this.tileAreaColBytes.values()) {
+            for (const b of cMap.values()) {
+                workerAreaRetainedBytes += b;
+            }
+        }
         return {
             activeTileCount: this.activeTiles.size,
             uploadedTileCount,
@@ -1729,11 +2242,13 @@ export class PMTilesClient {
             pooledRawPayloadBytes: 0,
             rawPickCacheEntries: this.pickCache.size,
             rawPickCacheBytes: this.pickCacheBytes,
+            workerAreaRetainedBytes,
             totalRetainedCpuBytes:
                 retainedTileCpuBytes +
                 pooledColumnBytes +
                 this.pickCacheBytes +
                 workerRowIndexBytes +
+                workerAreaRetainedBytes +
                 this.retainedFilterBytes,
         };
     }
@@ -1799,6 +2314,11 @@ export class PMTilesClient {
         const keyPrefix = `${key}\0`;
         for (const bKey of Array.from(this.colBackoff.keys())) {
             if (bKey.startsWith(keyPrefix)) this.colBackoff.delete(bKey);
+        }
+        const hadArea =
+            this.tileAreaXyBytes.delete(key) || this.tileAreaColBytes.delete(key);
+        if (hadArea) {
+            this.allWorkers[0]?.postMessage({ action: 'drop_tile', key });
         }
         this.dropWorkerTileIndex(key);
         this.activeTiles.delete(key);
@@ -2012,6 +2532,11 @@ export class PMTilesClient {
         for (const col of Object.keys(newCols)) {
             resSet.add(col);
             this.colBackoff.delete(`${key}\0${col}`);
+        }
+        const areaCols = this.pendingAppendAreaCols.get(newCols);
+        if (areaCols) {
+            this.pendingAppendAreaCols.delete(newCols);
+            this.commitAreaTileColumns(key, tile.numRows, undefined, areaCols);
         }
         if (!tile.uploadedToGpu && tile.needsUpdate) {
             tile.columns = { ...tile.columns, ...newCols };
@@ -2369,6 +2894,7 @@ export class PMTilesClient {
     public destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        this.resetAllAreaState(false);
         this.fastFetch?.abortPrefetch();
         this.clearRawPickTileCache(false, true);
         this.abortPendingWork();
@@ -2401,6 +2927,7 @@ export class PMTilesClient {
             data.action === 'query_loaded_selection' ||
             data.action === 'merge_selection_chunks' ||
             data.action === 'query_group_counts' ||
+            data.action === 'resolve_area_grids' ||
             data.action === 'index_tile_rowids' ||
             data.action === 'probe_rowids' ||
             data.action === 'decompress' ||
@@ -2450,6 +2977,9 @@ export class PMTilesClient {
                 } else {
                     if (data.dictionaries && this.onDictionariesLoaded) {
                         this.onDictionariesLoaded(data.dictionaries);
+                    }
+                    if (data.areaColBuffers && typeof data.areaColBuffers === 'object') {
+                        this.pendingAppendAreaCols.set(data.columns, data.areaColBuffers);
                     }
                     req.resolve(data.columns);
                 }
@@ -2540,6 +3070,12 @@ export class PMTilesClient {
                     Array.isArray(data.egoRowMaskSlices) &&
                     data.egoRowMaskSlices.length > 0
                         ? { egoRowMaskSlices: data.egoRowMaskSlices }
+                        : {}),
+                    ...(data.areaXyBuffer instanceof ArrayBuffer
+                        ? { _areaXyBuffer: data.areaXyBuffer }
+                        : {}),
+                    ...(data.areaColBuffers && typeof data.areaColBuffers === 'object'
+                        ? { _areaColBuffers: data.areaColBuffers }
                         : {}),
                 };
                 req.resolve(tileData);
@@ -2855,6 +3391,13 @@ export class PMTilesClient {
     private commitLoadedTile(key: string, tileData: TileData, priority: number): void {
         this.backoff.delete(key);
         this.emittedZeroTilesError = false;
+        const areaXy = tileData._areaXyBuffer;
+        const areaCols = tileData._areaColBuffers;
+        delete tileData._areaXyBuffer;
+        delete tileData._areaColBuffers;
+        if (areaXy || areaCols) {
+            this.commitAreaTileColumns(key, tileData.numRows, areaXy, areaCols);
+        }
         this.activeTiles.set(key, tileData);
         if (this.v02Lanes) {
             this.tileCols.set(key, new Set(Object.keys(tileData.columns)));
@@ -3058,6 +3601,14 @@ export class PMTilesClient {
                                 this.recycleColumnBuffers(baseTile.columns);
                                 this.recycleColumnBuffers(extraCols);
                                 return;
+                            }
+                            const extraAreaCols = this.pendingAppendAreaCols.get(extraCols);
+                            if (extraAreaCols) {
+                                this.pendingAppendAreaCols.delete(extraCols);
+                                baseTile._areaColBuffers = {
+                                    ...(baseTile._areaColBuffers ?? {}),
+                                    ...extraAreaCols,
+                                };
                             }
                             baseTile.columns = { ...baseTile.columns, ...extraCols };
                         } catch (laneErr: any) {
