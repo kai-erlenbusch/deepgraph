@@ -3177,6 +3177,7 @@ export function selectDisjointAreaRegions(params: {
     archiveMaxZoom: number;
     readyAreaKeys: ReadonlySet<string>;
     absentAreaKeys: ReadonlySet<string>;
+    failedAreaKeys?: ReadonlySet<string>;
     renderedPointKeys: ReadonlySet<string>;
     knownEmptyPointKeys: ReadonlySet<string>;
     maxScreenTiles?: number;
@@ -3191,6 +3192,7 @@ export function selectDisjointAreaRegions(params: {
         archiveMaxZoom,
         readyAreaKeys,
         absentAreaKeys,
+        failedAreaKeys,
         renderedPointKeys,
         knownEmptyPointKeys,
     } = params;
@@ -3229,6 +3231,7 @@ export function selectDisjointAreaRegions(params: {
         z >= archiveMaxZoom || absentAreaKeys.has(key);
     const isAreaReady = (z: number, key: string): boolean =>
         z < archiveMaxZoom && readyAreaKeys.has(key);
+    const isAreaFailed = (key: string): boolean => Boolean(failedAreaKeys?.has(key));
 
     const intersectsNorm = (z: number, tx: number, ty: number): boolean => {
         const s = 0.5 ** z;
@@ -3313,7 +3316,7 @@ export function selectDisjointAreaRegions(params: {
         }
 
         const ready = isAreaReady(z, key);
-        if (!ready && z <= effectiveAreaZ) {
+        if (!ready && !isAreaFailed(key) && z <= effectiveAreaZ) {
             pushNeeded(z, tx, ty, key);
         }
 

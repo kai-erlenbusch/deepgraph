@@ -476,10 +476,25 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
           const deadline = performance.now() + 10_000;
           while (performance.now() < deadline) {
             const tm: any = (window as any).__diag.getTileManager();
-            if (tm && tm.loadingTiles.size === 0 && tm.activeTiles.size === 19) break;
+            const store: any = (window as any).__diag.tileStore;
+            const nowSec = performance.now() * 0.001;
+            let allFadedIn = true;
+            for (const s of store?.slots ?? []) {
+              if (s && s.visible && nowSec - s.spawnTime < 0.36) allFadedIn = false;
+            }
+            if (
+              tm &&
+              tm.loadingTiles.size === 0 &&
+              tm.activeTiles.size === 19 &&
+              store.getActivePointsCount() === 240 &&
+              store.isDiscScaleSettled !== false &&
+              allFadedIn
+            ) {
+              break;
+            }
             await new Promise((r) => setTimeout(r, 15));
           }
-          await new Promise((r) => setTimeout(r, 420)); // allow 300ms fadeAlpha & 280ms disc settle
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         },
         { url: urlV01, pref: expectedPowerPref }
       );
@@ -536,10 +551,25 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
           const deadline = performance.now() + 10_000;
           while (performance.now() < deadline) {
             const tm: any = (window as any).__diag.getTileManager();
-            if (tm && tm.loadingTiles.size === 0 && tm.activeTiles.size === 19) break;
+            const store: any = (window as any).__diag.tileStore;
+            const nowSec = performance.now() * 0.001;
+            let allFadedIn = true;
+            for (const s of store?.slots ?? []) {
+              if (s && s.visible && nowSec - s.spawnTime < 0.36) allFadedIn = false;
+            }
+            if (
+              tm &&
+              tm.loadingTiles.size === 0 &&
+              tm.activeTiles.size === 19 &&
+              store.getActivePointsCount() === 240 &&
+              store.isDiscScaleSettled !== false &&
+              allFadedIn
+            ) {
+              break;
+            }
             await new Promise((r) => setTimeout(r, 15));
           }
-          await new Promise((r) => setTimeout(r, 420));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         },
         { url: urlV02, pref: expectedPowerPref }
       );
@@ -2434,8 +2464,13 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       const pageErrors: string[] = [];
       const consoleErrors: string[] = [];
       page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      let allowExpectedHttp500Log = false;
       page.on('console', (m) => {
-        if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+        if (
+          m.type() === 'error' &&
+          !m.text().includes('favicon.ico') &&
+          !(allowExpectedHttp500Log && m.text().includes('status of 500'))
+        ) {
           consoleErrors.push(m.text());
         }
       });
@@ -2980,6 +3015,357 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(fullParity.litPixelsA).toBeGreaterThan(200);
       expect(fullParity.diffPixels).toBe(0);
 
+      // =====================================================================
+      // 5. Reviewer Hardening Checks:
+      //    (a) Multi-worker `getSelectedRowIds` / `setFilteredRowIds` (`drop_row_index`)
+      //        MUST NOT wipe Worker-0 `cachedTileAreaRows` subtraction!
+      //    (b) HTTP-500 / corrupt `"area"` piece fault injection MUST fall back cleanly
+      //        to parent `"area"` grid without `'nothing_hidden'` holes or retry storms!
+      //    (c) Mid-flight `tier1` `"area"` fetch race during `setEncoding` column switch
+      //        & viewport pan MUST NOT clobber active state or leak `areaPendingPieces`!
+      //    (d) Swapped spatial axes (`x: 'y_u16', y: 'x_u16'`) + `flipY: true` + concave
+      //        `lasso` filter + extreme deep zoom (`z > archiveMaxZoom + 6`)!
+      // =====================================================================
+      await page.evaluate(
+        async ({ u02, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u02,
+            powerPreference: pref,
+            detailOffset: 1, // Loads Z=0..1 (5 tiles) across all 4 workers while Z=2..3 remain hidden!
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+              smoothingKernel: 1,
+            },
+          });
+          (window as any).__pHard = plot;
+          (window as any).__dHard = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = (window as any).__dHard.getTileManager();
+          const cr = (plot as any).computeRasterizer;
+          const dl = performance.now() + 10_000;
+          while (
+            performance.now() < dl &&
+            (tm.loadingTiles.size > 0 ||
+              tm.hasPendingColumnAppends ||
+              tm.hasPendingAreaWork ||
+              cr.areaCellsBuffer === null)
+          ) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        },
+        { u02: urlV02, pref: expectedPowerPref }
+      );
+      const pngBeforeRowIndexing = (await canvas.screenshot({ type: 'png' })).toString('base64');
+
+      const rowIndexPreservation = await page.evaluate(async () => {
+        const plot = (window as any).__pHard;
+        const diag = (window as any).__dHard;
+        const tm = diag.getTileManager();
+        const cr = (plot as any).computeRasterizer;
+
+        const cellsBefore = Array.from(cr.activeAreaData?.cellsBuffer ?? []) as number[];
+        const retainedBefore = tm.getCpuMemoryStats().workerAreaRetainedBytes;
+        const db = plot.getMetadata()!.dataBounds!;
+
+        // Trigger multi-worker `index_tile_rowids` via `getSelectedRowIds` AND `setFilteredRowIds`
+        plot.setFilter({
+          rect: { minX: db.min_x, maxX: db.max_x, minY: db.min_y, maxY: db.max_y },
+        });
+        const sel = await plot.getSelectedRowIds();
+        plot.setFilter(null);
+        await plot.setFilteredRowIds([1, 2, 3, 4]);
+        await plot.setFilteredRowIds(null);
+
+        const dl = performance.now() + 10_000;
+        while (
+          performance.now() < dl &&
+          (tm.loadingTiles.size > 0 ||
+            tm.hasPendingColumnAppends ||
+            tm.hasPendingAreaWork ||
+            cr.areaCellsBuffer === null)
+        ) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+        const cellsAfter = Array.from(cr.activeAreaData?.cellsBuffer ?? []) as number[];
+        const retainedAfter = tm.getCpuMemoryStats().workerAreaRetainedBytes;
+        let maxCellDiff = 0;
+        for (let i = 0; i < Math.max(cellsBefore.length, cellsAfter.length); i++) {
+          const d = Math.abs((cellsBefore[i] ?? 0) - (cellsAfter[i] ?? 0));
+          if (d > maxCellDiff) maxCellDiff = d;
+        }
+        return {
+          matchedRows: sel.totalMatched,
+          retainedBefore,
+          retainedAfter,
+          cellsLenBefore: cellsBefore.length,
+          cellsLenAfter: cellsAfter.length,
+          maxCellDiff,
+        };
+      });
+      expect(rowIndexPreservation.matchedRows).toBeGreaterThan(20);
+      expect(rowIndexPreservation.retainedAfter).toBe(rowIndexPreservation.retainedBefore);
+      expect(rowIndexPreservation.cellsLenAfter).toBe(rowIndexPreservation.cellsLenBefore);
+      expect(rowIndexPreservation.maxCellDiff).toBe(0); // Exact 0 subtraction drift after multi-worker row indexing!
+      const pngAfterRowIndexing = (await canvas.screenshot({ type: 'png' })).toString('base64');
+      const rowIdxPngCmp = await compareCanvasPngs(page, pngBeforeRowIndexing, pngAfterRowIndexing);
+      expect(rowIdxPngCmp.diffPixels).toBe(0);
+
+      // (c) Mid-flight `tier1` race during `setEncoding` switch + viewport pan + extreme deep zoom + swapped concave lasso
+      const raceAndSwappedRes = await page.evaluate(async () => {
+        const plot = (window as any).__pHard;
+        const tm: any = (window as any).__dHard.getTileManager();
+        const cr = (plot as any).computeRasterizer;
+        const store = (window as any).__dHard.tileStore;
+        const bz = (plot as any).rendererWrapper.baseZoom;
+
+        // Clear worker area grid cache and pause Z=2 area fetch (`lanes 7 & 8`), then switch to `sort_val` mid-flight!
+        tm.clearMode2AreaActiveResult();
+        tm.allWorkers[0].postMessage({ action: 'clear_row_cache', clearArea: true, clearAreaRows: false });
+        let releaseStaleZ2!: () => void;
+        let sawStaleZ2 = false;
+        const staleGate = new Promise<void>((r) => (releaseStaleZ2 = r));
+        const origFetch = tm.fetchSingleV02Piece.bind(tm);
+        tm.fetchSingleV02Piece = async (z: number, tileId: number, laneIdx: number, ...rest: any[]) => {
+          if (!sawStaleZ2 && z === 2 && (laneIdx === 7 || laneIdx === 8)) {
+            sawStaleZ2 = true;
+            await staleGate;
+          }
+          return origFetch(z, tileId, laneIdx, ...rest);
+        };
+
+        plot.setViewport({ zoom: bz * 3.0 });
+        await new Promise((r) => setTimeout(r, 40));
+        // Switch away to unsummarized `sort_val` while Z=2 `val_f32` area fetch is mid-flight
+        plot.setEncoding({
+          pipeline: 'cartesian',
+          aggregation: 'mean_field',
+          color: { field: 'sort_val', scale: 'viridis', domain: [0, 240] },
+        });
+        tm.fetchSingleV02Piece = origFetch;
+        releaseStaleZ2();
+        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const staleClobberedUnsummarized = cr.areaCellsBuffer !== null || tm.areaPendingPieces.size > 0;
+
+        // Switch back to `val_f32` with SWAPPED spatial axes (`x: 'y_u16', y: 'x_u16'`) + `flipY: true` + concave 5-vertex lasso!
+        plot.fitView();
+        plot.setEncoding({
+          pipeline: 'cartesian',
+          aggregation: 'mean_field',
+          x: { field: 'y_u16' },
+          y: { field: 'x_u16' },
+          flipY: true,
+          color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+        });
+        let dl = performance.now() + 10_000;
+        while (
+          performance.now() < dl &&
+          (store.isTransitioning ||
+            tm.loadingTiles.size > 0 ||
+            tm.hasPendingColumnAppends ||
+            tm.hasPendingAreaWork ||
+            cr.areaCellsBuffer === null)
+        ) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const db = plot.getMetadata()!.dataBounds!;
+        // On swapped axes (`x = y_u16`, `y = x_u16`), active dataX spans `[min_y, max_y]` and dataY spans `[min_x, max_x]`
+        const cx = 0.5 * (db.min_y + db.max_y);
+        const cy = 0.5 * (db.min_x + db.max_x);
+        const rx = 0.25 * (db.max_y - db.min_y);
+        const ry = 0.25 * (db.max_x - db.min_x);
+        // Concave chevron polygon (deep top-center notch at `(cx, cy - 0.12 * ry)`)
+        plot.setFilter({
+          lasso: {
+            points: [
+              [cx - rx, cy + ry],
+              [cx, cy - 0.15 * ry],
+              [cx + rx, cy + ry],
+              [cx + rx, cy - ry],
+              [cx - rx, cy - ry],
+            ],
+          },
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const swappedHasAreaBuf = cr.areaCellsBuffer !== null;
+
+        // Extreme deep zoom (`z > archiveMaxZoom + 6` -> `cellAreaPx > 500,000`)
+        plot.setFilter(null);
+        plot.setEncoding({ x: null, y: null, flipY: false });
+        dl = performance.now() + 10_000;
+        while (performance.now() < dl && store.isTransitioning) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        plot.setViewOptions({ detailOffset: -8 });
+        plot.setViewport({ zoom: bz * 4096 });
+        dl = performance.now() + 10_000;
+        while (performance.now() < dl && (tm.loadingTiles.size > 0 || tm.hasPendingAreaWork)) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const deepZoomOk = !store.isTransitioning;
+
+        plot.destroy();
+        (window as any).__pHard = null;
+        (window as any).__dHard = null;
+        return { staleClobberedUnsummarized, swappedHasAreaBuf, deepZoomOk };
+      });
+      expect(raceAndSwappedRes).toEqual({
+        staleClobberedUnsummarized: false,
+        swappedHasAreaBuf: true,
+        deepZoomOk: true,
+      });
+
+      // (d) Corrupt Zstd XXH64 `"area"` pieces (`Z = 1` inside coalesced Tier-0 Range) AND
+      //     HTTP-500 `"area"` pieces (`Z = 2` on zoom-in while `Z = 0..2` points load and `Z = 3` stays hidden):
+      //     Both must fall back cleanly to healthy parent `"area"` grids (never punch `'nothing_hidden'` holes!)
+      //     and issue 0 retry storms at rest!
+      const z1OnlyAreaPieces = area0Pieces.filter((p) => p.tileId >= 1 && p.tileId <= 4);
+      const z2AreaPieces = area0Pieces.filter((p) => p.tileId >= 5);
+      expect(z1OnlyAreaPieces.length).toBeGreaterThan(0);
+      expect(z2AreaPieces.length).toBeGreaterThan(0);
+
+      // Phase d1: Corrupt Zstd checksum on `Z >= 1` `"area"` pieces inside the cold-boot coalesced Range
+      const z1PlusAreaPieces = area0Pieces.filter((p) => p.tileId >= 1);
+      rangeSrv.setFaultInjector((req, buf) => {
+        let mutated: Buffer | null = null;
+        for (const p of z1PlusAreaPieces) {
+          if (req.start < p.end && p.start < req.end) {
+            if (!mutated) mutated = Buffer.from(buf);
+            const corruptPos = Math.max(0, Math.min(mutated.length - 1, p.end - req.start - 1));
+            mutated[corruptPos] ^= 0xff;
+          }
+        }
+        return mutated ? { body: mutated } : null;
+      });
+
+      const zstdFaultFallbackRes = await page.evaluate(
+        async ({ u02, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: `${u02}?zstdfault=1`,
+            powerPreference: pref,
+            detailOffset: 1, // Loads Z=0..1 points (`selfAndAncComplete === true` at Z=1), while Z=2..3 remain hidden!
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+              smoothingKernel: 1,
+            },
+          });
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const cr = (plot as any).computeRasterizer;
+          const dl = performance.now() + 10_000;
+          while (
+            performance.now() < dl &&
+            (tm.loadingTiles.size > 0 || tm.hasPendingColumnAppends || tm.hasPendingAreaWork)
+          ) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          await new Promise((r) => setTimeout(r, 60));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const fallbackRegions = (cr.activeAreaData?.regions ?? []).map((r: any) => r.key);
+          const hasAreaBuf = cr.areaCellsBuffer !== null;
+          plot.destroy();
+          return { hasAreaBuf, fallbackRegions };
+        },
+        { u02: urlV02, pref: expectedPowerPref }
+      );
+      expect(zstdFaultFallbackRes.hasAreaBuf).toBe(true);
+      expect(zstdFaultFallbackRes.fallbackRegions).toEqual(['0/0/0']); // Clean parent fallback on Zstd checksum fault!
+
+      // Phase d2: Warm `Z = 0..1` `"area"` grids cleanly at `detailOffset: -1` (`targetAreaZ = 1`),
+      // then arm HTTP 500 on `Z = 2` `"area"` pieces and zoom into `Z = 0..2` points (`selfAndAncComplete === true` at Z=2, Z=3 hidden)!
+      rangeSrv.setFaultInjector(null);
+      allowExpectedHttp500Log = false;
+      await page.evaluate(
+        async ({ u02, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: `${u02}?http500fault=1`,
+            powerPreference: pref,
+            detailOffset: -1, // currentZ = 0 -> targetAreaZ = 1 (only Z=0..1 area grids fetched!)
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+              smoothingKernel: 1,
+            },
+          });
+          const tm = (plot as any)[INTERNAL_DIAGNOSTICS]().getTileManager();
+          const cr = (plot as any).computeRasterizer;
+          const dl = performance.now() + 10_000;
+          while (
+            performance.now() < dl &&
+            (tm.loadingTiles.size > 0 ||
+              tm.hasPendingAreaWork ||
+              !(cr.activeAreaData?.regions ?? []).some((r: any) => r.z === 1))
+          ) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          (window as any).__pFault = plot;
+        },
+        { u02: urlV02, pref: expectedPowerPref }
+      );
+
+      expect(consoleErrors).toEqual([]); // 0 console errors across all non-500 phases!
+      allowExpectedHttp500Log = true;
+      let area500Hits = 0;
+      rangeSrv.setFaultInjector((req) => {
+        if (findFirstOverlap([req], z2AreaPieces)) {
+          area500Hits++;
+          return { status: 500 };
+        }
+        return null;
+      });
+      const http500FallbackRes = await page.evaluate(async () => {
+        const plot = (window as any).__pFault;
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const tm = diag.getTileManager();
+        const cr = (plot as any).computeRasterizer;
+        const bz = (plot as any).rendererWrapper.baseZoom;
+        plot.setViewOptions({ detailOffset: 1 });
+        plot.setViewport({ zoom: bz * 2.4 }); // floor(log2(2.4))=1 -> loads Z=0..2 points, targetAreaZ=2 (Z=3 hidden!)
+        const dl = performance.now() + 10_000;
+        while (
+          performance.now() < dl &&
+          (tm.loadingTiles.size > 0 || tm.hasPendingColumnAppends || tm.hasPendingAreaWork)
+        ) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const fallbackRegions = (cr.activeAreaData?.regions ?? []).map((r: any) => r.z);
+        return {
+          hasAreaBuf: cr.areaCellsBuffer !== null,
+          fallbackRegions,
+        };
+      });
+      expect(area500Hits).toBeGreaterThan(0);
+      expect(http500FallbackRes.hasAreaBuf).toBe(true);
+      expect(http500FallbackRes.fallbackRegions.length).toBeGreaterThan(0);
+      expect(Math.max(...http500FallbackRes.fallbackRegions)).toBe(1); // Clean fallback to Z=1 parent grids, 0 blank holes!
+      const hitsAtRest = area500Hits;
+      await page.waitForTimeout(300);
+      expect(area500Hits).toBe(hitsAtRest); // 0 retry storms at rest!
+      rangeSrv.setFaultInjector(null);
+      allowExpectedHttp500Log = false;
+      await page.evaluate(() => {
+        (window as any).__pFault.destroy();
+        (window as any).__pFault = null;
+      });
+
       const finalGpu = await page.evaluate(async () => {
         const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
         return getGpuStats();
@@ -3029,8 +3415,13 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       const pageErrors: string[] = [];
       const consoleErrors: string[] = [];
       page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      let allowExpectedHttp500Log = false;
       page.on('console', (m) => {
-        if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+        if (
+          m.type() === 'error' &&
+          !m.text().includes('favicon.ico') &&
+          !(allowExpectedHttp500Log && m.text().includes('status of 500'))
+        ) {
           consoleErrors.push(m.text());
         }
       });
@@ -3064,7 +3455,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           const plot = await Deepgraph.create(document.getElementById('stage')!, {
             url: u,
             powerPreference: pref,
-            presetResolver: resolveDemoPreset,
+            preset: resolveDemoPreset,
             detailOffset: -1,
           });
           const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
@@ -3090,6 +3481,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
 
           // Lens 1: Sky in Colour (`Mode 0` optical — untouched, `areaCellsBuffer === null`)
           await waitSettled();
+          const mode0ComputeMode = store.computeMode;
           const mode0HasAreaBuf = cr.areaCellsBuffer !== null;
           const mode0Pts = store.getActivePointsCount();
 
@@ -3130,6 +3522,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
 
           plot.destroy();
           return {
+            mode0ComputeMode,
             mode0HasAreaBuf,
             mode0Pts,
             teffHasAreaBuf,
@@ -3141,6 +3534,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
         { u: urlGaiaSample, pref: expectedPowerPref }
       );
 
+      expect(gaiaSampleRes.mode0ComputeMode).toBe(0);
       expect(gaiaSampleRes.mode0Pts).toBeGreaterThan(10_000);
       expect(gaiaSampleRes.mode0HasAreaBuf).toBe(false);
       expect(gaiaSampleRes.teffHasAreaBuf).toBe(true);
@@ -3171,7 +3565,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             const plot = await Deepgraph.create(document.getElementById('stage')!, {
               url: u,
               powerPreference: pref,
-              presetResolver: resolveDemoPreset,
+              preset: resolveDemoPreset,
               detailOffset: -3,
             });
             plot.setViewOptions(teffLens.patch);

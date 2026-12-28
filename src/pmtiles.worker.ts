@@ -246,6 +246,13 @@ if (isWorkerScope) {
             return;
         }
 
+        if (data.action === 'drop_row_index') {
+            if (typeof data.key === 'string') {
+                cachedTileRowIndex.delete(data.key);
+            }
+            return;
+        }
+
         if (data.action === 'drop_tile') {
             if (typeof data.key === 'string') {
                 cachedTileRowIndex.delete(data.key);
@@ -823,6 +830,9 @@ if (isWorkerScope) {
                     readyAreaKeys: readySet,
                     absentAreaKeys: new Set<string>(
                         Array.isArray(data.absentAreaKeys) ? data.absentAreaKeys : []
+                    ),
+                    failedAreaKeys: new Set<string>(
+                        Array.isArray(data.failedAreaKeys) ? data.failedAreaKeys : []
                     ),
                     renderedPointKeys: new Set<string>(
                         Array.isArray(data.renderedPointKeys) ? data.renderedPointKeys : []

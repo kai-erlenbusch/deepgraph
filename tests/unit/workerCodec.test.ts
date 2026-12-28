@@ -1390,6 +1390,37 @@ describe('Step 2A — SPEC.md §7.5 Mode 2 area grid matching, 64-bit cell proje
         assert.ok(Math.abs(outRto[2 * 2 + 1] - 3.75) < 1e-5); // Exact 3.75 preserved despite 1.7e9 offset!
     });
 
+    it('distinguishes failedAreaKeys (network/checksum error -> fallback without retry) from absentAreaKeys (SPEC.md §7.5.1 leaf -> nothing_hidden)', () => {
+        // Both `0/0/0` and all 4 `1/x/y` point tiles are rendered (`selfAndAncComplete === true`),
+        // while `Z >= 2` deeper point tiles exist below `1/0/0` and `1/1/0`.
+        // - `1/1/0`: failed with HTTP 500 (`failedAreaKeys`) -> MUST fall back to `0/0/0` top-right
+        //   quadrant `[0.5, 1.0] x [0.0, 0.5]` (NOT punch a blank `nothing_hidden` hole!) and MUST NOT
+        //   appear in `neededTiles` (`0` retry storm!).
+        // - `1/0/0`: failed with HTTP 500 (`failedAreaKeys`), while its 4 `Z = 2` children (`2/0..1/0..1`)
+        //   ARE ready -> MUST walk through `1/0/0` and cover top-left `[0.0, 0.5]^2` with the 4 `Z = 2` grids!
+        // - `1/0/1` & `1/1/1`: genuinely absent in PMTiles directory (`absentAreaKeys`) -> `nothing_hidden`!
+        const plan = selectDisjointAreaRegions({
+            normBounds: { minU: 0, maxU: 1, minV: 0, maxV: 1 },
+            targetAreaZ: 2,
+            archiveMaxZoom: 4,
+            readyAreaKeys: new Set(['0/0/0', '2/0/0', '2/1/0', '2/0/1', '2/1/1']),
+            absentAreaKeys: new Set(['1/0/1', '1/1/1']),
+            failedAreaKeys: new Set(['1/0/0', '1/1/0', '2/2/0', '2/3/0', '2/2/1', '2/3/1']),
+            renderedPointKeys: new Set(['0/0/0', '1/0/0', '1/1/0', '1/0/1', '1/1/1']),
+            knownEmptyPointKeys: new Set(),
+        });
+
+        assert.deepEqual(plan.neededTiles, []); // 0 retries on failed pieces!
+        const z0Fallback = plan.regions.filter((r) => r.key === '0/0/0');
+        assert.equal(z0Fallback.length, 1);
+        assert.deepEqual(
+            [z0Fallback[0].qx0, z0Fallback[0].qx1, z0Fallback[0].qy0, z0Fallback[0].qy1],
+            [0.5, 1, 0, 0.5]
+        );
+        const z2Children = plan.regions.filter((r) => r.z === 2).map((r) => r.key).sort();
+        assert.deepEqual(z2Children, ['2/0/0', '2/0/1', '2/1/0', '2/1/1']);
+    });
+
     it('verifies exact 0-row leftover and Z=0..2 -> Z=4 (e=9 > 5) residual accuracy across all 149,942 stars of real gaia_sample.arrowtiles', async () => {
         const __dirname = path.dirname(fileURLToPath(import.meta.url));
         const gaiaV02Path = path.resolve(

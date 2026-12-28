@@ -188,7 +188,7 @@ export class RenderLoop {
         session.syncMode2AreaGrids?.({
             colorField: cf,
             colOrigin: store.colOrigins?.[cf] ?? 0,
-            targetAreaZ: Math.max(currentZ, Math.max(0, Math.floor(currentZoom))) + 1,
+            targetAreaZ: Math.max(currentZ + 1, Math.max(0, Math.floor(currentZoom)) + 1),
             normBounds,
             renderedPointKeys: renderedKeys,
         });

@@ -758,7 +758,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     if (gid.x >= u.numPoints) {
         return;
     }
-    // 2048-element bijective Hilbert warp de-correlation (chunk-local for 262,144-row slices)
     let blockEnd = (gid.x & ~2047u) + 2048u;
     let scrambled = gid.x ^ ((gid.x & 31u) << 6u);
     let localI = select(gid.x, scrambled, blockEnd <= u.numPoints);
@@ -787,7 +786,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     let camSpanX = max(1e-12, u.camRight - u.camLeft);
     let camSpanY = max(1e-12, u.camTop - u.camBottom);
 
-    // 1. RTC-accurate coarse frustum culling (skipped during 2s axis transition)
     if (isXSpatial && isYSpatial && !isTransitioning) {
         let coarseRelX = u.rtcBaseX + select(rawX, rawY, xIsY16) * u.rtcStepX;
         let coarseFromTopY = u.rtcBaseY + select(rawY, rawX, yIsX16) * u.rtcStepY;
@@ -799,7 +797,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         }
     }
 
-    // 2. Sub-texel anti-aliasing jitter + normalized size / opt-in zoomReveal check
     let jitterX = (pcg_hash(i) - 0.5) / 65535.0;
     let jitterY = (pcg_hash(i + 12345u) - 0.5) / 65535.0;
     let subX = rawX + jitterX;
@@ -875,7 +872,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         );
     }
 
-    // 3b. Zero-SQL GPU Cross-Filter & 2D Brush/Lasso/Bitmask evaluation (in target axis space BEFORE 2s mix)
     if (filterU.header.x != 0u) {
         var filtCVal = 0.0;
         if (hasColorBuf) { filtCVal = colorBuf[i]; }
@@ -913,7 +909,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         return;
     }
 
-    // Smooth 2-second WGSL axis transition (D9)
     if (isTransitioning) {
         let prevIsXSpatial = (u.extraFlags & 131072u) != 0u;
         let prevIsYSpatial = (u.extraFlags & 262144u) != 0u;
@@ -978,9 +973,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     let cpx = clamp(i32(fx), 0, i32(u.screenWidth) - 1);
     let cpy = clamp(i32(fy), 0, i32(u.screenHeight) - 1);
 
-    // =========================================================================
-    // MODE 2: Per-Pixel Statistical Mean Field
-    // =========================================================================
     if (u.mode == 2u) {
         let colorSrc2 = (u.flags >> 14u) & 3u;
         var val = 0.0;
@@ -1026,9 +1018,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         return;
     }
 
-    // =========================================================================
-    // MODES 0 & 1: Additive Optical (0) & Log-Density Points (1)
-    // =========================================================================
     var colorVal = 0.0;
     if (hasColorBuf) {
         colorVal = colorBuf[i];
@@ -1113,7 +1102,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     let threshold = 1.0 / 255.0;
     let exposure = u.resolvedExposure;
 
-    // MODE 1 (Both Categorical AND Generic Numeric Points — D10 Resolve-Pass Log-Density & Priority 2 Crisp SDF Discs):
     if (u.mode == 1u) {
         if (fadeAlpha <= 0.02) {
             return;
@@ -1179,7 +1167,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         return;
     }
 
-    // MODE 0: Additive Optical RGB Splatting (16-bit R16/G16/B16 commutative accumulation)
     let subPivot0 = 1.35;
     if (diameterPx <= subPivot0) {
         let rawSubW = clamp((diameterPx / subPivot0) * (diameterPx / subPivot0), 0.02, 1.0);
@@ -1778,10 +1765,15 @@ fn area_main(
     let subX = select(axisX, axisY, swapped);
     let subY = select(axisY, axisX, swapped);
 
-    // Intra-tile [0.5, C - 0.5] clamped bilinear interpolation over (remCount, remShiftedSum)
     let cF = f32(C);
-    let gx = clamp(subX * cF, 0.5, cF - 0.5) - 0.5;
-    let gy = clamp(subY * cF, 0.5, cF - 0.5) - 0.5;
+    let bx = areaDispatch[rBase + 10u];
+    let by = areaDispatch[rBase + 11u];
+    let minCx = f32(bx & 0xFFFFu) + 0.5;
+    let maxCx = select(cF, f32(bx >> 16u), (bx >> 16u) > (bx & 0xFFFFu)) - 0.5;
+    let minCy = f32(by & 0xFFFFu) + 0.5;
+    let maxCy = select(cF, f32(by >> 16u), (by >> 16u) > (by & 0xFFFFu)) - 0.5;
+    let gx = clamp(subX * cF, minCx, maxCx) - 0.5;
+    let gy = clamp(subY * cF, minCy, maxCy) - 0.5;
     let x0 = min(u32(floor(gx)), C - 1u);
     let y0 = min(u32(floor(gy)), C - 1u);
     let x1 = min(x0 + 1u, C - 1u);
@@ -1912,8 +1904,12 @@ fn area_main(
             f32[rBase + 7] = rtcY.base;
             f32[rBase + 8] = 1.0 / rtcY.step;
             f32[rBase + 9] = wKernel / Math.max(1.0, cellWpx * cellHpx);
-            u32[rBase + 10] = 0;
-            u32[rBase + 11] = 0;
+            const minCellX = Math.max(0, Math.min(cells - 1, Math.round(reg.qx0 * cells)));
+            const maxCellX = Math.max(minCellX + 1, Math.min(cells, Math.round(reg.qx1 * cells)));
+            const minCellY = Math.max(0, Math.min(cells - 1, Math.round(reg.qy0 * cells)));
+            const maxCellY = Math.max(minCellY + 1, Math.min(cells, Math.round(reg.qy1 * cells)));
+            u32[rBase + 10] = ((minCellX & 0xffff) | ((maxCellX & 0xffff) << 16)) >>> 0;
+            u32[rBase + 11] = ((minCellY & 0xffff) | ((maxCellY & 0xffff) << 16)) >>> 0;
 
             const nx = Math.ceil((pxEnd - pxStart) / 16);
             const ny = Math.ceil((pyEnd - pyStart) / 16);

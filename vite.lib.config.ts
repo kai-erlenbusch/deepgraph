@@ -17,8 +17,30 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  * - For zero-build `<script type="module">`, `anywidget`, or `blob:` embeds, see
  *   `vite.standalone.config.ts` (`dist/standalone.js`).
  */
+function compactWgslTemplates() {
+    return {
+        name: 'deepgraph-compact-wgsl',
+        enforce: 'pre' as const,
+        transform(code: string, id: string) {
+            if (!id.endsWith('.ts') || !code.includes('/* wgsl */')) return null;
+            const out = code.replace(/\/\*\s*wgsl\s*\*\/\s*`((?:\\`|[^`])*)`/g, (_m, body: string) => {
+                const parts = body.split(/(\$\{[^}]*\})/g);
+                for (let i = 0; i < parts.length; i += 2) {
+                    parts[i] = parts[i]
+                        .replace(/^[ \t]*\/\/[^\r\n]*/gm, '')
+                        .replace(/^[ \t]+/gm, '')
+                        .replace(/\n{2,}/g, '\n');
+                }
+                return '`' + parts.join('') + '`';
+            });
+            return out !== code ? { code: out, map: null } : null;
+        },
+    };
+}
+
 export default defineConfig({
     base: './',
+    plugins: [compactWgslTemplates()],
     worker: {
         format: 'es',
         rollupOptions: {
