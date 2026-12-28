@@ -1,7 +1,10 @@
+import type { ResolvedMode2AreaData } from '../PMTilesClient.ts';
 import {
+    buildGlobalFilterUniformsAndLassoWGSL,
     buildSharedFilterWGSL,
     FilterGpuResources,
     GLOBAL_FILTER_UNIFORM_BYTES,
+    hasNonGeoFilterClauses,
     SLOT_MASK_ROWS_PER_SLICE,
     SLOT_MASK_SLICE_BYTES,
     type AxisProjectionContext,
@@ -21,6 +24,124 @@ type SplatEntry = 'main' | 'main_unselected' | 'main_selected';
 const SLOT_UNIFORM_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment is 256 bytes
 const UNIFORM_BINDING_SIZE = 256; // 64 x 4-byte scalars (16-byte aligned, exact 256-byte slot stride)
 const PALETTE_UNIFORM_BYTES = 100 * 4; // 64 categorical + 16 custom stops + vec4 stopCount + 3xvec4 optical tone + vec4 bgColor = 400 B
+
+const SHARED_SLOT_UNIFORM_STRUCT_WGSL = /* wgsl */ `
+struct SlotUniforms {
+    camLeft: f32,
+    camRight: f32,
+    camBottom: f32,
+    camTop: f32,
+    screenWidth: u32,
+    screenHeight: u32,
+    numPoints: u32,
+    mode: u32,
+
+    tileOffsetX: f32,
+    tileOffsetY: f32,
+    tileScale: f32,
+    spawnTime: f32,
+
+    globalTime: f32,
+    zoomT: f32,
+    bCutoff: f32,
+    dpr: f32,
+
+    xDomMin: f32,
+    xDomMax: f32,
+    xRangeMin: f32,
+    xRangeMax: f32,
+
+    yDomMin: f32,
+    yDomMax: f32,
+    yRangeMin: f32,
+    yRangeMax: f32,
+
+    colorMin: f32,
+    colorMax: f32,
+    sizeMin: f32,
+    sizeMax: f32,
+
+    sizeRangeMin: f32,
+    sizeRangeMax: f32,
+    flags: u32,
+    dictLen: u32,
+
+    overviewContrastT: f32,
+    deepHighlightT: f32,
+    kernelRadius: f32,
+    extraFlags: u32,
+
+    rtcBaseX: f32,
+    rtcStepX: f32,
+    rtcBaseY: f32,
+    rtcStepY: f32,
+
+    invCamSpanX: f32,
+    invCamSpanY: f32,
+    transitionT: f32,
+    maxAccumPixels: u32,
+
+    prevXDomMin: f32,
+    prevXDomMax: f32,
+    prevXRangeMin: f32,
+    prevXRangeMax: f32,
+
+    prevYDomMin: f32,
+    prevYDomMax: f32,
+    prevYRangeMin: f32,
+    prevYRangeMax: f32,
+
+    prevRtcBaseX: f32,
+    prevRtcStepX: f32,
+    prevRtcBaseY: f32,
+    prevRtcStepY: f32,
+
+    logZoom: f32,
+    pointSizeScale: f32,
+    zoomBalance: f32,
+    maxPointDiameterPx: f32,
+
+    resolvedPointOpacity: f32,
+    resolvedExposure: f32,
+    mode1RefCount: f32,
+    rowBaseOffset: u32,
+};
+`;
+
+// Mode 2 (Per-Pixel Unbiased Mean Field):
+// Separated valSum in word0 and wSum in word1 (4-bit sub-unit fixed point: 1 kernel unit = 16u),
+// interval-gated at 2,097,152u (2,097,152 * 1,023 = 2,145,386,496 < 2^31 < 2^32, zero carry)
+const SHARED_SPLATTING_MEAN_WGSL = /* wgsl */ `
+const MODE2_MAX_WSUM: u32 = 2097152u;
+const MODE2_W_UNIT: u32 = 16u;
+
+fn splat_mean_pixel(px: i32, py: i32, tNorm: f32, rawWeight: u32) {
+    if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight) || rawWeight == 0u) {
+        return;
+    }
+    let idx = u32(py) * u.screenWidth + u32(px);
+    if (idx >= u.maxAccumPixels) {
+        return;
+    }
+    let weight = min(rawWeight, MODE2_MAX_WSUM);
+    let base2 = idx * 2u;
+    let prevW = atomicAdd(&accumBuf[base2 + 1u], 0u);
+    if (prevW >= MODE2_MAX_WSUM) {
+        return;
+    }
+    let claimedPrevW = atomicAdd(&accumBuf[base2 + 1u], weight);
+    if (claimedPrevW >= MODE2_MAX_WSUM) {
+        atomicSub(&accumBuf[base2 + 1u], weight);
+        return;
+    }
+    let w = min(weight, MODE2_MAX_WSUM - claimedPrevW);
+    if (w < weight) {
+        atomicSub(&accumBuf[base2 + 1u], weight - w);
+    }
+    let tU = min(u32(clamp(tNorm, 0.0, 1.0) * 1023.0 + 0.5), 1023u);
+    atomicAdd(&accumBuf[base2], tU * w);
+}
+`;
 
 interface CachedSlotBindGroup {
     bindGroup: GPUBindGroup;
@@ -80,6 +201,17 @@ export class ComputeRasterizer {
     private accumBuffer: GPUBuffer | null = null;
     private resolveBindGroup: GPUBindGroup | null = null;
     private slotBindGroups: (CachedSlotBindGroup | null)[];
+
+    private areaBindGroupLayout: GPUBindGroupLayout | null = null;
+    private areaPipeline: GPUComputePipeline | null = null;
+    private areaCellsBuffer: GPUBuffer | null = null;
+    private areaDispatchBuffer: GPUBuffer | null = null;
+    private areaBindGroup: GPUBindGroup | null = null;
+    private areaBindGroupFilterBuf: GPUBuffer | null = null;
+    private activeAreaData: ResolvedMode2AreaData | null = null;
+    private areaDispatchScratch = new ArrayBuffer(16384);
+    private areaDispatchU32 = new Uint32Array(this.areaDispatchScratch);
+    private areaDispatchF32 = new Float32Array(this.areaDispatchScratch);
 
     private width = 0;
     private height = 0;
@@ -203,6 +335,7 @@ export class ComputeRasterizer {
         for (let i = 0; i < this.maxSlots; i++) {
             this.slotBindGroups[i] = null;
         }
+        this.areaBindGroup = null;
 
         this.resolveBindGroup = this.device.createBindGroup({
             layout: this.resolveBindGroupLayout,
@@ -255,6 +388,7 @@ export class ComputeRasterizer {
         for (let i = 0; i < this.slotBindGroups.length; i++) {
             this.slotBindGroups[i] = null;
         }
+        this.areaBindGroup = null;
         if (this.accumBuffer && this.paletteBuffer && this.filterResources?.globalFilterBuffer) {
             this.resolveBindGroup = this.device.createBindGroup({
                 layout: this.resolveBindGroupLayout,
@@ -276,88 +410,7 @@ export class ComputeRasterizer {
     }
 
     private createPipelines(): void {
-        const sharedUniformStructWGSL = /* wgsl */ `
-struct SlotUniforms {
-    camLeft: f32,
-    camRight: f32,
-    camBottom: f32,
-    camTop: f32,
-    screenWidth: u32,
-    screenHeight: u32,
-    numPoints: u32,
-    mode: u32,
-
-    tileOffsetX: f32,
-    tileOffsetY: f32,
-    tileScale: f32,
-    spawnTime: f32,
-
-    globalTime: f32,
-    zoomT: f32,
-    bCutoff: f32,
-    dpr: f32,
-
-    xDomMin: f32,
-    xDomMax: f32,
-    xRangeMin: f32,
-    xRangeMax: f32,
-
-    yDomMin: f32,
-    yDomMax: f32,
-    yRangeMin: f32,
-    yRangeMax: f32,
-
-    colorMin: f32,
-    colorMax: f32,
-    sizeMin: f32,
-    sizeMax: f32,
-
-    sizeRangeMin: f32,
-    sizeRangeMax: f32,
-    flags: u32,
-    dictLen: u32,
-
-    overviewContrastT: f32,
-    deepHighlightT: f32,
-    kernelRadius: f32,
-    extraFlags: u32,
-
-    rtcBaseX: f32,
-    rtcStepX: f32,
-    rtcBaseY: f32,
-    rtcStepY: f32,
-
-    invCamSpanX: f32,
-    invCamSpanY: f32,
-    transitionT: f32,
-    maxAccumPixels: u32,
-
-    prevXDomMin: f32,
-    prevXDomMax: f32,
-    prevXRangeMin: f32,
-    prevXRangeMax: f32,
-
-    prevYDomMin: f32,
-    prevYDomMax: f32,
-    prevYRangeMin: f32,
-    prevYRangeMax: f32,
-
-    prevRtcBaseX: f32,
-    prevRtcStepX: f32,
-    prevRtcBaseY: f32,
-    prevRtcStepY: f32,
-
-    logZoom: f32,
-    pointSizeScale: f32,
-    zoomBalance: f32,
-    maxPointDiameterPx: f32,
-
-    resolvedPointOpacity: f32,
-    resolvedExposure: f32,
-    mode1RefCount: f32,
-    rowBaseOffset: u32,
-};
-`;
+        const sharedUniformStructWGSL = SHARED_SLOT_UNIFORM_STRUCT_WGSL;
 
         const sharedPaletteStructWGSL = /* wgsl */ `
 struct PaletteUniforms {
@@ -613,11 +666,6 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     );
 }
 
-// Mode 0 (Additive Optical RGB Splatting — D10):
-// 16-bit channels in 2 x u32 (word0 = R16 | G16<<16, word1 = B16 | fluxTickets16<<16), scale 1.0 = 1024.0.
-// Reserves ticket = ceil(max(rU, gU, bU) / 16) (1..32) gated at <= 3840u (3840 * 16 = 61,440 < 65,535),
-// allowing up to 3,840 points/pixel (40x higher than 96-hit cap) with zero R16->G16/B16 carry and 0.0000% shimmer
-// even on 80+ SM discrete GPUs where hundreds of warps hit dense-core pixels concurrently.
 fn splat_optical_pixel(px: i32, py: i32, baseColor: vec3<f32>, safeAlpha: f32, exposure: f32) {
     if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight)) {
         return;
@@ -659,13 +707,6 @@ fn splat_optical_pixel(px: i32, py: i32, baseColor: vec3<f32>, safeAlpha: f32, e
     }
 }
 
-// Mode 1 (BOTH Categorical & Generic Numeric Log-Density — D10 + v0.1.1 Pushback #11):
-// - Categorical (isCat=true):
-//   - word0 = rSum_u16 | (wRgbSum_u16 << 16), word1 = gSum_u16 | (bSum_u16 << 16)
-//   - Q = 12.0 (64/64 unique palette colors), wRgb = max(1u, (w + 1u) >> 1u), interval-gated at
-//     wRgbSum < 5120u (5120 * 12 = 61,440 < 65,535 -> 2,560 center hits, zero carry, 0.0000% shimmer)
-// - Numeric (isCat=false):
-//   - word0 = exact 32-bit weighted hit count, word1 = sum(tU * wVal) gated at prevW < 1048576u
 fn splat_log_density_pixel(px: i32, py: i32, baseColor: vec3<f32>, tNorm: f32, w: u32, isCat: bool, isDiscShape: bool) {
     if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight) || w == 0u) {
         return;
@@ -711,34 +752,7 @@ fn splat_log_density_pixel(px: i32, py: i32, baseColor: vec3<f32>, tNorm: f32, w
     }
 }
 
-// Mode 2 (Per-Pixel Unbiased Mean Field):
-// Separated valSum in word0 and wSum in word1 (prevW = atomicAdd interval-gated at 65536u -> 66x dynamic range, zero carry)
-fn splat_mean_pixel(px: i32, py: i32, tNorm: f32, weight: u32) {
-    if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight) || weight == 0u) {
-        return;
-    }
-    let idx = u32(py) * u.screenWidth + u32(px);
-    if (idx >= u.maxAccumPixels) {
-        return;
-    }
-    let base2 = idx * 2u;
-    let prevW = atomicAdd(&accumBuf[base2 + 1u], 0u);
-    if (prevW >= 65536u) {
-        return;
-    }
-    let claimedPrevW = atomicAdd(&accumBuf[base2 + 1u], weight);
-    if (claimedPrevW >= 65536u) {
-        // Roll back excess weight if saturated simultaneously
-        atomicSub(&accumBuf[base2 + 1u], weight);
-        return;
-    }
-    let w = min(weight, 65536u - claimedPrevW);
-    if (w < weight) {
-        atomicSub(&accumBuf[base2 + 1u], weight - w);
-    }
-    let tU = min(u32(clamp(tNorm, 0.0, 1.0) * 1023.0 + 0.5), 1023u);
-    atomicAdd(&accumBuf[base2], tU * w);
-}
+${SHARED_SPLATTING_MEAN_WGSL}
 
 fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     if (gid.x >= u.numPoints) {
@@ -990,24 +1004,24 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         let tNorm = (val - u.colorMin) / cSpan;
         let tEnc = clamp((tNorm - 0.5) / 3.0 + 0.5, 0.0, 1.0);
 
-        splat_mean_pixel(cpx, cpy, tEnc, 3u);
+        splat_mean_pixel(cpx, cpy, tEnc, 3u * MODE2_W_UNIT);
         if (u.kernelRadius >= 0.5) {
-            splat_mean_pixel(cpx - 1, cpy, tEnc, 1u);
-            splat_mean_pixel(cpx + 1, cpy, tEnc, 1u);
-            splat_mean_pixel(cpx, cpy - 1, tEnc, 1u);
-            splat_mean_pixel(cpx, cpy + 1, tEnc, 1u);
+            splat_mean_pixel(cpx - 1, cpy, tEnc, MODE2_W_UNIT);
+            splat_mean_pixel(cpx + 1, cpy, tEnc, MODE2_W_UNIT);
+            splat_mean_pixel(cpx, cpy - 1, tEnc, MODE2_W_UNIT);
+            splat_mean_pixel(cpx, cpy + 1, tEnc, MODE2_W_UNIT);
         }
         if (u.kernelRadius >= 1.5) {
-            splat_mean_pixel(cpx - 1, cpy - 1, tEnc, 1u);
-            splat_mean_pixel(cpx + 1, cpy - 1, tEnc, 1u);
-            splat_mean_pixel(cpx - 1, cpy + 1, tEnc, 1u);
-            splat_mean_pixel(cpx + 1, cpy + 1, tEnc, 1u);
+            splat_mean_pixel(cpx - 1, cpy - 1, tEnc, MODE2_W_UNIT);
+            splat_mean_pixel(cpx + 1, cpy - 1, tEnc, MODE2_W_UNIT);
+            splat_mean_pixel(cpx - 1, cpy + 1, tEnc, MODE2_W_UNIT);
+            splat_mean_pixel(cpx + 1, cpy + 1, tEnc, MODE2_W_UNIT);
         }
         if (u.kernelRadius >= 2.5) {
-            splat_mean_pixel(cpx - 2, cpy, tEnc, 1u);
-            splat_mean_pixel(cpx + 2, cpy, tEnc, 1u);
-            splat_mean_pixel(cpx, cpy - 2, tEnc, 1u);
-            splat_mean_pixel(cpx, cpy + 2, tEnc, 1u);
+            splat_mean_pixel(cpx - 2, cpy, tEnc, MODE2_W_UNIT);
+            splat_mean_pixel(cpx + 2, cpy, tEnc, MODE2_W_UNIT);
+            splat_mean_pixel(cpx, cpy - 2, tEnc, MODE2_W_UNIT);
+            splat_mean_pixel(cpx, cpy + 2, tEnc, MODE2_W_UNIT);
         }
         return;
     }
@@ -1253,6 +1267,58 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
     return out;
 }
 
+fn eval_mode1_lit_and_cov(w0: u32, w1: u32, isLightBg: bool, isDiscShape: bool, mute: bool, opMul: f32) -> vec4<f32> {
+    let isCat = (u.flags & 4u) != 0u;
+    var meanRgb = vec3<f32>(0.0);
+    var count = 0.0;
+    if (isCat) {
+        let wRgbSum = w0 >> 16u;
+        if (wRgbSum == 0u) {
+            return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        }
+        meanRgb = clamp(
+            vec3<f32>(f32(w0 & 0xFFFFu), f32(w1 & 0xFFFFu), f32(w1 >> 16u)) / max(1.0, f32(wRgbSum) * 12.0),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0)
+        );
+        count = f32(wRgbSum) * select(0.5, 0.25, isDiscShape);
+    } else {
+        if (w0 == 0u) {
+            return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        }
+        let valW = min(w0, 1048576u);
+        let meanT = clamp(f32(w1) / max(1.0, f32(valW) * 1023.0), 0.0, 1.0);
+        meanRgb = eval_ramp(meanT, (u.flags >> 8u) & 15u);
+        count = f32(w0) * 0.25;
+    }
+    if (mute) {
+        let luma = dot(meanRgb, vec3<f32>(0.299, 0.587, 0.114));
+        meanRgb = mix(vec3<f32>(luma), meanRgb, 0.35);
+    }
+    let expScale = max(0.05, u.resolvedExposure);
+    if (isDiscShape) {
+        let rawDiscAlpha = clamp(count, 0.0, 1.0) * select(1.0, clamp(u.resolvedPointOpacity, 0.02, 1.0), u.resolvedPointOpacity >= 0.0);
+        let discAlpha = select(rawDiscAlpha, rawDiscAlpha * opMul, mute);
+        let discGain = select(1.0, 0.92, isLightBg) * expScale;
+        let discCol = clamp(meanRgb * discGain, vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(discCol, discAlpha);
+    }
+    let refCount = max(1.05, u.mode1RefCount);
+    let logT = clamp(log2(1.0 + count) / log2(1.0 + refCount), 0.0, 1.0);
+    let opScale = select(1.0, clamp(u.resolvedPointOpacity * 2.5, 0.05, 2.5), u.resolvedPointOpacity >= 0.0);
+    if (isLightBg) {
+        let rawCovL = clamp(count * 1.15 * opScale, 0.0, 1.0) * mix(0.45, 0.96, logT);
+        let covL = select(rawCovL, rawCovL * opMul, mute);
+        let inkCol = clamp(meanRgb * mix(0.95, 0.72, logT) * expScale, vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(inkCol, covL);
+    }
+    let rawCov = clamp(count * 1.25 * opScale, 0.0, 1.0);
+    let cov = select(rawCov, rawCov * opMul, mute);
+    let brightness = mix(0.44, 1.06, logT) * expScale;
+    let litCol = clamp(meanRgb * brightness, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(litCol, cov);
+}
+
 @fragment
 fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     let px = min(u32(fragCoord.x), u.screenWidth - 1u);
@@ -1270,62 +1336,18 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     let w0 = accumBuf[base2];
     let w1 = accumBuf[base2 + 1u];
 
-    // Mode 1 Resolve (Categorical & Generic Numeric Log-Density — D10 + v0.1.1 Pushback #11 + Priority 2 Crisp Discs):
     if (u.mode == 1u) {
-        let isCat = (u.flags & 4u) != 0u;
-        var meanRgb = vec3<f32>(0.0);
-        var count = 0.0;
-        if (isCat) {
-            let wRgbSum = w0 >> 16u;
-            if (wRgbSum == 0u) {
-                return vec4<f32>(bg, 1.0);
-            }
-            let rSum = f32(w0 & 0xFFFFu);
-            let gSum = f32(w1 & 0xFFFFu);
-            let bSum = f32(w1 >> 16u);
-            let rgbDenom = max(1.0, f32(wRgbSum) * 12.0);
-            meanRgb = clamp(
-                vec3<f32>(rSum, gSum, bSum) / rgbDenom,
-                vec3<f32>(0.0),
-                vec3<f32>(1.0)
-            );
-            count = f32(wRgbSum) * select(0.5, 0.25, isDiscShape);
-        } else {
-            if (w0 == 0u) {
-                return vec4<f32>(bg, 1.0);
-            }
-            let valW = min(w0, 1048576u);
-            let meanT = clamp(f32(w1) / max(1.0, f32(valW) * 1023.0), 0.0, 1.0);
-            let scaleId = (u.flags >> 8u) & 15u;
-            meanRgb = eval_ramp(meanT, scaleId);
-            count = f32(w0) * 0.25;
+        let m1 = eval_mode1_lit_and_cov(w0, w1, isLightBg, isDiscShape, false, 1.0);
+        if (m1.w < 0.0) {
+            return vec4<f32>(bg, 1.0);
         }
-        let expScale = max(0.05, u.resolvedExposure);
-        if (isDiscShape) {
-            let discAlpha = clamp(count, 0.0, 1.0) * select(1.0, clamp(u.resolvedPointOpacity, 0.02, 1.0), u.resolvedPointOpacity >= 0.0);
-            let discGain = select(1.0, 0.92, isLightBg) * expScale;
-            let discCol = clamp(meanRgb * discGain, vec3<f32>(0.0), vec3<f32>(1.0));
-            return vec4<f32>(mix(bg, discCol, discAlpha), 1.0);
-        }
-        let refCount = max(1.05, u.mode1RefCount);
-        let logT = clamp(log2(1.0 + count) / log2(1.0 + refCount), 0.0, 1.0);
-        let opScale = select(1.0, clamp(u.resolvedPointOpacity * 2.5, 0.05, 2.5), u.resolvedPointOpacity >= 0.0);
-        if (isLightBg) {
-            let covL = clamp(count * 1.15 * opScale, 0.0, 1.0) * mix(0.45, 0.96, logT);
-            let inkCol = clamp(meanRgb * mix(0.95, 0.72, logT) * expScale, vec3<f32>(0.0), vec3<f32>(1.0));
-            return vec4<f32>(mix(bg, inkCol, covL), 1.0);
-        }
-        let cov = clamp(count * 1.25 * opScale, 0.0, 1.0);
-        let brightness = mix(0.44, 1.06, logT) * expScale;
-        let litCol = clamp(meanRgb * brightness, vec3<f32>(0.0), vec3<f32>(1.0));
-        return vec4<f32>(mix(bg, litCol, cov), 1.0);
+        return vec4<f32>(mix(bg, m1.rgb, m1.w), 1.0);
     }
 
     if (w0 == 0u && w1 == 0u) {
         return vec4<f32>(bg, 1.0);
     }
 
-    // Mode 2: Per-Pixel Unbiased Mean Field Resolve (separated u32 words)
     if (u.mode == 2u) {
         if (w1 == 0u) {
             return vec4<f32>(bg, 1.0);
@@ -1337,11 +1359,10 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
         }
         let scaleId = (u.flags >> 8u) & 15u;
         let col = eval_ramp(meanT, scaleId);
-        let coverage = smoothstep(0.0, 2.5, f32(w1));
+        let coverage = smoothstep(0.0, 2.5, f32(w1) * 0.0625);
         return vec4<f32>(mix(bg, col, coverage), 1.0);
     }
 
-    // Mode 0: 16-bit Optical RGB Resolve (scale 1024.0 — additive RGB bloom)
     let r = f32(min(w0 & 0xFFFFu, 1024u)) / 1024.0;
     let g = f32(min(w0 >> 16u, 1024u)) / 1024.0;
     let b = f32(min(w1 & 0xFFFFu, 1024u)) / 1024.0;
@@ -1355,8 +1376,6 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(clamp(bg + rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
-// Pass 1 of 2-pass context dim (unselectedOpacity > 0 in Mode 0 / Mode 1):
-// Resolves unselected background points desaturated at unselectedOpacity over opaque bg.
 @fragment
 fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     let px = min(u32(fragCoord.x), u.screenWidth - 1u);
@@ -1378,52 +1397,11 @@ fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> 
     }
 
     if (u.mode == 1u) {
-        let isCat = (u.flags & 4u) != 0u;
-        var meanRgb = vec3<f32>(0.0);
-        var count = 0.0;
-        if (isCat) {
-            let wRgbSum = w0 >> 16u;
-            if (wRgbSum == 0u) {
-                return vec4<f32>(bg, 1.0);
-            }
-            let rSum = f32(w0 & 0xFFFFu);
-            let gSum = f32(w1 & 0xFFFFu);
-            let bSum = f32(w1 >> 16u);
-            meanRgb = clamp(
-                vec3<f32>(rSum, gSum, bSum) / max(1.0, f32(wRgbSum) * 12.0),
-                vec3<f32>(0.0),
-                vec3<f32>(1.0)
-            );
-            count = f32(wRgbSum) * select(0.5, 0.25, isDiscShape);
-        } else {
-            if (w0 == 0u) {
-                return vec4<f32>(bg, 1.0);
-            }
-            let valW = min(w0, 1048576u);
-            let meanT = clamp(f32(w1) / max(1.0, f32(valW) * 1023.0), 0.0, 1.0);
-            meanRgb = eval_ramp(meanT, (u.flags >> 8u) & 15u);
-            count = f32(w0) * 0.25;
+        let m1 = eval_mode1_lit_and_cov(w0, w1, isLightBg, isDiscShape, true, dimOp);
+        if (m1.w < 0.0) {
+            return vec4<f32>(bg, 1.0);
         }
-        let luma = dot(meanRgb, vec3<f32>(0.299, 0.587, 0.114));
-        let mutedRgb = mix(vec3<f32>(luma), meanRgb, 0.35);
-        let expScale = max(0.05, u.resolvedExposure);
-        if (isDiscShape) {
-            let discAlpha = clamp(count, 0.0, 1.0) * select(1.0, clamp(u.resolvedPointOpacity, 0.02, 1.0), u.resolvedPointOpacity >= 0.0) * dimOp;
-            let discGain = select(1.0, 0.92, isLightBg) * expScale;
-            let discCol = clamp(mutedRgb * discGain, vec3<f32>(0.0), vec3<f32>(1.0));
-            return vec4<f32>(mix(bg, discCol, discAlpha), 1.0);
-        }
-        let refCount = max(1.05, u.mode1RefCount);
-        let logT = clamp(log2(1.0 + count) / log2(1.0 + refCount), 0.0, 1.0);
-        let opScale = select(1.0, clamp(u.resolvedPointOpacity * 2.5, 0.05, 2.5), u.resolvedPointOpacity >= 0.0);
-        if (isLightBg) {
-            let covL = clamp(count * 1.15 * opScale, 0.0, 1.0) * mix(0.45, 0.96, logT) * dimOp;
-            let inkCol = clamp(mutedRgb * mix(0.95, 0.72, logT) * expScale, vec3<f32>(0.0), vec3<f32>(1.0));
-            return vec4<f32>(mix(bg, inkCol, covL), 1.0);
-        }
-        let cov = clamp(count * 1.25 * opScale, 0.0, 1.0) * dimOp;
-        let litCol = clamp(mutedRgb * mix(0.44, 1.06, logT) * expScale, vec3<f32>(0.0), vec3<f32>(1.0));
-        return vec4<f32>(mix(bg, litCol, cov), 1.0);
+        return vec4<f32>(mix(bg, m1.rgb, m1.w), 1.0);
     }
 
     let r = f32(min(w0 & 0xFFFFu, 1024u)) / 1024.0;
@@ -1439,8 +1417,6 @@ fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> 
     return vec4<f32>(clamp(bg + mutedOpt * dimOp, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
-// Pass 2 of 2-pass context dim: Premultiplied-alpha foreground resolve (one / one-minus-src-alpha).
-// Outputs vec4(0.0) on empty pixels so Pass 1's dimmed context cloud is preserved with zero halos.
 @fragment
 fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     let px = min(u32(fragCoord.x), u.screenWidth - 1u);
@@ -1459,50 +1435,11 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
     let isDiscShape = (u.extraFlags & 8u) != 0u;
 
     if (u.mode == 1u) {
-        let isCat = (u.flags & 4u) != 0u;
-        var meanRgb = vec3<f32>(0.0);
-        var count = 0.0;
-        if (isCat) {
-            let wRgbSum = w0 >> 16u;
-            if (wRgbSum == 0u) {
-                return vec4<f32>(0.0);
-            }
-            let rSum = f32(w0 & 0xFFFFu);
-            let gSum = f32(w1 & 0xFFFFu);
-            let bSum = f32(w1 >> 16u);
-            meanRgb = clamp(
-                vec3<f32>(rSum, gSum, bSum) / max(1.0, f32(wRgbSum) * 12.0),
-                vec3<f32>(0.0),
-                vec3<f32>(1.0)
-            );
-            count = f32(wRgbSum) * select(0.5, 0.25, isDiscShape);
-        } else {
-            if (w0 == 0u) {
-                return vec4<f32>(0.0);
-            }
-            let valW = min(w0, 1048576u);
-            let meanT = clamp(f32(w1) / max(1.0, f32(valW) * 1023.0), 0.0, 1.0);
-            meanRgb = eval_ramp(meanT, (u.flags >> 8u) & 15u);
-            count = f32(w0) * 0.25;
+        let m1 = eval_mode1_lit_and_cov(w0, w1, isLightBg, isDiscShape, false, 1.0);
+        if (m1.w < 0.0) {
+            return vec4<f32>(0.0);
         }
-        let expScale = max(0.05, u.resolvedExposure);
-        if (isDiscShape) {
-            let discAlpha = clamp(count, 0.0, 1.0) * select(1.0, clamp(u.resolvedPointOpacity, 0.02, 1.0), u.resolvedPointOpacity >= 0.0);
-            let discGain = select(1.0, 0.92, isLightBg) * expScale;
-            let discCol = clamp(meanRgb * discGain, vec3<f32>(0.0), vec3<f32>(1.0));
-            return vec4<f32>(discCol * discAlpha, discAlpha);
-        }
-        let refCount = max(1.05, u.mode1RefCount);
-        let logT = clamp(log2(1.0 + count) / log2(1.0 + refCount), 0.0, 1.0);
-        let opScale = select(1.0, clamp(u.resolvedPointOpacity * 2.5, 0.05, 2.5), u.resolvedPointOpacity >= 0.0);
-        if (isLightBg) {
-            let covL = clamp(count * 1.15 * opScale, 0.0, 1.0) * mix(0.45, 0.96, logT);
-            let inkCol = clamp(meanRgb * mix(0.95, 0.72, logT) * expScale, vec3<f32>(0.0), vec3<f32>(1.0));
-            return vec4<f32>(inkCol * covL, covL);
-        }
-        let cov = clamp(count * 1.25 * opScale, 0.0, 1.0);
-        let litCol = clamp(meanRgb * mix(0.44, 1.06, logT) * expScale, vec3<f32>(0.0), vec3<f32>(1.0));
-        return vec4<f32>(litCol * cov, cov);
+        return vec4<f32>(m1.rgb * m1.w, m1.w);
     }
 
     if (u.mode == 2u) {
@@ -1515,7 +1452,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             meanT = 1.0 - meanT;
         }
         let col = eval_ramp(meanT, (u.flags >> 8u) & 15u);
-        let coverage = smoothstep(0.0, 2.5, f32(w1));
+        let coverage = smoothstep(0.0, 2.5, f32(w1) * 0.0625);
         return vec4<f32>(col * coverage, coverage);
     }
 
@@ -1702,6 +1639,345 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 return; // Compiled on first use instead, where an error is reported
             }
         }
+    }
+
+    public setAreaGridData(data: ResolvedMode2AreaData | null): void {
+        if (this.disposed) return;
+        if (!data || data.regions.length === 0 || data.cellsBuffer.byteLength === 0) {
+            this.clearAreaGridData();
+            return;
+        }
+        if (!this.init()) return;
+        const byteLen = data.cellsBuffer.byteLength;
+        const alignedBytes = Math.max(16, (byteLen + 7) & ~7);
+        if (!this.areaCellsBuffer || this.areaCellsBuffer.size !== alignedBytes) {
+            if (this.areaCellsBuffer) {
+                this.areaCellsBuffer.destroy();
+            }
+            this.areaCellsBuffer = this.device.createBuffer({
+                label: 'ComputeRasterizer_AreaCells_Vec2F32',
+                size: alignedBytes,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+            this.areaBindGroup = null;
+        }
+        this.device.queue.writeBuffer(
+            this.areaCellsBuffer,
+            0,
+            data.cellsBuffer.buffer,
+            data.cellsBuffer.byteOffset,
+            byteLen
+        );
+        this.activeAreaData = data;
+    }
+
+    public clearAreaGridData(): void {
+        this.activeAreaData = null;
+        this.areaBindGroup = null;
+        this.areaBindGroupFilterBuf = null;
+        if (this.areaCellsBuffer) {
+            this.areaCellsBuffer.destroy();
+            this.areaCellsBuffer = null;
+        }
+        if (this.areaDispatchBuffer) {
+            this.areaDispatchBuffer.destroy();
+            this.areaDispatchBuffer = null;
+        }
+    }
+
+    private ensureAreaPipeline(): GPUComputePipeline {
+        if (this.areaPipeline) return this.areaPipeline;
+
+        // 2 uniform buffers (0, 4) and 3 storage buffers (1, 2, 3 <= 8 universal WebGPU limit)
+        this.areaBindGroupLayout = this.device.createBindGroupLayout({
+            label: 'ComputeRasterizer_AreaBGL',
+            entries: [
+                {
+                    binding: 0,
+                    visibility: GPUShaderStage.COMPUTE,
+                    buffer: { type: 'uniform', minBindingSize: UNIFORM_BINDING_SIZE },
+                },
+                {
+                    binding: 1,
+                    visibility: GPUShaderStage.COMPUTE,
+                    buffer: { type: 'read-only-storage' },
+                },
+                {
+                    binding: 2,
+                    visibility: GPUShaderStage.COMPUTE,
+                    buffer: { type: 'read-only-storage' },
+                },
+                {
+                    binding: 3,
+                    visibility: GPUShaderStage.COMPUTE,
+                    buffer: { type: 'storage' },
+                },
+                {
+                    binding: 4,
+                    visibility: GPUShaderStage.COMPUTE,
+                    buffer: { type: 'uniform', minBindingSize: GLOBAL_FILTER_UNIFORM_BYTES },
+                },
+            ],
+        });
+
+        const areaShaderCode = /* wgsl */ `
+${SHARED_SLOT_UNIFORM_STRUCT_WGSL}
+
+@group(0) @binding(0) var<uniform> u: SlotUniforms;
+@group(0) @binding(1) var<storage, read> areaDispatch: array<u32>;
+@group(0) @binding(2) var<storage, read> areaCells: array<vec2<f32>>;
+@group(0) @binding(3) var<storage, read_write> accumBuf: array<atomic<u32>>;
+${buildGlobalFilterUniformsAndLassoWGSL(4)}
+
+${SHARED_SPLATTING_MEAN_WGSL}
+
+@compute @workgroup_size(16, 16, 1)
+fn area_main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {
+    let rIdx = wid.z;
+    if (rIdx >= areaDispatch[0]) {
+        return;
+    }
+    let C = areaDispatch[1];
+    let swapped = areaDispatch[2] != 0u;
+    let rBase = 4u + rIdx * 12u;
+    let px = areaDispatch[rBase] + wid.x * 16u + lid.x;
+    let py = areaDispatch[rBase + 2u] + wid.y * 16u + lid.y;
+    if (px >= areaDispatch[rBase + 1u] || py >= areaDispatch[rBase + 3u]) {
+        return;
+    }
+
+    let camSpanX = max(1e-12, u.camRight - u.camLeft);
+    let camSpanY = max(1e-12, u.camTop - u.camBottom);
+    let relWorldX = ((f32(px) + 0.5) / f32(u.screenWidth)) * camSpanX;
+    let fromTopY = ((f32(py) + 0.5) / f32(u.screenHeight)) * camSpanY;
+
+    let activeFilterFlags = filterU.header.x;
+    if ((activeFilterFlags & 1u) != 0u) {
+        if ((activeFilterFlags & 4u) != 0u) {
+            if (relWorldX < filterU.rectRelBounds.x || relWorldX > filterU.rectRelBounds.y ||
+                fromTopY < filterU.rectRelBounds.z || fromTopY > filterU.rectRelBounds.w) {
+                return;
+            }
+        }
+        if ((activeFilterFlags & 8u) != 0u) {
+            if (relWorldX < filterU.lassoRelAabb.x || relWorldX > filterU.lassoRelAabb.y ||
+                fromTopY < filterU.lassoRelAabb.z || fromTopY > filterU.lassoRelAabb.w) {
+                return;
+            }
+            if (!eval_lasso_contains(relWorldX, fromTopY, filterU.header.y)) {
+                return;
+            }
+        }
+    }
+
+    let axisX = (relWorldX - bitcast<f32>(areaDispatch[rBase + 5u])) * bitcast<f32>(areaDispatch[rBase + 6u]);
+    let axisY = (fromTopY - bitcast<f32>(areaDispatch[rBase + 7u])) * bitcast<f32>(areaDispatch[rBase + 8u]);
+    let subX = select(axisX, axisY, swapped);
+    let subY = select(axisY, axisX, swapped);
+
+    // Intra-tile [0.5, C - 0.5] clamped bilinear interpolation over (remCount, remShiftedSum)
+    let cF = f32(C);
+    let gx = clamp(subX * cF, 0.5, cF - 0.5) - 0.5;
+    let gy = clamp(subY * cF, 0.5, cF - 0.5) - 0.5;
+    let x0 = min(u32(floor(gx)), C - 1u);
+    let y0 = min(u32(floor(gy)), C - 1u);
+    let x1 = min(x0 + 1u, C - 1u);
+    let y1 = min(y0 + 1u, C - 1u);
+    let tx = gx - f32(x0);
+    let ty = gy - f32(y0);
+
+    let cellBase = areaDispatch[rBase + 4u];
+    let c00 = areaCells[cellBase + y0 * C + x0];
+    let c10 = areaCells[cellBase + y0 * C + x1];
+    let c01 = areaCells[cellBase + y1 * C + x0];
+    let c11 = areaCells[cellBase + y1 * C + x1];
+
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+
+    let bilerpCount = w00 * c00.x + w10 * c10.x + w01 * c01.x + w11 * c11.x;
+    if (bilerpCount <= 0.0) {
+        return;
+    }
+    let weight = u32(clamp(bilerpCount * bitcast<f32>(areaDispatch[rBase + 9u]) + 0.5, 0.0, f32(MODE2_MAX_WSUM)));
+    if (weight == 0u) {
+        return;
+    }
+
+    let val = (w00 * c00.y + w10 * c10.y + w01 * c01.y + w11 * c11.y) / bilerpCount;
+    let rawCSpan = u.colorMax - u.colorMin;
+    let cSpan = select(rawCSpan, 1e-6, abs(rawCSpan) < 1e-6);
+    let tNorm = (val - u.colorMin) / cSpan;
+    let tEnc = clamp((tNorm - 0.5) / 3.0 + 0.5, 0.0, 1.0);
+
+    splat_mean_pixel(i32(px), i32(py), tEnc, weight);
+}
+`;
+
+        const areaModule = this.device.createShaderModule({
+            label: 'ComputeRasterizer_AreaShader',
+            code: areaShaderCode,
+        });
+        const areaLayout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.areaBindGroupLayout],
+        });
+        this.areaPipeline = this.device.createComputePipeline({
+            label: 'ComputeRasterizer_AreaPipeline',
+            layout: areaLayout,
+            compute: {
+                module: areaModule,
+                entryPoint: 'area_main',
+            },
+        });
+        return this.areaPipeline;
+    }
+
+    private ensureAreaDispatchScratchWords(requiredWords: number): void {
+        if (requiredWords <= this.areaDispatchU32.length) return;
+        const nextBytes = Math.max(requiredWords * 4, this.areaDispatchScratch.byteLength * 2);
+        this.areaDispatchScratch = new ArrayBuffer(nextBytes);
+        this.areaDispatchU32 = new Uint32Array(this.areaDispatchScratch);
+        this.areaDispatchF32 = new Float32Array(this.areaDispatchScratch);
+    }
+
+    private prepareMode2AreaDispatch(
+        xAxis: InternalAxisConfig,
+        yAxis: InternalAxisConfig,
+        camLeft: number,
+        camTop: number,
+        invCamSpanX: number,
+        invCamSpanY: number,
+        kernelRadius: number
+    ): [number, number, number] | null {
+        const data = this.activeAreaData;
+        if (!data || !this.areaCellsBuffer || data.regions.length === 0) return null;
+
+        const swapped = xAxis.field === 'y_u16';
+        const xDomSpan = Math.abs(xAxis.domain[1] - xAxis.domain[0]) < 1e-12 ? 1.0 : xAxis.domain[1] - xAxis.domain[0];
+        const xWorldScale = (xAxis.range[1] - xAxis.range[0]) / xDomSpan;
+        const yDomSpan = Math.abs(yAxis.domain[1] - yAxis.domain[0]) < 1e-12 ? 1.0 : yAxis.domain[1] - yAxis.domain[0];
+        const yWorldScale = (yAxis.range[1] - yAxis.range[0]) / yDomSpan;
+        const edgePx = (s: number, lim: number) => Math.max(0, Math.min(lim, Math.ceil(s - 0.5)));
+
+        const wKernel =
+            (kernelRadius >= 2.5 ? 15.0 : kernelRadius >= 1.5 ? 11.0 : kernelRadius >= 0.5 ? 7.0 : 3.0) *
+            16.0;
+        const cells = data.cells;
+
+        this.ensureAreaDispatchScratchWords(4 + data.regions.length * 12);
+        const u32 = this.areaDispatchU32;
+        const f32 = this.areaDispatchF32;
+        let visCount = 0;
+        let maxNx = 0;
+        let maxNy = 0;
+
+        for (let i = 0; i < data.regions.length; i++) {
+            const reg = data.regions[i];
+            const xn0 = swapped ? reg.normY0 : reg.normX0;
+            const xn1 = swapped ? reg.normY1 : reg.normX1;
+            const yn0 = swapped ? reg.normX0 : reg.normY0;
+            const yn1 = swapped ? reg.normX1 : reg.normY1;
+
+            const sxA = (xAxis.range[0] + (xn0 - xAxis.domain[0]) * xWorldScale - camLeft) * invCamSpanX * this.width;
+            const sxB = (xAxis.range[0] + (xn1 - xAxis.domain[0]) * xWorldScale - camLeft) * invCamSpanX * this.width;
+            const syA = (camTop - (yAxis.range[0] + (yn0 - yAxis.domain[0]) * yWorldScale)) * invCamSpanY * this.height;
+            const syB = (camTop - (yAxis.range[0] + (yn1 - yAxis.domain[0]) * yWorldScale)) * invCamSpanY * this.height;
+
+            const pxStart = edgePx(Math.min(sxA, sxB), this.width);
+            const pxEnd = edgePx(Math.max(sxA, sxB), this.width);
+            const pyStart = edgePx(Math.min(syA, syB), this.height);
+            const pyEnd = edgePx(Math.max(syA, syB), this.height);
+            if (pxStart >= pxEnd || pyStart >= pyEnd) continue;
+
+            const tileScale = 0.5 ** reg.z;
+            const rtcX = computeRtcAxis(xAxis, reg.tx * tileScale, reg.ty * tileScale, tileScale, false, camLeft);
+            const rtcY = computeRtcAxis(yAxis, reg.tx * tileScale, reg.ty * tileScale, tileScale, true, camTop);
+            if (Math.abs(rtcX.step) < 1e-30 || Math.abs(rtcY.step) < 1e-30) continue;
+
+            const cellWpx = Math.abs(rtcX.step * invCamSpanX * this.width) / cells;
+            const cellHpx = Math.abs(rtcY.step * invCamSpanY * this.height) / cells;
+            const rBase = 4 + visCount * 12;
+            u32[rBase] = pxStart >>> 0;
+            u32[rBase + 1] = pxEnd >>> 0;
+            u32[rBase + 2] = pyStart >>> 0;
+            u32[rBase + 3] = pyEnd >>> 0;
+            u32[rBase + 4] = reg.cellBaseIndex >>> 0;
+            f32[rBase + 5] = rtcX.base;
+            f32[rBase + 6] = 1.0 / rtcX.step;
+            f32[rBase + 7] = rtcY.base;
+            f32[rBase + 8] = 1.0 / rtcY.step;
+            f32[rBase + 9] = wKernel / Math.max(1.0, cellWpx * cellHpx);
+            u32[rBase + 10] = 0;
+            u32[rBase + 11] = 0;
+
+            const nx = Math.ceil((pxEnd - pxStart) / 16);
+            const ny = Math.ceil((pyEnd - pyStart) / 16);
+            if (nx > maxNx) maxNx = nx;
+            if (ny > maxNy) maxNy = ny;
+            visCount++;
+        }
+
+        if (visCount === 0 || maxNx === 0 || maxNy === 0) return null;
+
+        u32[0] = visCount >>> 0;
+        u32[1] = cells >>> 0;
+        u32[2] = swapped ? 1 : 0;
+        u32[3] = 0;
+
+        const byteLen = (4 + visCount * 12) * 4;
+        const alignedBytes = Math.max(64, (byteLen + 15) & ~15);
+        if (!this.areaDispatchBuffer || this.areaDispatchBuffer.size < alignedBytes) {
+            const growBytes = this.areaDispatchBuffer
+                ? Math.max(alignedBytes, Math.ceil((this.areaDispatchBuffer.size * 1.5) / 16) * 16)
+                : alignedBytes;
+            this.areaDispatchBuffer?.destroy();
+            this.areaDispatchBuffer = this.device.createBuffer({
+                label: 'ComputeRasterizer_AreaDispatch_U32',
+                size: growBytes,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+            this.areaBindGroup = null;
+        }
+        this.device.queue.writeBuffer(this.areaDispatchBuffer, 0, this.areaDispatchScratch, 0, byteLen);
+        return [maxNx, maxNy, visCount];
+    }
+
+    private getOrCreateAreaBindGroup(globalFilterBuf: GPUBuffer): GPUBindGroup {
+        this.ensureAreaPipeline();
+        if (this.areaBindGroup && this.areaBindGroupFilterBuf === globalFilterBuf) {
+            return this.areaBindGroup;
+        }
+        this.areaBindGroup = this.device.createBindGroup({
+            layout: this.areaBindGroupLayout!,
+            entries: [
+                {
+                    binding: 0,
+                    resource: {
+                        buffer: this.uniformBuffer!,
+                        offset: 0,
+                        size: UNIFORM_BINDING_SIZE,
+                    },
+                },
+                { binding: 1, resource: { buffer: this.areaDispatchBuffer! } },
+                { binding: 2, resource: { buffer: this.areaCellsBuffer! } },
+                { binding: 3, resource: { buffer: this.accumBuffer! } },
+                {
+                    binding: 4,
+                    resource: {
+                        buffer: globalFilterBuf,
+                        offset: 0,
+                        size: GLOBAL_FILTER_UNIFORM_BYTES,
+                    },
+                },
+            ],
+        });
+        this.areaBindGroupFilterBuf = globalFilterBuf;
+        return this.areaBindGroup;
     }
 
     private getScaleId(name: AnyColorScaleName | undefined, customStopCount: number): number {
@@ -2302,6 +2578,27 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         const currentTextureView = this.context.getCurrentTexture().createView();
         const clearVal = { r: bgR, g: bgG, b: bgB, a: 1.0 };
 
+        const isOrthoSpatialAxes =
+            (xAxis.field === 'x_u16' && yAxis.field === 'y_u16') ||
+            (xAxis.field === 'y_u16' && yAxis.field === 'x_u16');
+        const isAreaMode2Eligible =
+            computeMode === 2 &&
+            !isOptical &&
+            !isCategorical &&
+            !useTwoPassDim &&
+            isOrthoSpatialAxes &&
+            !isTransitioning &&
+            !tileStore.queuedAxes &&
+            !tileStore.hasPendingLanesState &&
+            !this.filterResources.hasSlotBitmask &&
+            !hasNonGeoFilterClauses(this.filterResources.currentFilter);
+
+        if (!isAreaMode2Eligible) {
+            if (this.areaCellsBuffer || this.areaDispatchBuffer || this.activeAreaData) {
+                this.clearAreaGridData();
+            }
+        }
+
         if (useTwoPassDim) {
             // Subpass 1: Splat !selected -> Resolve desaturated context cloud at `unselectedOpacity`
             encoder.clearBuffer(this.accumBuffer);
@@ -2395,6 +2692,32 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 computePass.end();
             }
 
+            if (
+                isAreaMode2Eligible &&
+                this.activeAreaData &&
+                this.activeAreaData.column === colorField &&
+                this.areaCellsBuffer
+            ) {
+                const grid3D = this.prepareMode2AreaDispatch(
+                    xAxis,
+                    yAxis,
+                    camLeft,
+                    camTop,
+                    invCamSpanX,
+                    invCamSpanY,
+                    tileStore.kernelRadius
+                );
+                if (grid3D) {
+                    const areaPass = encoder.beginComputePass({
+                        label: 'ComputeRasterizer_AreaMeanPass',
+                    });
+                    areaPass.setPipeline(this.ensureAreaPipeline());
+                    areaPass.setBindGroup(0, this.getOrCreateAreaBindGroup(globalFilterBuf));
+                    areaPass.dispatchWorkgroups(grid3D[0], grid3D[1], grid3D[2]);
+                    areaPass.end();
+                }
+            }
+
             if (beforeForegroundPass) {
                 const preClearPass = encoder.beginRenderPass({
                     label: 'ComputeRasterizer_PreClearPass',
@@ -2457,6 +2780,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             (this.uniformBuffer?.size ?? 0) +
             (this.paletteBuffer?.size ?? 0) +
             (this.dummyStorageBuffer?.size ?? 0) +
+            (this.areaCellsBuffer?.size ?? 0) +
+            (this.areaDispatchBuffer?.size ?? 0) +
             (this.ownsFilterResources ? (this.filterResources?.getLiveGpuBytes() ?? 0) : 0)
         );
     }
@@ -2464,6 +2789,9 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
     public dispose(): void {
         if (this.disposed) return;
         this.disposed = true;
+        this.clearAreaGridData();
+        this.areaPipeline = null;
+        this.areaBindGroupLayout = null;
         if (this.accumBuffer) {
             this.accumBuffer.destroy();
             this.accumBuffer = null;
@@ -2488,6 +2816,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         for (let i = 0; i < this.slotBindGroups.length; i++) {
             this.slotBindGroups[i] = null;
         }
+        this.areaBindGroup = null;
         this.initialized = false;
     }
 }

@@ -2403,3 +2403,830 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
     }
   });
 });
+
+test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Main-Thread Subtraction, <= 3 Storage Buffers & Spatial Filter Masking)', () => {
+  test('Deterministic Mode 2 area grid subtraction (e > 5 & 100%-loaded 0-leftover parity), in-flight parent hold, rect/lasso spatial masking, 5-case auto-disable & 0-byte GPU/CPU teardown', async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    try {
+      const urlV01 = rangeSrv.registerFile(
+        's2a_v01.arrowtiles',
+        path.join(FIXTURES_DIR, 'real_builder_v01.arrowtiles')
+      );
+      const urlV02 = rangeSrv.registerFile(
+        's2a_v02.arrowtiles',
+        path.join(FIXTURES_DIR, 'real_builder_v02.arrowtiles')
+      );
+      const v02Info = await inspectArchivePieces(
+        path.join(FIXTURES_DIR, 'real_builder_v02.arrowtiles')
+      );
+      const area0Pieces = v02Info.pieces.filter(
+        (p) => p.laneName === 'area.0' || p.laneName === 'area.0.val_f32'
+      );
+      const splitArea1Pieces = v02Info.pieces.filter((p) =>
+        p.laneName.startsWith('area.1')
+      );
+      expect(area0Pieces.length).toBeGreaterThan(0);
+      expect(splitArea1Pieces.length).toBeGreaterThan(0);
+
+      const pageErrors: string[] = [];
+      const consoleErrors: string[] = [];
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+          consoleErrors.push(m.text());
+        }
+      });
+
+      await page.route('**/__v02_step2a.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#111"><div id="stage" style="width:200px;height:150px"></div></body></html>`,
+        });
+      });
+      await page.goto('/__v02_step2a.html', { waitUntil: 'domcontentloaded' });
+
+      const igpuGuard = await page.evaluate(async (pref) => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: pref });
+        if (!adapter) throw new Error('WebGPU adapter unavailable');
+        const info: any = (adapter as any).info || {};
+        return {
+          vendor: String(info.vendor || '').toLowerCase(),
+          isFallbackAdapter: Boolean((adapter as any).isFallbackAdapter),
+        };
+      }, expectedPowerPref);
+      if (!allowDgpu) expect(igpuGuard.vendor).not.toBe('nvidia');
+      expect(igpuGuard.isFallbackAdapter).toBe(false);
+
+      const canvas = page.locator('canvas').first();
+
+      // =====================================================================
+      // 1. 100%-Loaded (`detailOffset: 3`) Exact 0-Leftover Parity vs v0.1
+      //    Proves that when all 240 rows (`Z=0..3`) are rendered on GPU,
+      //    Mode 2 area residuals clamp cleanly to 0 (`0` phantom cells/drift),
+      //    and split optical `area.1` lanes are NEVER fetched!
+      // =====================================================================
+      await page.evaluate(
+        async ({ u01, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u01,
+            powerPreference: pref,
+            detailOffset: 3,
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+              smoothingKernel: 1,
+            },
+          });
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          const dl = performance.now() + 10_000;
+          while (performance.now() < dl) {
+            if (tm.loadingTiles.size === 0 && store.getActivePointsCount() === 240) break;
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          (window as any).__p01 = plot;
+        },
+        { u01: urlV01, pref: expectedPowerPref }
+      );
+      const pngFullV01 = (await canvas.screenshot({ type: 'png' })).toString('base64');
+      await page.evaluate(() => {
+        (window as any).__p01.destroy();
+        (window as any).__p01 = null;
+      });
+
+      rangeSrv.clearLogs();
+      const fullV02Stats = await page.evaluate(
+        async ({ u02, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u02,
+            powerPreference: pref,
+            detailOffset: 3,
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+              smoothingKernel: 1,
+            },
+          });
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          const dl = performance.now() + 10_000;
+          while (performance.now() < dl) {
+            if (
+              tm.loadingTiles.size === 0 &&
+              !tm.hasPendingColumnAppends &&
+              !tm.hasPendingAreaWork &&
+              store.getActivePointsCount() === 240
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          await new Promise((r) => setTimeout(r, 60));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+          let mainThreadColumnBytes = 0;
+          for (const t of tm.activeTiles.values()) {
+            for (const buf of Object.values(t.columns ?? {})) {
+              if (buf instanceof ArrayBuffer) mainThreadColumnBytes += buf.byteLength;
+            }
+          }
+          const cpuStats = tm.getCpuMemoryStats();
+          const activeRegionsAt100Pct =
+            (plot as any).computeRasterizer.activeAreaData?.regions?.length ?? 0;
+          plot.destroy();
+          return {
+            mainThreadColumnsRetained: mainThreadColumnBytes,
+            workerAreaRetainedBytes: cpuStats.workerAreaRetainedBytes,
+            totalRetainedCpuBytes: cpuStats.totalRetainedCpuBytes,
+            activeRegionsAt100Pct,
+          };
+        },
+        { u02: urlV02, pref: expectedPowerPref }
+      );
+      expect(fullV02Stats.mainThreadColumnsRetained).toBe(0); // Invariant 1: 0 MB main-thread duplicate!
+      expect(fullV02Stats.workerAreaRetainedBytes).toBeGreaterThan(0);
+      expect(fullV02Stats.totalRetainedCpuBytes).toBeGreaterThanOrEqual(
+        fullV02Stats.workerAreaRetainedBytes
+      );
+      expect(fullV02Stats.activeRegionsAt100Pct).toBe(0); // 100% of pyramid loaded -> 0 hidden rows -> 0 area regions!
+      expect(
+        findFirstOverlap(rangeSrv.getLogs('s2a_v02.arrowtiles'), splitArea1Pieces)
+      ).toBeNull();
+
+      // =====================================================================
+      // 2. Coarse Load (`detailOffset: -1`, Z=0 root points only) + Area Grids (`e > 5`),
+      //    In-Flight Deeper Child Hold, Spatial `rect` & `lasso` Masking,
+      //    5-Disqualifier Auto-Disable, Shimmer (`0.0000%`), & Stationary `0 jobs/s`
+      // =====================================================================
+      // First measure loaded-only (`v0.1` at `detailOffset: -1`, only 10 root points)
+      const v01CoarseLit = await page.evaluate(
+        async ({ u01, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u01,
+            powerPreference: pref,
+            detailOffset: -1,
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+              smoothingKernel: 1,
+            },
+          });
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          const dl = performance.now() + 10_000;
+          while (performance.now() < dl) {
+            if (tm.loadingTiles.size === 0 && store.getActivePointsCount() > 0) break;
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          (window as any).__p01c = plot;
+          return store.getActivePointsCount();
+        },
+        { u01: urlV01, pref: expectedPowerPref }
+      );
+      const pngCoarseV01 = (await canvas.screenshot({ type: 'png' })).toString('base64');
+      await page.evaluate(() => {
+        (window as any).__p01c.destroy();
+        (window as any).__p01c = null;
+      });
+      expect(v01CoarseLit).toBe(20);
+
+      // Now open v0.2 at `detailOffset: -1` (10 loaded Z=0 points + 32x32 area grid covering remaining 230 points!)
+      rangeSrv.clearLogs();
+      await page.evaluate(
+        async ({ u02, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u02,
+            powerPreference: pref,
+            detailOffset: -1,
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+              smoothingKernel: 1,
+            },
+          });
+          (window as any).__p02 = plot;
+          (window as any).__d02 = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = (window as any).__d02.getTileManager();
+          const cr = (plot as any).computeRasterizer;
+          const dl = performance.now() + 10_000;
+          while (performance.now() < dl) {
+            if (
+              tm.loadingTiles.size === 0 &&
+              !tm.hasPendingColumnAppends &&
+              !tm.hasPendingAreaWork &&
+              cr.areaCellsBuffer !== null
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        },
+        { u02: urlV02, pref: expectedPowerPref }
+      );
+      const pngCoarseV02Area = (await canvas.screenshot({ type: 'png' })).toString('base64');
+      const coarseCmp = await compareCanvasPngs(page, pngCoarseV01, pngCoarseV02Area);
+      console.log('[Step 2A Coarse v0.1 Points-Only vs v0.2 Points+Area]', JSON.stringify(coarseCmp));
+      // Area grid fills the 32x32 continuous field across the tile (`>> 10` tiny point splats!)
+      expect(coarseCmp.litPixelsB).toBeGreaterThan(coarseCmp.litPixelsA * 5);
+      expect(findFirstOverlap(rangeSrv.getLogs('s2a_v02.arrowtiles'), area0Pieces)).not.toBeNull();
+      expect(findFirstOverlap(rangeSrv.getLogs('s2a_v02.arrowtiles'), splitArea1Pieces)).toBeNull();
+
+      // Stationary shimmer check (`0.0000%`) & `0` stationary worker jobs/s over 500 ms at rest
+      await page.waitForTimeout(80);
+      const pngCoarseV02Area2 = (await canvas.screenshot({ type: 'png' })).toString('base64');
+      const areaShimmer = await compareCanvasPngs(page, pngCoarseV02Area, pngCoarseV02Area2);
+      expect(areaShimmer.diffPixels).toBe(0);
+
+      const stationaryWorkerMsgs = await page.evaluate(async () => {
+        const tm = (window as any).__d02.getTileManager();
+        let posted = 0;
+        const origPosts = tm.allWorkers.map((w: Worker) => w.postMessage.bind(w));
+        tm.allWorkers.forEach((w: Worker, idx: number) => {
+          (w as any).postMessage = (...args: any[]) => {
+            posted++;
+            return origPosts[idx](...args);
+          };
+        });
+        await new Promise((r) => setTimeout(r, 500));
+        tm.allWorkers.forEach((w: Worker, idx: number) => {
+          w.postMessage = origPosts[idx];
+        });
+        return posted;
+      });
+      expect(stationaryWorkerMsgs).toBe(0);
+
+      // In-flight deeper child `"area"` hold test:
+      // Pause `Z = 2` `"area"` piece fetches (`lanes 7 & 8`) while zooming in (`targetAreaZ = 2`),
+      // proving parent `Z <= 1` area regions stay active mid-flight (`0` blank hole flash), and
+      // refine cleanly to `Z = 2` once released!
+      const inFlightHoldRes = await page.evaluate(async () => {
+        const plot = (window as any).__p02;
+        const tm: any = (window as any).__d02.getTileManager();
+        const cr = (plot as any).computeRasterizer;
+        const bz = (plot as any).rendererWrapper.baseZoom;
+
+        let releaseZ2!: () => void;
+        let hitZ2!: () => void;
+        const hitP = new Promise<void>((r) => (hitZ2 = r));
+        const relP = new Promise<void>((r) => (releaseZ2 = r));
+        const origFetch = tm.fetchSingleV02Piece.bind(tm);
+        tm.fetchSingleV02Piece = async (z: number, tileId: number, laneIdx: number, ...rest: any[]) => {
+          if (z === 2 && (laneIdx === 7 || laneIdx === 8)) {
+            hitZ2();
+            await relP;
+          }
+          return origFetch(z, tileId, laneIdx, ...rest);
+        };
+
+        plot.setViewOptions({ detailOffset: -2 });
+        plot.setViewport({ zoom: bz * 2.5 }); // floor(log2(2.5)) = 1 -> targetAreaZ = 2 (while points stay at Z = 0!)
+        await hitP;
+        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+        const midHasBuf = cr.areaCellsBuffer !== null;
+        const midRegions = (cr.activeAreaData?.regions ?? []).map((r: any) => r.z);
+
+        tm.fetchSingleV02Piece = origFetch;
+        releaseZ2();
+
+        const dl = performance.now() + 10_000;
+        while (performance.now() < dl && (tm.loadingTiles.size > 0 || tm.hasPendingAreaWork)) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const refinedRegions = (cr.activeAreaData?.regions ?? []).map((r: any) => r.z);
+
+        // Restore overview for spatial filter & auto-disable checks
+        plot.setViewOptions({ detailOffset: -1 });
+        plot.fitView();
+        while (performance.now() < dl && (tm.loadingTiles.size > 0 || tm.hasPendingAreaWork)) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+        return { midHasBuf, midRegions, refinedRegions };
+      });
+      expect(inFlightHoldRes.midHasBuf).toBe(true);
+      expect(inFlightHoldRes.midRegions.length).toBeGreaterThan(0);
+      expect(Math.max(...inFlightHoldRes.midRegions)).toBeLessThanOrEqual(1);
+      expect(Math.max(...inFlightHoldRes.refinedRegions)).toBe(2);
+
+      // 3. 2D Spatial `rect` & `lasso` Filter Masking on `"area"` Pixels
+      const checkSpatialMask = async (kind: 'rect' | 'lasso') => {
+        await page.evaluate((k) => {
+          const plot = (window as any).__p02;
+          const db = plot.getMetadata()!.dataBounds!;
+          const cx = 0.5 * (db.min_x + db.max_x);
+          const cy = 0.5 * (db.min_y + db.max_y);
+          const rx = 0.18 * (db.max_x - db.min_x);
+          const ry = 0.18 * (db.max_y - db.min_y);
+          if (k === 'rect') {
+            plot.setFilter({
+              rect: { minX: cx - rx, maxX: cx + rx, minY: cy - ry, maxY: cy + ry },
+            });
+          } else {
+            plot.setFilter({
+              lasso: {
+                points: [
+                  [cx, cy + ry],
+                  [cx + rx, cy],
+                  [cx, cy - ry],
+                  [cx - rx, cy],
+                ],
+              },
+            });
+          }
+        }, kind);
+        await page.waitForTimeout(50);
+        const b64 = (await canvas.screenshot({ type: 'png' })).toString('base64');
+        return await page.evaluate(async (pngB64) => {
+          const res = await fetch(`data:image/png;base64,${pngB64}`);
+          const bmp = await createImageBitmap(await res.blob());
+          const c = new OffscreenCanvas(bmp.width, bmp.height);
+          const ctx = c.getContext('2d')!;
+          ctx.drawImage(bmp, 0, 0);
+          const d = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+          let centerColored = 0;
+          let outerCornerLit = 0;
+          const w = bmp.width;
+          const h = bmp.height;
+          for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+              const idx = (y * w + x) * 4;
+              const r = d[idx],
+                g = d[idx + 1],
+                b = d[idx + 2];
+              const isLit =
+                Math.abs(r - 17) > 3 || Math.abs(g - 17) > 3 || Math.abs(b - 17) > 3;
+              const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+              // Outer strips well outside the centered 36% filter box & SelectionOverlay border
+              if (
+                x < Math.floor(w * 0.18) ||
+                x > Math.ceil(w * 0.82) ||
+                y < Math.floor(h * 0.18) ||
+                y > Math.ceil(h * 0.82)
+              ) {
+                if (isLit) outerCornerLit++;
+              }
+              if (
+                x >= Math.floor(w * 0.36) &&
+                x <= Math.ceil(w * 0.64) &&
+                y >= Math.floor(h * 0.36) &&
+                y <= Math.ceil(h * 0.64)
+              ) {
+                if (chroma > 20) centerColored++;
+              }
+            }
+          }
+          const cr = ((window as any).__p02 as any).computeRasterizer;
+          return {
+            hasAreaBuf: cr.areaCellsBuffer !== null,
+            centerColored,
+            outerCornerLit,
+          };
+        }, b64);
+      };
+
+      const rectMaskRes = await checkSpatialMask('rect');
+      expect(rectMaskRes.hasAreaBuf).toBe(true);
+      expect(rectMaskRes.centerColored).toBeGreaterThan(25);
+      expect(rectMaskRes.outerCornerLit).toBe(0);
+
+      const lassoMaskRes = await checkSpatialMask('lasso');
+      expect(lassoMaskRes.hasAreaBuf).toBe(true);
+      expect(lassoMaskRes.centerColored).toBeGreaterThan(20);
+      expect(lassoMaskRes.outerCornerLit).toBe(0);
+
+      await page.evaluate(() => (window as any).__p02.setFilter(null));
+
+      // 4. Synchronous Auto-Disable & GPU Buffer Destruction across all 5 Disqualifiers
+      const autoDisableChecks = await page.evaluate(async () => {
+        const plot = (window as any).__p02;
+        const diag = (window as any).__d02;
+        const tm = diag.getTileManager();
+        const cr = (plot as any).computeRasterizer;
+        const store = diag.tileStore;
+
+        const waitIdle = async () => {
+          const dl = performance.now() + 10_000;
+          while (
+            performance.now() < dl &&
+            (tm.loadingTiles.size > 0 || tm.hasPendingColumnAppends || tm.hasPendingAreaWork)
+          ) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        };
+
+        await waitIdle();
+        const beforeDisable = cr.areaCellsBuffer !== null;
+
+        // (a) Non-geometric `ranges` filter -> immediate auto-disable & GPUBuffer destroy!
+        plot.setFilter({ ranges: { val_f32: [-25, 25] } });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const duringRangeFilter = cr.areaCellsBuffer === null && cr.areaDispatchBuffer === null;
+
+        // (b) Non-geometric `categories` filter -> auto-disabled!
+        plot.setFilter({ categories: { cat_group: ['alpha'] } });
+        await waitIdle();
+        const duringCatFilter = cr.areaCellsBuffer === null;
+        plot.setFilter(null);
+        await waitIdle();
+        const restoredAfterNonGeo = cr.areaCellsBuffer !== null;
+
+        // (c) `setFilteredRowIds` bitmask -> auto-disabled!
+        await plot.setFilteredRowIds([1, 2, 3]);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const duringRowBitmask = cr.areaCellsBuffer === null;
+        await plot.setFilteredRowIds(null);
+        await waitIdle();
+        const restoredAfterRowBitmask = cr.areaCellsBuffer !== null;
+
+        // (d) Unsummarized column (`sort_val`) -> auto-disabled!
+        plot.setEncoding({
+          pipeline: 'cartesian',
+          aggregation: 'mean_field',
+          color: { field: 'sort_val', scale: 'viridis', domain: [0, 240] },
+        });
+        await waitIdle();
+        const duringUnsummarizedCol = cr.areaCellsBuffer === null;
+
+        // Restore `val_f32`, then switch to non-spatial chart axes (`val_i16` vs `val_f64`) ->
+        // auto-disabled BOTH mid-transition (`isTransitioning`) AND after chart settle!
+        plot.setEncoding({
+          pipeline: 'cartesian',
+          aggregation: 'mean_field',
+          color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+        });
+        await waitIdle();
+        const beforeAxisTransition = cr.areaCellsBuffer !== null;
+
+        plot.setEncoding({ x: 'val_i16', y: 'val_f64' });
+        const dlTrans = performance.now() + 10_000;
+        while (performance.now() < dlTrans && store.hasPendingLanesState) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const wasTransitioning = store.isTransitioning;
+        const duringTransition = cr.areaCellsBuffer === null;
+
+        const dlDone = performance.now() + 5000;
+        while (performance.now() < dlDone && store.isTransitioning) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const duringNonSpatialChart = cr.areaCellsBuffer === null;
+
+        plot.destroy();
+        (window as any).__p02 = null;
+        (window as any).__d02 = null;
+
+        return {
+          beforeDisable,
+          duringRangeFilter,
+          duringCatFilter,
+          restoredAfterNonGeo,
+          duringRowBitmask,
+          restoredAfterRowBitmask,
+          duringUnsummarizedCol,
+          beforeAxisTransition,
+          wasTransitioning,
+          duringTransition,
+          duringNonSpatialChart,
+        };
+      });
+
+      expect(autoDisableChecks).toEqual({
+        beforeDisable: true,
+        duringRangeFilter: true,
+        duringCatFilter: true,
+        restoredAfterNonGeo: true,
+        duringRowBitmask: true,
+        restoredAfterRowBitmask: true,
+        duringUnsummarizedCol: true,
+        beforeAxisTransition: true,
+        wasTransitioning: true,
+        duringTransition: true,
+        duringNonSpatialChart: true,
+      });
+
+      // Also verify full-load (`detailOffset: 3`) pixel-for-pixel equality against `pngFullV01`
+      await page.evaluate(
+        async ({ u02, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u02,
+            powerPreference: pref,
+            detailOffset: 3,
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'val_f32', scale: 'viridis', domain: [-60, 60] },
+              smoothingKernel: 1,
+            },
+          });
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          const dl = performance.now() + 10_000;
+          while (performance.now() < dl) {
+            if (
+              tm.loadingTiles.size === 0 &&
+              !tm.hasPendingColumnAppends &&
+              !tm.hasPendingAreaWork &&
+              store.getActivePointsCount() === 240
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          (window as any).__p02Full = plot;
+        },
+        { u02: urlV02, pref: expectedPowerPref }
+      );
+      const pngFullV02Actual = (await canvas.screenshot({ type: 'png' })).toString('base64');
+      await page.evaluate(() => {
+        (window as any).__p02Full.destroy();
+        (window as any).__p02Full = null;
+      });
+      const fullParity = await compareCanvasPngs(page, pngFullV01, pngFullV02Actual);
+      expect(fullParity.litPixelsA).toBeGreaterThan(200);
+      expect(fullParity.diffPixels).toBe(0);
+
+      const finalGpu = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        return getGpuStats();
+      });
+      expect(finalGpu.liveDevices).toBe(0);
+      expect(finalGpu.liveBuffers).toBe(0);
+      expect(finalGpu.liveTextures).toBe(0);
+      expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('Real Gaia v0.2 Mode 2 Effective Temperature (nullable teff_gspphot sum.n, e > 5 deep subtraction, 2,097,152u wSum ceiling & all 4 Gaia lenses regression check)', async ({
+    page,
+  }) => {
+    const gaiaSamplePath = path.join(
+      SIBLING_ASSETS_DIR,
+      'v02_test_files',
+      'gaia_sample.arrowtiles'
+    );
+    const gaia30mPath = path.join(
+      SIBLING_ASSETS_DIR,
+      'v02_test_files',
+      'gaia_30m_part_of_sky.arrowtiles'
+    );
+    test.skip(
+      !fs.existsSync(gaiaSamplePath),
+      'Local read-only gaia_sample.arrowtiles not present in sibling logs/assets/'
+    );
+    test.setTimeout(120_000);
+
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    try {
+      const urlGaiaSample = rangeSrv.registerFile('gaia_sample_s2a.arrowtiles', gaiaSamplePath);
+      const has30m = fs.existsSync(gaia30mPath);
+      const urlGaia30m = has30m
+        ? rangeSrv.registerFile('gaia_30m_s2a.arrowtiles', gaia30mPath)
+        : null;
+      const sampleInfo = await inspectArchivePieces(gaiaSamplePath);
+      const splitOpticalAreaPieces = sampleInfo.pieces.filter((p) =>
+        p.laneName.startsWith('area.1')
+      );
+
+      const pageErrors: string[] = [];
+      const consoleErrors: string[] = [];
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+          consoleErrors.push(m.text());
+        }
+      });
+
+      await page.route('**/__v02_gaia_s2a.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#111"><div id="stage" style="width:800px;height:480px"></div></body></html>`,
+        });
+      });
+      await page.goto('/__v02_gaia_s2a.html', { waitUntil: 'domcontentloaded' });
+
+      await page.evaluate(async (pref) => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: pref });
+        if (!adapter) throw new Error('WebGPU adapter unavailable');
+      }, expectedPowerPref);
+
+      // 1. Verify all 4 Gaia lenses on `gaia_sample.arrowtiles` (including `0` `area.1` optical Range fetches!)
+      rangeSrv.clearLogs();
+      const gaiaSampleRes = await page.evaluate(
+        async ({ u, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const { resolveDemoPreset, buildScienceLensPatch } = await import(
+            '/apps/gaia/gaiaPreset.ts'
+          );
+
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: u,
+            powerPreference: pref,
+            presetResolver: resolveDemoPreset,
+            detailOffset: -1,
+          });
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const cr = (plot as any).computeRasterizer;
+          const store = diag.tileStore;
+
+          const waitSettled = async () => {
+            const dl = performance.now() + 15_000;
+            while (
+              performance.now() < dl &&
+              (store.getActivePointsCount() === 0 ||
+                tm.cacheChanged ||
+                tm.loadingTiles.size > 0 ||
+                tm.hasPendingColumnAppends ||
+                tm.hasPendingAreaWork ||
+                store.hasPendingLanesState)
+            ) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          };
+
+          // Lens 1: Sky in Colour (`Mode 0` optical — untouched, `areaCellsBuffer === null`)
+          await waitSettled();
+          const mode0HasAreaBuf = cr.areaCellsBuffer !== null;
+          const mode0Pts = store.getActivePointsCount();
+
+          // Lens 2: Effective Temperature (`Mode 2` `teff_gspphot` — `area.0` matched!)
+          const teffLens = buildScienceLensPatch(
+            'Effective Temperature (GSP-Phot Teff)',
+            'phot_g_mean_mag',
+            'Mean Field (Per-Pixel Mean)'
+          );
+          plot.setViewOptions(teffLens.patch);
+          await waitSettled();
+          const teffHasAreaBuf = cr.areaCellsBuffer !== null;
+          const teffRegions = cr.activeAreaData?.regions?.length ?? 0;
+
+          // Lens 3: Radial Velocities (`Mode 2` unsummarized `radial_velocity` — auto-disabled!)
+          const rvLens = buildScienceLensPatch(
+            'Radial Velocities (Mean km/s)',
+            'phot_g_mean_mag',
+            'Mean Field (Per-Pixel Mean)'
+          );
+          plot.setViewOptions(rvLens.patch);
+          await waitSettled();
+          const rvHasAreaBuf = cr.areaCellsBuffer !== null;
+
+          // Lens 4: Apparent Color-Magnitude Diagram (`HR Diagram` non-spatial axes — auto-disabled!)
+          const hrLens = buildScienceLensPatch(
+            'Apparent Color-Magnitude Diagram (BP-RP vs G)',
+            'phot_g_mean_mag',
+            'Additive Points'
+          );
+          plot.setViewOptions(hrLens.patch);
+          const dlTrans = performance.now() + 10_000;
+          while (performance.now() < dlTrans && store.isTransitioning) {
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          await waitSettled();
+          const hrHasAreaBuf = cr.areaCellsBuffer !== null;
+
+          plot.destroy();
+          return {
+            mode0HasAreaBuf,
+            mode0Pts,
+            teffHasAreaBuf,
+            teffRegions,
+            rvHasAreaBuf,
+            hrHasAreaBuf,
+          };
+        },
+        { u: urlGaiaSample, pref: expectedPowerPref }
+      );
+
+      expect(gaiaSampleRes.mode0Pts).toBeGreaterThan(10_000);
+      expect(gaiaSampleRes.mode0HasAreaBuf).toBe(false);
+      expect(gaiaSampleRes.teffHasAreaBuf).toBe(true);
+      expect(gaiaSampleRes.teffRegions).toBeGreaterThan(0);
+      expect(gaiaSampleRes.rvHasAreaBuf).toBe(false);
+      expect(gaiaSampleRes.hrHasAreaBuf).toBe(false);
+      // Confirm Mode 0 split `area.1` optical lanes were NEVER touched (`0` Range bytes)
+      expect(
+        findFirstOverlap(rangeSrv.getLogs('gaia_sample_s2a.arrowtiles'), splitOpticalAreaPieces)
+      ).toBeNull();
+
+      // 2. Dense 30M-star Galactic Plane zoom test on `gaia_30m_part_of_sky.arrowtiles`
+      //    Zoom to tile `(4, 9, 14)` (`normX ~ 9.5/16 = 0.59375 -> worldX = 0.375`, `normY ~ 14.5/16 = 0.90625 -> worldY = -0.8125`)
+      //    with `detailOffset: -3` (`Z=0..1` points + `Z=4..5` `32x32` area grids, `e >= 8 > 5`)!
+      if (urlGaia30m) {
+        const dense30mRes = await page.evaluate(
+          async ({ u, pref }) => {
+            const { Deepgraph } = await import('/src/index.ts');
+            const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+            const { resolveDemoPreset, buildScienceLensPatch } = await import(
+              '/apps/gaia/gaiaPreset.ts'
+            );
+            const teffLens = buildScienceLensPatch(
+              'Effective Temperature (GSP-Phot Teff)',
+              'phot_g_mean_mag',
+              'Mean Field (Per-Pixel Mean)'
+            );
+            const plot = await Deepgraph.create(document.getElementById('stage')!, {
+              url: u,
+              powerPreference: pref,
+              presetResolver: resolveDemoPreset,
+              detailOffset: -3,
+            });
+            plot.setViewOptions(teffLens.patch);
+            // Pan & zoom into the populated 30M southern Galactic plane slice (`tx=9..10, ty=14` at `z=4`)
+            const baseZ = (plot as any).rendererWrapper.baseZoom;
+            plot.setViewport({ x: 0.42, y: -0.78, zoom: baseZ * 10 });
+
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            const tm = diag.getTileManager();
+            const cr = (plot as any).computeRasterizer;
+            const store = diag.tileStore;
+            const dl = performance.now() + 20_000;
+            while (
+              performance.now() < dl &&
+              (store.getActivePointsCount() === 0 ||
+                tm.cacheChanged ||
+                tm.loadingTiles.size > 0 ||
+                tm.hasPendingColumnAppends ||
+                tm.hasPendingAreaWork ||
+                store.hasPendingLanesState ||
+                cr.areaCellsBuffer === null)
+            ) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            const activeRegions = cr.activeAreaData?.regions?.length ?? 0;
+            const maxAreaZ = Math.max(
+              0,
+              ...(cr.activeAreaData?.regions ?? []).map((r: any) => Number(r.z))
+            );
+            const activePts = store.getActivePointsCount();
+            plot.destroy();
+            return { activeRegions, maxAreaZ, activePts };
+          },
+          { u: urlGaia30m, pref: expectedPowerPref }
+        );
+        console.log('[Step 2A gaia_30m_part_of_sky Dense Mode 2 Teff]', JSON.stringify(dense30mRes));
+        expect(dense30mRes.activePts).toBeGreaterThan(10_000);
+        expect(dense30mRes.activeRegions).toBeGreaterThan(0);
+        expect(dense30mRes.maxAreaZ).toBeGreaterThanOrEqual(3); // e = maxAreaZ + 5 - 0 >= 8 > 5!
+      }
+
+      const finalGpu = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        return getGpuStats();
+      });
+      expect(finalGpu.liveDevices).toBe(0);
+      expect(finalGpu.liveBuffers).toBe(0);
+      expect(finalGpu.liveTextures).toBe(0);
+      expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+});

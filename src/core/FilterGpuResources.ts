@@ -16,6 +16,17 @@ export const FILTER_FLAG_HAS_CAT0 = 16;
 export const FILTER_FLAG_HAS_CAT1 = 32;
 export const FILTER_FLAG_HAS_EGO_MASK = 64;
 
+export function hasNonGeoFilterClauses(filter: DeepgraphFilter | null | undefined): boolean {
+    const hasRng =
+        filter?.ranges &&
+        Object.values(filter.ranges).some(
+            (p) => p && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1])
+        );
+    const hasCat =
+        filter?.categories && Object.values(filter.categories).some((v) => Array.isArray(v));
+    return Boolean(hasRng || hasCat);
+}
+
 export interface AxisProjectionContext {
     xAxis: InternalAxisConfig;
     yAxis: InternalAxisConfig;

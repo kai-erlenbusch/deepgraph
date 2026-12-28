@@ -395,6 +395,7 @@ export class ViewerLayer implements DeepgraphPlot {
             highlightOverlay: this.highlightOverlay,
             labelOverlay: this.labelOverlay,
             getHasActiveEgoIsolation: () => this.hasActiveEgoIsolation,
+            getHasActiveSlotBitmask: () => this.filterResources.hasSlotBitmask,
             getLabelFilterContext: () => ({
                 filter: this.filterResources.currentFilter,
                 hasUserRowIdFilter: this.filterResources.hasUserSlotBitmask,
@@ -1625,6 +1626,7 @@ export class ViewerLayer implements DeepgraphPlot {
             this.labelOverlay.clearFocusedNeighborhood();
         }
         this.filterResources.clearSlotBitmasks();
+        this.computeRasterizer.clearAreaGridData();
         this.probedMarkerRowIdAllowed.clear();
         this.probedLabelRowIdAllowed.clear();
         this.userRowIdFilterHasAnyIds = false;
@@ -1690,6 +1692,11 @@ export class ViewerLayer implements DeepgraphPlot {
         }
 
         this.session = session;
+        session.setAreaDataListener((areaData) => {
+            if (this.destroyed || this.session !== session) return;
+            this.computeRasterizer.setAreaGridData(areaData);
+            this.renderLoop.markDirty();
+        });
         const rawHoverFields =
             options.hoverFields !== undefined
                 ? options.hoverFields

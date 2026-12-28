@@ -493,7 +493,6 @@ export class PMTilesClient {
         candZ: number;
         quantizedNormBounds: { minU: number; maxU: number; minV: number; maxV: number };
         renderedSorted: string[];
-        emptyInBounds: string[];
         baseSig: string;
     } | null = null;
     private areaLastResolvedSig = '';
@@ -1041,31 +1040,11 @@ export class PMTilesClient {
         };
 
         const renderedSorted = [...spec.renderedPointKeys].sort();
-        const maxEmptyZ = Math.min(this.archiveMaxZoom, candZ + 1);
-        const emptyInBounds: string[] = [];
-        for (const eKey of this.knownEmptyTiles) {
-            const parts = eKey.split('/');
-            const ez = parseInt(parts[0], 10);
-            if (ez > maxEmptyZ) continue;
-            const ex = parseInt(parts[1], 10);
-            const ey = parseInt(parts[2], 10);
-            const es = 0.5 ** ez;
-            if (
-                (ex + 1) * es > quantizedNormBounds.minU &&
-                ex * es < quantizedNormBounds.maxU &&
-                (ey + 1) * es > quantizedNormBounds.minV &&
-                ey * es < quantizedNormBounds.maxV
-            ) {
-                emptyInBounds.push(eKey);
-            }
-        }
-        emptyInBounds.sort();
-
         const pairKey = `${match.gridLane}:${match.sumLane}`;
         const absentCount = this.areaAbsentByPair.get(pairKey)?.size ?? 0;
         const pendingCount = this.areaPendingPieces.get(pairKey)?.size ?? 0;
-        const baseSig = `${pairKey}:${match.column}:${spec.colOrigin}|Z${candZ}:${tx0},${tx1},${ty0},${ty1}|R:${renderedSorted.join(',')}|E:${emptyInBounds.length}`;
-        const fullSig = `${baseSig}|A:${absentCount}|P:${pendingCount}`;
+        const baseSig = `${pairKey}:${match.column}:${spec.colOrigin}|${candZ}:${tx0},${tx1},${ty0},${ty1}|${renderedSorted.join(',')}|${this.knownEmptyTiles.size}`;
+        const fullSig = `${baseSig}|${absentCount}|${pendingCount}`;
 
         if (
             fullSig === this.areaLastResolvedSig &&
@@ -1082,7 +1061,6 @@ export class PMTilesClient {
             candZ,
             quantizedNormBounds,
             renderedSorted,
-            emptyInBounds,
             baseSig,
         };
         if (!this.areaResolveInFlight) {
@@ -1231,7 +1209,7 @@ export class PMTilesClient {
                             archiveMaxZoom: this.archiveMaxZoom,
                             absentAreaKeys: absentArr,
                             renderedPointKeys: job.renderedSorted,
-                            knownEmptyPointKeys: job.emptyInBounds,
+                            knownEmptyPointKeys: Array.from(this.knownEmptyTiles),
                         },
                         transfers,
                         this.allWorkers[0]
@@ -1239,7 +1217,6 @@ export class PMTilesClient {
                 } catch (err: any) {
                     if (this.destroyed || myGen !== this.areaResolveGeneration) break;
                     console.warn('[ArrowTiles] Area grid worker resolution failed:', err);
-                    // Mark any batch pieces that failed decode as absent so we never retry in an infinite loop
                     if (newPieces.length > 0) {
                         let aSet = this.areaAbsentByPair.get(job.pairKey);
                         if (!aSet) {
@@ -1259,7 +1236,7 @@ export class PMTilesClient {
 
                 const postAbsent = this.areaAbsentByPair.get(job.pairKey)?.size ?? 0;
                 const postPending = this.areaPendingPieces.get(job.pairKey)?.size ?? 0;
-                this.areaLastResolvedSig = `${job.baseSig}|A:${postAbsent}|P:${postPending}`;
+                this.areaLastResolvedSig = `${job.baseSig}|${postAbsent}|${postPending}`;
 
                 const cellsBuf =
                     res.cellsBuffer instanceof ArrayBuffer
@@ -1277,11 +1254,9 @@ export class PMTilesClient {
                     ? res.neededTiles
                     : [];
                 if (neededTiles.length > 0) {
-                    const tier0 = neededTiles.filter((t) => t.z <= 2);
-                    const tier1 = neededTiles.filter((t) => t.z > 2);
-                    if (tier0.length > 0) {
-                        await Promise.all(
-                            tier0.map((nt) =>
+                    const fetchBatch = (list: AreaTileCoord[]) =>
+                        Promise.all(
+                            list.map((nt) =>
                                 this.ensureAreaPieceFetched(
                                     job.pairKey,
                                     job.match.gridLane,
@@ -1291,6 +1266,10 @@ export class PMTilesClient {
                                 )
                             )
                         );
+                    const tier0 = neededTiles.filter((t) => t.z <= 2);
+                    const tier1 = neededTiles.filter((t) => t.z > 2);
+                    if (tier0.length > 0) {
+                        await fetchBatch(tier0);
                         if (
                             !this.destroyed &&
                             myGen === this.areaResolveGeneration &&
@@ -1300,26 +1279,14 @@ export class PMTilesClient {
                         }
                     }
                     if (tier1.length > 0 && !this.destroyed && myGen === this.areaResolveGeneration) {
-                        void Promise.all(
-                            tier1.map((nt) =>
-                                this.ensureAreaPieceFetched(
-                                    job.pairKey,
-                                    job.match.gridLane,
-                                    job.match.sumLane,
-                                    nt,
-                                    myGen
-                                )
-                            )
-                        ).then(() => {
+                        void fetchBatch(tier1).then(() => {
                             if (
                                 !this.destroyed &&
                                 myGen === this.areaResolveGeneration &&
                                 !this.areaQueuedJob
                             ) {
                                 this.areaQueuedJob = job;
-                                if (!this.areaResolveInFlight) {
-                                    void this.pumpAreaResolveLoop();
-                                }
+                                if (!this.areaResolveInFlight) void this.pumpAreaResolveLoop();
                             }
                         });
                     }

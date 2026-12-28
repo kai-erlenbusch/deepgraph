@@ -1,6 +1,6 @@
 import type { ComputeRasterizer } from '../core/ComputeRasterizer.ts';
 import type { EdgeOverlay } from '../core/EdgeOverlay.ts';
-import type { AxisProjectionContext } from '../core/FilterGpuResources.ts';
+import { hasNonGeoFilterClauses, type AxisProjectionContext } from '../core/FilterGpuResources.ts';
 import type { HighlightMarkerSpec, HighlightOverlay } from '../core/HighlightOverlay.ts';
 import type { LabelFilterContext, LabelOverlay } from '../core/LabelOverlay.ts';
 import type { Renderer } from '../core/Renderer.ts';
@@ -32,6 +32,7 @@ export class RenderLoop {
     private highlightOverlay: HighlightOverlay;
     private labelOverlay?: LabelOverlay;
     private getHasActiveEgoIsolation?: () => boolean;
+    private getHasActiveSlotBitmask?: () => boolean;
     private getLabelFilterContext?: () => LabelFilterContext;
     private getActiveFilter: () => DeepgraphFilter | null;
     private isMarkerVisible: (marker: HighlightMarkerSpec) => boolean;
@@ -79,6 +80,7 @@ export class RenderLoop {
         highlightOverlay: HighlightOverlay;
         labelOverlay?: LabelOverlay;
         getHasActiveEgoIsolation?: () => boolean;
+        getHasActiveSlotBitmask?: () => boolean;
         getLabelFilterContext?: () => LabelFilterContext;
         getActiveFilter: () => DeepgraphFilter | null;
         isMarkerVisible: (marker: HighlightMarkerSpec) => boolean;
@@ -101,6 +103,7 @@ export class RenderLoop {
         this.highlightOverlay = params.highlightOverlay;
         this.labelOverlay = params.labelOverlay;
         this.getHasActiveEgoIsolation = params.getHasActiveEgoIsolation;
+        this.getHasActiveSlotBitmask = params.getHasActiveSlotBitmask;
         this.getLabelFilterContext = params.getLabelFilterContext;
         this.getActiveFilter = params.getActiveFilter;
         this.isMarkerVisible = params.isMarkerVisible;
@@ -115,6 +118,80 @@ export class RenderLoop {
 
     public markDirty(): void {
         this.overlayDirty = true;
+    }
+
+    private syncMode2AreaState(
+        session: DatasetSession,
+        cam: { position: { x: number; y: number }; left: number; right: number; bottom: number; top: number; zoom: number },
+        currentZ: number,
+        currentZoom: number,
+        activeFilter: DeepgraphFilter | null
+    ): void {
+        const store = this.tileStore;
+        const cfg = store.currentConfig;
+        const xf = cfg?.x?.field ?? '';
+        const yf = cfg?.y?.field ?? '';
+        const cf = cfg?.color?.field ?? '';
+        const isOrthoSpatial =
+            (xf === 'x_u16' && yf === 'y_u16') || (xf === 'y_u16' && yf === 'x_u16');
+        const isCategorical = Boolean(cf && store.categoricalDictionaries?.[cf]?.length);
+
+        const eligible =
+            store.computeMode === 2 &&
+            !store.isOpticalPipeline &&
+            !isCategorical &&
+            isOrthoSpatial &&
+            !store.isTransitioning &&
+            !store.queuedAxes &&
+            !store.hasPendingLanesState &&
+            !(this.getHasActiveSlotBitmask?.() ?? false) &&
+            !hasNonGeoFilterClauses(activeFilter) &&
+            Boolean(session.getMode2AreaMatch?.(cf));
+
+        if (!eligible) {
+            session.clearMode2AreaActiveResult?.();
+            this.computeRasterizer.clearAreaGridData?.();
+            return;
+        }
+
+        const camLeft = cam.position.x + cam.left / cam.zoom;
+        const camRight = cam.position.x + cam.right / cam.zoom;
+        const camBottom = cam.position.y + cam.bottom / cam.zoom;
+        const camTop = cam.position.y + cam.top / cam.zoom;
+        const invAxis = (
+            w0: number,
+            w1: number,
+            ax: { domain: [number, number]; range: [number, number] }
+        ): [number, number] => {
+            const rSpan = ax.range[1] - ax.range[0];
+            if (Math.abs(rSpan) < 1e-12) return [0, 1];
+            const dSpan = ax.domain[1] - ax.domain[0];
+            const a0 = ax.domain[0] + ((w0 - ax.range[0]) / rSpan) * dSpan;
+            const a1 = ax.domain[0] + ((w1 - ax.range[0]) / rSpan) * dSpan;
+            return [Math.min(a0, a1), Math.max(a0, a1)];
+        };
+        const [xN0, xN1] = invAxis(camLeft, camRight, cfg.x);
+        const [yN0, yN1] = invAxis(camBottom, camTop, cfg.y);
+        const swapped = xf === 'y_u16';
+        const normBounds = swapped
+            ? { minU: yN0, maxU: yN1, minV: xN0, maxV: xN1 }
+            : { minU: xN0, maxU: xN1, minV: yN0, maxV: yN1 };
+
+        const renderedKeys: string[] = [];
+        for (let i = 0; i < store.maxSlots; i++) {
+            const s = store.slots[i];
+            if (s && s.visible && s.activeRows > 0) {
+                renderedKeys.push(s.key);
+            }
+        }
+
+        session.syncMode2AreaGrids?.({
+            colorField: cf,
+            colOrigin: store.colOrigins?.[cf] ?? 0,
+            targetAreaZ: Math.max(currentZ, Math.max(0, Math.floor(currentZoom))) + 1,
+            normBounds,
+            renderedPointKeys: renderedKeys,
+        });
     }
 
     public resetViewCache(): void {
@@ -347,6 +424,7 @@ export class RenderLoop {
                 );
                 const projContexts = this.getProjectionContexts(session);
                 const activeFilter = this.getActiveFilter();
+                this.syncMode2AreaState(session, cam, currentZ, currentZoom, activeFilter);
                 const t3 = performance.now();
 
                 // Render order (`Priority 2`):
