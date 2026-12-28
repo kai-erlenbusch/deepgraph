@@ -42,6 +42,7 @@ export interface ResolvedMode2AreaData {
     cells: number;
     regions: AreaSubRegion[];
     cellsBuffer: Float32Array;
+    subtractedTileKeys: ReadonlySet<string>;
 }
 
 const MAX_COL_POOL_PER_COLUMN = 8;
@@ -50,6 +51,10 @@ const MAX_RAW_PICK_CACHE_ENTRIES = 256;
 const MAX_RAW_PICK_CACHE_BYTES = 24 * 1024 * 1024; // 24 MiB hard cap for compressed pick piece LRU
 const MAX_TILE_FAILURE_ATTEMPTS = 4;
 const BASE_RETRY_DELAY_MS = 500;
+const DEAD_TILE_RECOVERY_COOLDOWN_MS = 15_000;
+const AREA_PROGRESSIVE_WAKEUP_MS = 105;
+const AREA_PROGRESSIVE_BATCH_SIZE = 16;
+const AREA_POINT_COALESCE_MS = 260;
 const MIN_TILE_CACHE_SIZE = 32; // >= 21 pinned Z=0..2 overview tiles + working budget
 export const DEFAULT_MAX_TILE_CACHE_BYTES = 512 * 1024 * 1024; // 512 MiB default live tile GPU byte cap
 export const V02_LANE_STEP = 2199023255552; // 2 ** 41
@@ -131,6 +136,20 @@ export function planCoalescedRanges<T>(
 
 const abortErr = (msg = 'Aborted'): DOMException => new DOMException(msg, 'AbortError');
 
+/**
+ * `pmtiles` 4.5.0's `SharedPromiseCache` inserts Promises into `cache` & `pendingFetches` before
+ * the HTTP Range fetch completes and omits `.catch` cleanup on rejection, which would permanently
+ * poison leaf-directory or header lookups after a transient HTTP 500. Evict failed entries immediately.
+ */
+function evictFailedSharedCacheEntry(cache: SharedPromiseCache, key: string): void {
+    const anyCache = cache as unknown as {
+        cache?: Map<string, unknown>;
+        pendingFetches?: Map<string, unknown>;
+    };
+    anyCache.cache?.delete(key);
+    anyCache.pendingFetches?.delete(key);
+}
+
 async function locatePieceInDir(
     cache: SharedPromiseCache,
     source: Source,
@@ -149,7 +168,14 @@ async function locatePieceInDir(
     let dirLen = header.rootDirectoryLength;
     for (let depth = 0; depth <= 3; depth++) {
         if (signal?.aborted) throw abortErr();
-        const dir = await cache.getDirectory(source, dirOff, dirLen, header, signal);
+        const dirKey = `${source.getKey()}|${header.etag || ''}|${dirOff}|${dirLen}`;
+        let dir;
+        try {
+            dir = await cache.getDirectory(source, dirOff, dirLen, header, signal);
+        } catch (dirErr) {
+            evictFailedSharedCacheEntry(cache, dirKey);
+            throw dirErr;
+        }
         if (signal?.aborted) throw abortErr();
         const entry = findTile(dir, pieceId);
         if (!entry) return null;
@@ -402,6 +428,7 @@ export class PMTilesClient {
         { attempts: number; nextRetryAt: number; lastError: Error }
     >();
     private deadTiles = new Set<string>();
+    private deadTileTimestamps = new Map<string, number>();
     private retryTimers = new Set<ReturnType<typeof setTimeout>>();
     private maxCacheSize: number;
     private maxCacheBytes: number;
@@ -478,13 +505,20 @@ export class PMTilesClient {
     private tileAreaColBytes = new Map<string, Map<string, number>>();
     private workerDecodedAreaGridBytes = 0;
     private areaAbsentByPair = new Map<string, Set<string>>();
-    private areaFailedByPair = new Map<string, Set<string>>();
+    private areaBackoffByPair = new Map<
+        string,
+        Map<string, { attempts: number; nextRetryAt: number }>
+    >();
     private areaFetchInflight = new Map<string, Promise<void>>();
     private areaFetchCtrls = new Set<AbortController>();
     private areaPendingPieces = new Map<
         string,
         Map<string, { gridBuffer: ArrayBuffer; sumBuffer: ArrayBuffer }>
     >();
+    private areaWakeupTimer: ReturnType<typeof setTimeout> | null = null;
+    private areaCoalesceTimer: ReturnType<typeof setTimeout> | null = null;
+    private areaNewlySettledCount = 0;
+    private areaLastBoundsSig = '';
     private areaResolveGeneration = 0;
     private areaResolveInFlight = false;
     private areaActivePairKey = '';
@@ -632,7 +666,13 @@ export class PMTilesClient {
 
     /** Reads header and metadata from the single owned `PMTiles` instance (skipping upfront full leaf prefetch on `v0.2`). */
     public async getHeaderAndMetadata(): Promise<{ header: any; metadata: any }> {
-        const header = await this.corePmtiles.getHeader();
+        let header: any;
+        try {
+            header = await this.corePmtiles.getHeader();
+        } catch (err) {
+            evictFailedSharedCacheEntry(this.sharedCache, this.coreSource.getKey());
+            throw err;
+        }
         const metadata: any = await this.corePmtiles.getMetadata();
         const isV02Lanes =
             metadata?.version === '0.2' ||
@@ -855,15 +895,92 @@ export class PMTilesClient {
         return this.hasPendingColumnAppends;
     }
 
+    private clearDeadTiles(): void {
+        if (this.deadTiles.size > 0) {
+            this.deadTiles.clear();
+            this.deadTileTimestamps.clear();
+            this.emittedZeroTilesError = false;
+            this.cacheChanged = true;
+        }
+    }
+
+    private clearExhaustedAreaBackoff(pairKey?: string, clearAllAttempts = false): void {
+        const pruneMap = (bMap: Map<string, { attempts: number; nextRetryAt: number }>) => {
+            let changed = false;
+            if (clearAllAttempts) {
+                if (bMap.size > 0) {
+                    bMap.clear();
+                    changed = true;
+                }
+                return changed;
+            }
+            for (const [k, entry] of Array.from(bMap.entries())) {
+                if (entry.attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
+                    bMap.delete(k);
+                    changed = true;
+                }
+            }
+            return changed;
+        };
+
+        let anyChanged = false;
+        if (pairKey !== undefined) {
+            const bMap = this.areaBackoffByPair.get(pairKey);
+            if (bMap) {
+                if (pruneMap(bMap)) anyChanged = true;
+                if (bMap.size === 0) this.areaBackoffByPair.delete(pairKey);
+            }
+        } else {
+            for (const [pk, bMap] of Array.from(this.areaBackoffByPair.entries())) {
+                if (pruneMap(bMap)) anyChanged = true;
+                if (bMap.size === 0) this.areaBackoffByPair.delete(pk);
+            }
+        }
+        if (anyChanged) {
+            this.areaLastResolvedSig = '';
+            this.cacheChanged = true;
+        }
+    }
+
+    private getExhaustedAreaKeys(pairKey: string): string[] {
+        const bMap = this.areaBackoffByPair.get(pairKey);
+        if (!bMap || bMap.size === 0) return [];
+        const out: string[] = [];
+        for (const [k, entry] of bMap.entries()) {
+            if (entry.attempts >= MAX_TILE_FAILURE_ATTEMPTS) out.push(k);
+        }
+        return out;
+    }
+
+    private getAreaBackoffCounts(pairKey: string): {
+        exhaustedCount: number;
+        retryReadyCount: number;
+        waitingCount: number;
+    } {
+        const bMap = this.areaBackoffByPair.get(pairKey);
+        if (!bMap || bMap.size === 0) {
+            return { exhaustedCount: 0, retryReadyCount: 0, waitingCount: 0 };
+        }
+        let exhaustedCount = 0;
+        let retryReadyCount = 0;
+        let waitingCount = 0;
+        for (const entry of bMap.values()) {
+            if (entry.attempts >= MAX_TILE_FAILURE_ATTEMPTS) exhaustedCount++;
+            else if (entry.nextRetryAt <= 0) retryReadyCount++;
+            else waitingCount++;
+        }
+        return { exhaustedCount, retryReadyCount, waitingCount };
+    }
+
     public resetFailedColumns(cols?: ReadonlyArray<string>): void {
         if (!cols) {
             this.colBackoff.clear();
-            if (this.areaFailedByPair.size > 0) {
-                this.areaFailedByPair.clear();
-                this.areaLastResolvedSig = '';
-                this.cacheChanged = true;
-            }
+            this.clearDeadTiles();
+            this.clearExhaustedAreaBackoff(undefined, true);
             return;
+        }
+        if (cols.length > 0) {
+            this.clearDeadTiles();
         }
         const target = new Set(cols);
         for (const bKey of Array.from(this.colBackoff.keys())) {
@@ -874,9 +991,8 @@ export class PMTilesClient {
         }
         for (const col of target) {
             const m = this.getMode2AreaMatch(col);
-            if (m && this.areaFailedByPair.delete(`${m.gridLane}:${m.sumLane}`)) {
-                this.areaLastResolvedSig = '';
-                this.cacheChanged = true;
+            if (m) {
+                this.clearExhaustedAreaBackoff(`${m.gridLane}:${m.sumLane}`, true);
             }
         }
     }
@@ -921,11 +1037,22 @@ export class PMTilesClient {
     }
 
     public get hasPendingAreaWork(): boolean {
-        return (
+        if (
             this.areaResolveInFlight ||
             this.areaQueuedJob !== null ||
+            this.areaWakeupTimer !== null ||
+            this.areaCoalesceTimer !== null ||
             this.areaFetchInflight.size > 0
-        );
+        ) {
+            return true;
+        }
+        if (this.areaActivePairKey) {
+            const counts = this.getAreaBackoffCounts(this.areaActivePairKey);
+            if (counts.retryReadyCount > 0 || counts.waitingCount > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public getMode2AreaMatch(colorField: string): Mode2AreaGridMatch | null {
@@ -983,7 +1110,20 @@ export class PMTilesClient {
         }
     }
 
+    private clearAreaTimers(): void {
+        if (this.areaWakeupTimer !== null) {
+            clearTimeout(this.areaWakeupTimer);
+            this.areaWakeupTimer = null;
+        }
+        if (this.areaCoalesceTimer !== null) {
+            clearTimeout(this.areaCoalesceTimer);
+            this.areaCoalesceTimer = null;
+        }
+        this.areaNewlySettledCount = 0;
+    }
+
     private abortAreaPieceFetches(): void {
+        this.clearAreaTimers();
         for (const ctrl of this.areaFetchCtrls) ctrl.abort();
         this.areaFetchCtrls.clear();
         this.areaFetchInflight.clear();
@@ -995,6 +1135,7 @@ export class PMTilesClient {
         this.areaLatestSpec = null;
         this.areaQueuedJob = null;
         this.areaLastResolvedSig = '';
+        this.areaLastBoundsSig = '';
         this.abortAreaPieceFetches();
         this.areaPendingPieces.clear();
         if (this.areaResolvedData !== null) {
@@ -1009,7 +1150,7 @@ export class PMTilesClient {
         this.tileAreaColBytes.clear();
         this.workerDecodedAreaGridBytes = 0;
         this.areaAbsentByPair.clear();
-        this.areaFailedByPair.clear();
+        this.areaBackoffByPair.clear();
         this.areaPendingPieces.clear();
         if (notifyWorker && this.allWorkers.length > 0) {
             this.allWorkers[0].postMessage({
@@ -1018,6 +1159,95 @@ export class PMTilesClient {
                 clearAreaRows: true,
             });
         }
+    }
+
+    private flushAreaResolveNow(): void {
+        this.clearAreaTimers();
+        if (this.destroyed || !this.areaLatestSpec) return;
+        if (this.areaLatestSpec.pairKey !== this.areaActivePairKey) return;
+        this.areaQueuedJob = this.areaLatestSpec;
+        if (!this.areaResolveInFlight) {
+            void this.pumpAreaResolveLoop();
+        }
+    }
+
+    private scheduleAreaPieceWakeup(pairKey: string, gen: number): void {
+        if (this.destroyed || gen !== this.areaResolveGeneration || pairKey !== this.areaActivePairKey) {
+            return;
+        }
+        this.areaNewlySettledCount++;
+        if (
+            this.areaFetchInflight.size === 0 ||
+            this.areaNewlySettledCount >= AREA_PROGRESSIVE_BATCH_SIZE
+        ) {
+            this.flushAreaResolveNow();
+            return;
+        }
+        if (this.areaWakeupTimer === null) {
+            this.areaWakeupTimer = setTimeout(() => {
+                this.areaWakeupTimer = null;
+                if (
+                    !this.destroyed &&
+                    gen === this.areaResolveGeneration &&
+                    pairKey === this.areaActivePairKey
+                ) {
+                    this.flushAreaResolveNow();
+                }
+            }, AREA_PROGRESSIVE_WAKEUP_MS);
+        }
+    }
+
+    private recordAreaPieceFailure(
+        pairKey: string,
+        tileKey: string,
+        gridLane: number,
+        sumLane: number,
+        rawErr: unknown,
+        gen: number
+    ): boolean {
+        if (this.destroyed || gen !== this.areaResolveGeneration) return false;
+        let bMap = this.areaBackoffByPair.get(pairKey);
+        if (!bMap) {
+            bMap = new Map();
+            this.areaBackoffByPair.set(pairKey, bMap);
+        }
+        const prev = bMap.get(tileKey);
+        const attempts = (prev?.attempts ?? 0) + 1;
+        if (attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
+            bMap.set(tileKey, { attempts, nextRetryAt: Infinity });
+            console.warn(
+                `[ArrowTiles] v0.2 area piece ${tileKey} (lanes ${gridLane}/${sumLane}) failed ${attempts} times; falling back to coarse parent:`,
+                rawErr
+            );
+            this.areaLastResolvedSig = '';
+            return true;
+        }
+
+        const delayMs = Math.min(16_000, BASE_RETRY_DELAY_MS * Math.pow(2, attempts - 1));
+        const entry = { attempts, nextRetryAt: performance.now() + delayMs };
+        bMap.set(tileKey, entry);
+        console.warn(
+            `[ArrowTiles] Transient failure on v0.2 area piece ${tileKey} (lanes ${gridLane}/${sumLane}, attempt ${attempts}/${MAX_TILE_FAILURE_ATTEMPTS}, retry in ${delayMs}ms):`,
+            rawErr
+        );
+        const timer = setTimeout(() => {
+            this.retryTimers.delete(timer);
+            if (
+                !this.destroyed &&
+                this.areaBackoffByPair.get(pairKey)?.get(tileKey) === entry &&
+                entry.attempts < MAX_TILE_FAILURE_ATTEMPTS &&
+                entry.nextRetryAt !== Infinity
+            ) {
+                entry.nextRetryAt = 0;
+                this.areaLastResolvedSig = '';
+                this.cacheChanged = true;
+                if (this.areaActivePairKey === pairKey && this.areaLatestSpec) {
+                    this.flushAreaResolveNow();
+                }
+            }
+        }, delayMs);
+        this.retryTimers.add(timer);
+        return false;
     }
 
     public syncMode2AreaGrids(spec: Mode2AreaSyncSpec | null): void {
@@ -1040,6 +1270,11 @@ export class PMTilesClient {
             return;
         }
 
+        const perGridEst = Math.max(12_288, match.cells * match.cells * 12);
+        const maxScreenTiles = Math.min(
+            160,
+            Math.max(8, Math.floor((8 * 1024 * 1024) / perGridEst))
+        );
         let candZ = Math.max(
             0,
             Math.min(this.archiveMaxZoom - 1, Math.trunc(spec.targetAreaZ))
@@ -1055,7 +1290,7 @@ export class PMTilesClient {
             ty0 = Math.max(0, Math.floor(minV * nSide));
             ty1 = Math.min(nSide - 1, Math.floor(Math.min(0.999999999999, maxV) * nSide));
             const est = Math.max(1, tx1 - tx0 + 1) * Math.max(1, ty1 - ty0 + 1);
-            if (candZ <= 0 || est <= 160) break;
+            if (candZ <= 0 || est <= maxScreenTiles) break;
             candZ--;
         }
         const invSide = 1.0 / 2 ** candZ;
@@ -1074,24 +1309,23 @@ export class PMTilesClient {
             this.areaLatestSpec = null;
             this.areaQueuedJob = null;
             this.areaLastResolvedSig = '';
+            this.areaLastBoundsSig = '';
             this.abortAreaPieceFetches();
             this.areaPendingPieces.clear();
+            this.clearExhaustedAreaBackoff(pairKey, false);
             if (this.areaResolvedData !== null && this.areaResolvedData.column !== match.column) {
                 this.areaResolvedData = null;
                 this.onAreaDataUpdated?.(null);
             }
         }
         const absentCount = this.areaAbsentByPair.get(pairKey)?.size ?? 0;
-        const failedCount = this.areaFailedByPair.get(pairKey)?.size ?? 0;
+        const { exhaustedCount, retryReadyCount } = this.getAreaBackoffCounts(pairKey);
         const pendingCount = this.areaPendingPieces.get(pairKey)?.size ?? 0;
-        const baseSig = `${pairKey}:${match.column}:${spec.colOrigin}|${candZ}:${tx0},${tx1},${ty0},${ty1}|${renderedSorted.join(',')}|${this.knownEmptyTiles.size}`;
-        const fullSig = `${baseSig}|${absentCount}|${failedCount}|${pendingCount}`;
+        const boundsSig = `${pairKey}:${match.column}:${spec.colOrigin}|${candZ}:${tx0},${tx1},${ty0},${ty1}`;
+        const baseSig = `${boundsSig}|${renderedSorted.join(',')}|${this.knownEmptyTiles.size}`;
+        const fullSig = `${baseSig}|${absentCount}|${exhaustedCount}|${pendingCount}|${retryReadyCount}`;
 
-        if (
-            fullSig === this.areaLastResolvedSig &&
-            pendingCount === 0 &&
-            this.areaFetchInflight.size === 0
-        ) {
+        if (fullSig === this.areaLastResolvedSig && pendingCount === 0 && retryReadyCount === 0) {
             return;
         }
 
@@ -1105,9 +1339,42 @@ export class PMTilesClient {
             baseSig,
         };
         this.areaLatestSpec = nextJob;
-        this.areaQueuedJob = nextJob;
-        if (!this.areaResolveInFlight) {
-            void this.pumpAreaResolveLoop();
+
+        const boundsChanged = boundsSig !== this.areaLastBoundsSig;
+        this.areaLastBoundsSig = boundsSig;
+
+        let droppedSubtractedTile = false;
+        const prevSubtracted = this.areaResolvedData?.subtractedTileKeys;
+        if (prevSubtracted && prevSubtracted.size > 0) {
+            const nextSet = new Set(renderedSorted);
+            for (const k of prevSubtracted) {
+                if (!nextSet.has(k)) {
+                    droppedSubtractedTile = true;
+                    break;
+                }
+            }
+        }
+
+        const allDownloadsIdle =
+            this.loadingTiles.size === 0 &&
+            this.areaFetchInflight.size === 0 &&
+            !this.hasPendingColumnAppends;
+
+        if (
+            boundsChanged ||
+            this.areaResolvedData === null ||
+            droppedSubtractedTile ||
+            retryReadyCount > 0 ||
+            allDownloadsIdle
+        ) {
+            this.flushAreaResolveNow();
+        } else if (this.areaCoalesceTimer === null) {
+            this.areaCoalesceTimer = setTimeout(() => {
+                this.areaCoalesceTimer = null;
+                if (!this.destroyed && this.areaLatestSpec?.pairKey === this.areaActivePairKey) {
+                    this.flushAreaResolveNow();
+                }
+            }, AREA_POINT_COALESCE_MS);
         }
     }
 
@@ -1120,8 +1387,14 @@ export class PMTilesClient {
     ): Promise<void> {
         if (
             this.areaAbsentByPair.get(pairKey)?.has(coord.key) ||
-            this.areaFailedByPair.get(pairKey)?.has(coord.key) ||
             this.areaPendingPieces.get(pairKey)?.has(coord.key)
+        ) {
+            return Promise.resolve();
+        }
+        const bo = this.areaBackoffByPair.get(pairKey)?.get(coord.key);
+        if (
+            bo &&
+            (bo.attempts >= MAX_TILE_FAILURE_ATTEMPTS || performance.now() < bo.nextRetryAt)
         ) {
             return Promise.resolve();
         }
@@ -1130,10 +1403,20 @@ export class PMTilesClient {
         const existing = this.areaFetchInflight.get(fetchKey);
         if (existing) return existing;
 
+        if (bo) {
+            // Mark in-flight so concurrent calls don't re-trigger retryReadyCount === 0 check
+            bo.nextRetryAt = performance.now() + 60_000;
+        }
+
         const ctrl = new AbortController();
         this.areaFetchCtrls.add(ctrl);
         const tileId = zxyToTileId(coord.z, coord.tx, coord.ty);
-        const prio = coord.z <= 2 ? 350 : Math.max(10, 180 - coord.z * 10);
+        // Outrank leaf point tiles (`budget <= maxCacheSize - 10`) and fetch shallower Z first!
+        const areaBasePrio = Math.max(260, this.maxCacheSize + 20);
+        const prio =
+            coord.z <= 2
+                ? areaBasePrio + 190
+                : Math.max(areaBasePrio, areaBasePrio + 120 - coord.z * 12);
 
         const markSet = (map: Map<string, Set<string>>) => {
             let set = map.get(pairKey);
@@ -1144,6 +1427,7 @@ export class PMTilesClient {
             set.add(coord.key);
         };
 
+        let settledMeaningfully = false;
         const p = Promise.all([
             this.fetchSingleV02Piece(
                 coord.z,
@@ -1171,14 +1455,22 @@ export class PMTilesClient {
                     return;
                 }
                 if (!gridBuf && !sumBuf) {
+                    this.areaBackoffByPair.get(pairKey)?.delete(coord.key);
                     markSet(this.areaAbsentByPair);
+                    settledMeaningfully = true;
                     return;
                 }
                 if (!gridBuf || !sumBuf) {
-                    console.warn(
-                        `[ArrowTiles] Skipping incomplete v0.2 area piece pair ${coord.key} (lanes ${gridLane}/${sumLane})`
+                    settledMeaningfully = this.recordAreaPieceFailure(
+                        pairKey,
+                        coord.key,
+                        gridLane,
+                        sumLane,
+                        new Error(
+                            `Incomplete v0.2 area piece pair ${coord.key} (lanes ${gridLane}/${sumLane})`
+                        ),
+                        gen
                     );
-                    markSet(this.areaFailedByPair);
                     return;
                 }
                 let pMap = this.areaPendingPieces.get(pairKey);
@@ -1190,6 +1482,7 @@ export class PMTilesClient {
                     gridBuffer: gridBuf.slice(0),
                     sumBuffer: sumBuf.slice(0),
                 });
+                settledMeaningfully = true;
             })
             .catch((err: any) => {
                 if (
@@ -1200,16 +1493,22 @@ export class PMTilesClient {
                 ) {
                     return;
                 }
-                console.warn(
-                    `[ArrowTiles] Skipping failed v0.2 area piece ${coord.key} (lanes ${gridLane}/${sumLane}):`,
-                    err
+                settledMeaningfully = this.recordAreaPieceFailure(
+                    pairKey,
+                    coord.key,
+                    gridLane,
+                    sumLane,
+                    err,
+                    gen
                 );
-                markSet(this.areaFailedByPair);
             })
             .finally(() => {
                 this.areaFetchCtrls.delete(ctrl);
                 if (this.areaFetchInflight.get(fetchKey) === p) {
                     this.areaFetchInflight.delete(fetchKey);
+                }
+                if (settledMeaningfully) {
+                    this.scheduleAreaPieceWakeup(pairKey, gen);
                 }
             });
 
@@ -1247,7 +1546,7 @@ export class PMTilesClient {
                 }
 
                 const absentArr = Array.from(this.areaAbsentByPair.get(job.pairKey) ?? []);
-                const failedArr = Array.from(this.areaFailedByPair.get(job.pairKey) ?? []);
+                const failedArr = this.getExhaustedAreaKeys(job.pairKey);
                 let res: any;
                 try {
                     res = await this.sendRpc(
@@ -1273,16 +1572,27 @@ export class PMTilesClient {
                 } catch (err: any) {
                     if (this.destroyed || myGen !== this.areaResolveGeneration) break;
                     console.warn('[ArrowTiles] Area grid worker resolution failed:', err);
-                    if (newPieces.length > 0) {
-                        let fSet = this.areaFailedByPair.get(job.pairKey);
-                        if (!fSet) {
-                            fSet = new Set();
-                            this.areaFailedByPair.set(job.pairKey, fSet);
+                    let anyExhausted = false;
+                    for (const np of newPieces) {
+                        if (
+                            this.recordAreaPieceFailure(
+                                job.pairKey,
+                                np.key,
+                                job.match.gridLane,
+                                job.match.sumLane,
+                                err,
+                                myGen
+                            )
+                        ) {
+                            anyExhausted = true;
                         }
-                        for (const np of newPieces) fSet.add(np.key);
-                        if (!this.areaQueuedJob && this.areaActivePairKey === job.pairKey) {
-                            this.areaQueuedJob = this.areaLatestSpec ?? job;
-                        }
+                    }
+                    if (
+                        anyExhausted &&
+                        !this.areaQueuedJob &&
+                        this.areaActivePairKey === job.pairKey
+                    ) {
+                        this.areaQueuedJob = this.areaLatestSpec ?? job;
                     }
                     continue;
                 }
@@ -1297,34 +1607,61 @@ export class PMTilesClient {
                 if (typeof res.decodedGridBytes === 'number') {
                     this.workerDecodedAreaGridBytes = res.decodedGridBytes;
                 }
+                if (Array.isArray(res.acceptedPieceKeys) && res.acceptedPieceKeys.length > 0) {
+                    const bMap = this.areaBackoffByPair.get(job.pairKey);
+                    if (bMap) {
+                        for (const k of res.acceptedPieceKeys) bMap.delete(k);
+                        if (bMap.size === 0) this.areaBackoffByPair.delete(job.pairKey);
+                    }
+                }
+                let anyCorruptExhausted = false;
+                if (Array.isArray(res.corruptPieces) && res.corruptPieces.length > 0) {
+                    for (const cp of res.corruptPieces) {
+                        if (
+                            cp &&
+                            typeof cp.key === 'string' &&
+                            this.recordAreaPieceFailure(
+                                job.pairKey,
+                                cp.key,
+                                job.match.gridLane,
+                                job.match.sumLane,
+                                new Error(String(cp.error ?? 'Corrupt area piece')),
+                                myGen
+                            )
+                        ) {
+                            anyCorruptExhausted = true;
+                        }
+                    }
+                }
 
                 const postAbsent = this.areaAbsentByPair.get(job.pairKey)?.size ?? 0;
-                const postFailed = this.areaFailedByPair.get(job.pairKey)?.size ?? 0;
+                const postCounts = this.getAreaBackoffCounts(job.pairKey);
                 const postPending = this.areaPendingPieces.get(job.pairKey)?.size ?? 0;
-                this.areaLastResolvedSig = `${job.baseSig}|${postAbsent}|${postFailed}|${postPending}`;
+                this.areaLastResolvedSig = `${job.baseSig}|${postAbsent}|${postCounts.exhaustedCount}|${postPending}|${postCounts.retryReadyCount}`;
 
-                // Only publish resolved regions if no newer viewport/rendered-tile spec superseded `job`
-                if (!this.areaQueuedJob) {
-                    const cellsBuf =
-                        res.cellsBuffer instanceof ArrayBuffer
-                            ? new Float32Array(res.cellsBuffer)
-                            : new Float32Array(0);
-                    this.areaResolvedData = {
-                        column: job.match.column,
-                        cells: job.match.cells,
-                        regions: Array.isArray(res.regions) ? res.regions : [],
-                        cellsBuffer: cellsBuf,
-                    };
-                    this.onAreaDataUpdated?.(this.areaResolvedData);
-                }
+                // Always publish resolved regions for the active pair (including during continuous wheel zoom!)
+                const cellsBuf =
+                    res.cellsBuffer instanceof ArrayBuffer
+                        ? new Float32Array(res.cellsBuffer)
+                        : new Float32Array(0);
+                this.areaResolvedData = {
+                    column: job.match.column,
+                    cells: job.match.cells,
+                    regions: Array.isArray(res.regions) ? res.regions : [],
+                    cellsBuffer: cellsBuf,
+                    subtractedTileKeys: new Set(job.renderedSorted),
+                };
+                this.onAreaDataUpdated?.(this.areaResolvedData);
 
                 const neededTiles: AreaTileCoord[] = Array.isArray(res.neededTiles)
                     ? res.neededTiles
                     : [];
                 if (neededTiles.length > 0) {
-                    const fetchBatch = (list: AreaTileCoord[]) =>
-                        Promise.all(
-                            list.map((nt) =>
+                    const tier0 = neededTiles.filter((t) => t.z <= 2);
+                    const tier1 = neededTiles.filter((t) => t.z > 2);
+                    if (tier0.length > 0) {
+                        await Promise.all(
+                            tier0.map((nt) =>
                                 this.ensureAreaPieceFetched(
                                     job.pairKey,
                                     job.match.gridLane,
@@ -1334,10 +1671,6 @@ export class PMTilesClient {
                                 )
                             )
                         );
-                    const tier0 = neededTiles.filter((t) => t.z <= 2);
-                    const tier1 = neededTiles.filter((t) => t.z > 2);
-                    if (tier0.length > 0) {
-                        await fetchBatch(tier0);
                         if (
                             !this.destroyed &&
                             myGen === this.areaResolveGeneration &&
@@ -1353,18 +1686,27 @@ export class PMTilesClient {
                         myGen === this.areaResolveGeneration &&
                         this.areaActivePairKey === job.pairKey
                     ) {
-                        void fetchBatch(tier1).then(() => {
-                            if (
-                                !this.destroyed &&
-                                myGen === this.areaResolveGeneration &&
-                                this.areaActivePairKey === job.pairKey &&
-                                !this.areaQueuedJob
-                            ) {
-                                this.areaQueuedJob = this.areaLatestSpec ?? job;
-                                if (!this.areaResolveInFlight) void this.pumpAreaResolveLoop();
-                            }
-                        });
+                        // Fire tier1 fetches without a Promise.all barrier; `ensureAreaPieceFetched`
+                        // wakes `pumpAreaResolveLoop` progressively in coalesced batches!
+                        for (const nt of tier1) {
+                            void this.ensureAreaPieceFetched(
+                                job.pairKey,
+                                job.match.gridLane,
+                                job.match.sumLane,
+                                nt,
+                                myGen
+                            );
+                        }
                     }
+                }
+                if (
+                    anyCorruptExhausted &&
+                    !this.destroyed &&
+                    myGen === this.areaResolveGeneration &&
+                    this.areaActivePairKey === job.pairKey &&
+                    !this.areaQueuedJob
+                ) {
+                    this.areaQueuedJob = this.areaLatestSpec ?? job;
                 }
             }
         } finally {
@@ -2306,7 +2648,18 @@ export class PMTilesClient {
             this.recycleAbortedTask(payload);
             return;
         }
-        const worker = this.idleWorkers.shift();
+        let worker: Worker | undefined;
+        if (this.idleWorkers.length > 0) {
+            // Keep Worker 0 available for `resolve_area_grids` RPCs when non-0 idle workers exist
+            const nonZeroIdx =
+                this.allWorkers.length > 1
+                    ? this.idleWorkers.findIndex((w) => w !== this.allWorkers[0])
+                    : -1;
+            worker =
+                nonZeroIdx >= 0
+                    ? this.idleWorkers.splice(nonZeroIdx, 1)[0]
+                    : this.idleWorkers.shift();
+        }
         if (worker) {
             if (payload.reqId) {
                 const req = this.resolvers.get(payload.reqId);
@@ -2339,7 +2692,11 @@ export class PMTilesClient {
             worker.postMessage(task.payload, task.transfer);
             return;
         }
-        this.idleWorkers.push(worker);
+        if (worker === this.allWorkers[0] && this.allWorkers.length > 1) {
+            this.idleWorkers.push(worker);
+        } else {
+            this.idleWorkers.unshift(worker);
+        }
     }
 
     private dropTile(key: string): void {
@@ -2378,6 +2735,9 @@ export class PMTilesClient {
         }
         const resetAll = resetExhausted === true;
         const resetSet = typeof resetExhausted === 'object' ? resetExhausted : null;
+        if (resetAll || (resetSet && resetSet.size > 0)) {
+            this.clearDeadTiles();
+        }
         for (const bKey of Array.from(this.colBackoff.keys())) {
             const sep = bKey.indexOf('\0');
             const col = sep >= 0 ? bKey.slice(sep + 1) : '';
@@ -2388,6 +2748,11 @@ export class PMTilesClient {
                 (this.colBackoff.get(bKey)?.attempts ?? 0) >= MAX_TILE_FAILURE_ATTEMPTS
             ) {
                 this.colBackoff.delete(bKey);
+            }
+        }
+        for (const [col, match] of Object.entries(this.mode2AreaMatches)) {
+            if (!nextSet.has(col) || resetAll || resetSet?.has(col)) {
+                this.clearExhaustedAreaBackoff(`${match.gridLane}:${match.sumLane}`, false);
             }
         }
     }
@@ -2957,6 +3322,7 @@ export class PMTilesClient {
         this.backoff.clear();
         this.colBackoff.clear();
         this.deadTiles.clear();
+        this.deadTileTimestamps.clear();
         this.tileIndexWorker.clear();
     }
 
@@ -3242,7 +3608,15 @@ export class PMTilesClient {
         const now = performance.now();
         for (let i = 0; i < selectedTiles.length; i++) {
             const { cz, x, y, key } = selectedTiles[i];
-            if (this.deadTiles.has(key)) continue;
+            if (this.deadTiles.has(key)) {
+                const deadAt = this.deadTileTimestamps.get(key) ?? now;
+                if (now - deadAt < DEAD_TILE_RECOVERY_COOLDOWN_MS) {
+                    continue;
+                }
+                this.deadTiles.delete(key);
+                this.deadTileTimestamps.delete(key);
+                this.emittedZeroTilesError = false;
+            }
 
             this.currentlyVisibleIds.add(key);
             this.lastSeenTimestamp.set(key, now);
@@ -3304,6 +3678,7 @@ export class PMTilesClient {
         let evicted = 0;
         let totalTiles = this.activeTiles.size + this.loadingTiles.size;
         const hasByteCap = Number.isFinite(this.maxCacheBytes) && Boolean(this.getTileGpuBytes);
+        const subtracted = this.areaResolvedData?.subtractedTileKeys;
         while (
             totalTiles > this.maxCacheSize ||
             (hasByteCap && this.getTileGpuBytes!() > this.maxCacheBytes)
@@ -3314,6 +3689,7 @@ export class PMTilesClient {
             for (const key of this.activeTiles.keys()) {
                 if (
                     !this.currentlyVisibleIds.has(key) &&
+                    !subtracted?.has(key) &&
                     !key.startsWith('0/') &&
                     !key.startsWith('1/') &&
                     !key.startsWith('2/')
@@ -3758,6 +4134,7 @@ export class PMTilesClient {
             if (attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
                 this.backoff.delete(key);
                 this.deadTiles.add(key);
+                this.deadTileTimestamps.set(key, performance.now());
                 console.warn(
                     `[ArrowTiles] Tile ${key} failed ${attempts} times; added to negative cache:`,
                     e
@@ -3842,7 +4219,12 @@ async function execPieceTier(
         let header: any;
         let located: ({ offset: number; length: number } | null)[];
         try {
-            header = await cache.getHeader(src);
+            try {
+                header = await cache.getHeader(src);
+            } catch (hdrErr) {
+                evictFailedSharedCacheEntry(cache, src.getKey());
+                throw hdrErr;
+            }
             located = await Promise.all(
                 live.map((it) =>
                     it.signal.aborted

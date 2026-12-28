@@ -9,6 +9,7 @@ import { V02_LANE_STEP } from '../src/PMTilesClient.ts';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const FIXTURES_DIR = path.resolve(__dirname, 'fixtures');
+const LOCAL_ASSETS_DIR = path.resolve(REPO_ROOT, 'logs', 'assets');
 const SIBLING_ASSETS_DIR = path.resolve(
   REPO_ROOT,
   '..',
@@ -1012,11 +1013,14 @@ test.describe('Step 1 — .arrowtiles v0.2 Lanes, Unknown-Lane Skipping, Two-Tie
       'v02_test_files',
       'lmsys_sample.arrowtiles'
     );
-    const gaiaSamplePath = path.join(
-      SIBLING_ASSETS_DIR,
+    const localSampleCandidate = path.join(
+      LOCAL_ASSETS_DIR,
       'v02_test_files',
-      'gaia_sample.arrowtiles'
+      'p_gaia_sample.arrowtiles'
     );
+    const gaiaSamplePath = fs.existsSync(localSampleCandidate)
+      ? localSampleCandidate
+      : path.join(SIBLING_ASSETS_DIR, 'v02_test_files', 'gaia_sample.arrowtiles');
     const gaia30mPath = path.join(
       SIBLING_ASSETS_DIR,
       'v02_test_files',
@@ -3384,11 +3388,14 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
   test('Real Gaia v0.2 Mode 2 Effective Temperature (nullable teff_gspphot sum.n, e > 5 deep subtraction, 2,097,152u wSum ceiling & all 4 Gaia lenses regression check)', async ({
     page,
   }) => {
-    const gaiaSamplePath = path.join(
-      SIBLING_ASSETS_DIR,
+    const localSampleCandidate = path.join(
+      LOCAL_ASSETS_DIR,
       'v02_test_files',
-      'gaia_sample.arrowtiles'
+      'p_gaia_sample.arrowtiles'
     );
+    const gaiaSamplePath = fs.existsSync(localSampleCandidate)
+      ? localSampleCandidate
+      : path.join(SIBLING_ASSETS_DIR, 'v02_test_files', 'gaia_sample.arrowtiles');
     const gaia30mPath = path.join(
       SIBLING_ASSETS_DIR,
       'v02_test_files',
@@ -3608,6 +3615,731 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
         expect(dense30mRes.activeRegions).toBeGreaterThan(0);
         expect(dense30mRes.maxAreaZ).toBeGreaterThanOrEqual(3); // e = maxAreaZ + 5 - 0 >= 8 > 5!
       }
+
+      const finalGpu = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        return getGpuStats();
+      });
+      expect(finalGpu.liveDevices).toBe(0);
+      expect(finalGpu.liveBuffers).toBe(0);
+      expect(finalGpu.liveTextures).toBe(0);
+      expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('Step 2A.1 Hardening Proof — 0.4s HTTP-500 leaf-dir & area outage recovery, <= 20 recounts + progressive Baade at 20 Mbit/s, 0 double-counted arrival frames & LMC Mode 2 teff/RV accuracy', async ({
+    page,
+  }) => {
+    const views135mPath = path.join(
+      LOCAL_ASSETS_DIR,
+      'v02_test_files',
+      'gaia_135m_views.arrowtiles'
+    );
+    const lmcPath = path.join(LOCAL_ASSETS_DIR, 'v02_test_files', 'p_lmc.arrowtiles');
+    test.skip(
+      !fs.existsSync(views135mPath) || !fs.existsSync(lmcPath),
+      'Local gitignored logs/assets/v02_test_files/{gaia_135m_views,p_lmc}.arrowtiles not present'
+    );
+    test.setTimeout(180_000);
+
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    try {
+      const urlViews = rangeSrv.registerFile('gaia_135m_s2a1.arrowtiles', views135mPath);
+      const urlLmc = rangeSrv.registerFile('p_lmc_s2a1.arrowtiles', lmcPath);
+
+      const pageErrors: string[] = [];
+      const consoleErrors: string[] = [];
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      let allowExpectedHttp500Log = false;
+      page.on('console', (m) => {
+        if (
+          m.type() === 'error' &&
+          !m.text().includes('favicon.ico') &&
+          !(allowExpectedHttp500Log && m.text().includes('status of 500'))
+        ) {
+          consoleErrors.push(m.text());
+        }
+      });
+
+      await page.route('**/__v02_step2a1_proof.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#111"><div id="stage" style="width:960px;height:540px"></div></body></html>`,
+        });
+      });
+      await page.goto('/__v02_step2a1_proof.html', { waitUntil: 'domcontentloaded' });
+
+      await page.evaluate(async (pref) => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: pref });
+        if (!adapter) throw new Error('WebGPU adapter unavailable');
+      }, expectedPowerPref);
+
+      // Helper in browser: Hammer RA/Dec -> normalized [0, 1]^2 -> plot data coordinates
+      await page.evaluate(() => {
+        (window as any).__hammerToData = (plot: any, raDeg: number, decDeg: number) => {
+          const rad = Math.PI / 180;
+          const ra = raDeg * rad;
+          const d = decDeg * rad;
+          const ag = 192.85948 * rad;
+          const dg = 27.12825 * rad;
+          const ln = 122.93192 * rad;
+          const sinB = Math.max(
+            -1,
+            Math.min(1, Math.sin(dg) * Math.sin(d) + Math.cos(dg) * Math.cos(d) * Math.cos(ra - ag))
+          );
+          const b = Math.asin(sinB);
+          const l =
+            ((ln -
+              Math.atan2(
+                Math.cos(d) * Math.sin(ra - ag),
+                Math.cos(dg) * Math.sin(d) - Math.sin(dg) * Math.cos(d) * Math.cos(ra - ag)
+              ) +
+              5 * Math.PI) %
+              (2 * Math.PI)) -
+            Math.PI;
+          const q = Math.sqrt(Math.max(1e-12, 1 + Math.cos(b) * Math.cos(l / 2)));
+          const s2 = Math.SQRT2;
+          const s8 = Math.sqrt(8);
+          const nx = ((-2 * s2 * Math.cos(b) * Math.sin(l / 2)) / q + s8) / (2 * s8);
+          const ny = (s2 - (s2 * Math.sin(b)) / q) / (2 * s2);
+          const db = plot.getMetadata()!.dataBounds!;
+          return {
+            nx,
+            ny,
+            x: db.min_x + nx * (db.max_x - db.min_x),
+            y: db.max_y - ny * (db.max_y - db.min_y),
+          };
+        };
+      });
+
+      // =========================================================================
+      // Proof 1: 0.4s HTTP-500 outage (hitting leaf directories + area pieces)
+      //          recovers to the EXACT same fine area regions & pixels as 0-error!
+      // =========================================================================
+      const baselineRun = await page.evaluate(
+        async ({ u, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const { resolveDemoPreset, buildScienceLensPatch } = await import(
+            '/apps/gaia/gaiaPreset.ts'
+          );
+          const teffLens = buildScienceLensPatch(
+            'Effective Temperature (GSP-Phot Teff)',
+            'phot_g_mean_mag',
+            'Mean Field (Per-Pixel Mean)'
+          );
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: `${u}?clean=1`,
+            powerPreference: pref,
+            preset: resolveDemoPreset,
+            detailOffset: 1,
+          });
+          plot.setViewOptions(teffLens.patch);
+          const lmc = (window as any).__hammerToData(plot, 80.0, -69.0);
+          plot.setViewport({ x: lmc.x, y: lmc.y, zoom: 36.0 });
+
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const cr = (plot as any).computeRasterizer;
+          const store = diag.tileStore;
+          const rl = (plot as any).renderLoop;
+          const dl = performance.now() + 25_000;
+          while (
+            performance.now() < dl &&
+            (store.getActivePointsCount() === 0 ||
+              rl.hasPendingUpdates ||
+              tm.cacheChanged ||
+              tm.loadingTiles.size > 0 ||
+              tm.hasPendingColumnAppends ||
+              tm.hasPendingAreaWork ||
+              store.hasPendingLanesState ||
+              cr.areaCellsBuffer === null)
+          ) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const regions = ((cr.activeAreaData?.regions ?? []) as any[])
+            .map((r) => `${r.key}:${r.qx0},${r.qx1},${r.qy0},${r.qy1}`)
+            .sort();
+          const pts = store.getActivePointsCount();
+          (window as any).__pClean = plot;
+          return { regions, pts };
+        },
+        { u: urlViews, pref: expectedPowerPref }
+      );
+      const pngCleanB64 = (await page.locator('#stage canvas').screenshot()).toString('base64');
+      await page.evaluate(() => {
+        (window as any).__pClean.destroy();
+        (window as any).__pClean = null;
+      });
+      expect(baselineRun.regions.length).toBeGreaterThan(25);
+
+      // Now run with a 0.4s (400 ms) complete HTTP-500 server outage right as we jump to LMC!
+      allowExpectedHttp500Log = true;
+      let outageUntilMs = 0;
+      let injected500s = 0;
+      rangeSrv.setFaultInjector(() => {
+        if (performance.now() < outageUntilMs) {
+          injected500s++;
+          return { status: 500 };
+        }
+        return null;
+      });
+
+      await page.evaluate(
+        async ({ u, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const { resolveDemoPreset, buildScienceLensPatch } = await import(
+            '/apps/gaia/gaiaPreset.ts'
+          );
+          const teffLens = buildScienceLensPatch(
+            'Effective Temperature (GSP-Phot Teff)',
+            'phot_g_mean_mag',
+            'Mean Field (Per-Pixel Mean)'
+          );
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: `${u}?outage400ms=1`,
+            powerPreference: pref,
+            preset: resolveDemoPreset,
+            detailOffset: 1,
+          });
+          plot.setViewOptions(teffLens.patch);
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          const dl = performance.now() + 15_000;
+          while (
+            performance.now() < dl &&
+            (store.getActivePointsCount() === 0 ||
+              tm.loadingTiles.size > 0 ||
+              tm.hasPendingColumnAppends ||
+              tm.hasPendingAreaWork)
+          ) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          (window as any).__pOutage = plot;
+        },
+        { u: urlViews, pref: expectedPowerPref }
+      );
+
+      // Trigger 0.4s (400 ms) server outage immediately before jumping to LMC (hitting leaf dirs + area pieces):
+      outageUntilMs = performance.now() + 400;
+      const outageRun = await page.evaluate(async () => {
+        const plot = (window as any).__pOutage;
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const tm = diag.getTileManager();
+        const cr = (plot as any).computeRasterizer;
+        const store = diag.tileStore;
+        const lmc = (window as any).__hammerToData(plot, 80.0, -69.0);
+        plot.setViewport({ x: lmc.x, y: lmc.y, zoom: 36.0 });
+
+        const rl = (plot as any).renderLoop;
+        const dl = performance.now() + 25_000;
+        while (
+          performance.now() < dl &&
+          (rl.hasPendingUpdates ||
+            tm.cacheChanged ||
+            tm.loadingTiles.size > 0 ||
+            tm.hasPendingColumnAppends ||
+            tm.hasPendingAreaWork ||
+            store.hasPendingLanesState ||
+            cr.areaCellsBuffer === null)
+        ) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const regions = ((cr.activeAreaData?.regions ?? []) as any[])
+          .map((r) => `${r.key}:${r.qx0},${r.qx1},${r.qy0},${r.qy1}`)
+          .sort();
+        const pts = store.getActivePointsCount();
+        return { regions, pts };
+      });
+      const pngOutageB64 = (await page.locator('#stage canvas').screenshot()).toString('base64');
+      rangeSrv.setFaultInjector(null);
+      allowExpectedHttp500Log = false;
+      await page.evaluate(() => {
+        (window as any).__pOutage.destroy();
+        (window as any).__pOutage = null;
+      });
+
+      const outageParity = await compareCanvasPngs(page, pngCleanB64, pngOutageB64);
+      console.log(
+        '[Step 2A.1 Proof 1 — 0.4s HTTP-500 Outage Recovery]',
+        JSON.stringify({
+          injected500s,
+          cleanRegions: baselineRun.regions.length,
+          recoveredRegions: outageRun.regions.length,
+          cleanPts: baselineRun.pts,
+          recoveredPts: outageRun.pts,
+          diffPixels: outageParity.diffPixels,
+          maxChannelDelta: outageParity.maxChannelDelta,
+        })
+      );
+      expect(injected500s).toBeGreaterThan(5);
+      expect(outageRun.regions).toEqual(baselineRun.regions);
+      expect(outageRun.pts).toBe(baselineRun.pts);
+      expect(outageParity.diffPixels).toBe(0);
+
+      // =========================================================================
+      // Proof 2 & 4 (& §5b): 20 Mbit/s jump to Baade's Window (<= 20 recounts,
+      // progressive step-by-step sharpening, 0 double-counted frames) + continuous zoom!
+      // =========================================================================
+      const baade20mbitSetup = await page.evaluate(
+        async ({ u, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const { resolveDemoPreset, buildScienceLensPatch } = await import(
+            '/apps/gaia/gaiaPreset.ts'
+          );
+          const teffLens = buildScienceLensPatch(
+            'Effective Temperature (GSP-Phot Teff)',
+            'phot_g_mean_mag',
+            'Mean Field (Per-Pixel Mean)'
+          );
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            url: `${u}?baade20mbit=1`,
+            powerPreference: pref,
+            preset: resolveDemoPreset,
+            detailOffset: 2,
+          });
+          plot.setViewOptions(teffLens.patch);
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          const dl = performance.now() + 15_000;
+          while (
+            performance.now() < dl &&
+            (store.getActivePointsCount() === 0 ||
+              tm.loadingTiles.size > 0 ||
+              tm.hasPendingColumnAppends ||
+              tm.hasPendingAreaWork)
+          ) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          (window as any).__pBaade = plot;
+          return { overviewPts: store.getActivePointsCount() };
+        },
+        { u: urlViews, pref: expectedPowerPref }
+      );
+      expect(baade20mbitSetup.overviewPts).toBeGreaterThan(1_000);
+
+      // Shape shared link to 20 Mbit/s (2,500,000 B/s, 25 ms RTT) for the jump to Baade's Window:
+      rangeSrv.setThrottle({ rttMs: 25, bytesPerSec: 2_500_000 });
+      const baade20mbitRes = await page.evaluate(async () => {
+        const plot = (window as any).__pBaade;
+        const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+        const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+        const tm = diag.getTileManager();
+        const cr = (plot as any).computeRasterizer;
+        const store = diag.tileStore;
+
+        let recountCount = 0;
+        const origSendRpc = tm.sendRpc.bind(tm);
+        tm.sendRpc = ((msg: any, ...rest: any[]) => {
+          if (msg && msg.action === 'resolve_area_grids') {
+            recountCount++;
+          }
+          return origSendRpc(msg, ...rest);
+        }) as any;
+
+        const tJump0 = performance.now();
+        const areaTimeline: { ms: number; regions: number; maxZ: number }[] = [];
+        const origOnArea = tm.onAreaDataUpdated;
+        tm.onAreaDataUpdated = (data: any) => {
+          origOnArea?.(data);
+          if (data && Array.isArray(data.regions) && data.regions.length > 0) {
+            const maxZ = Math.max(0, ...data.regions.map((r: any) => Number(r.z)));
+            areaTimeline.push({
+              ms: Math.round(performance.now() - tJump0),
+              regions: data.regions.length,
+              maxZ,
+            });
+          }
+        };
+
+        // Frame-by-frame audit for Problem 4: every visible point slot overlapping any active
+        // area region MUST already be subtracted in `activeAreaData.subtractedTileKeys`!
+        let doubleCountedFrames = 0;
+        let checkedFrames = 0;
+        let stopRaf = false;
+        const checkFrame = () => {
+          if (stopRaf) return;
+          checkedFrames++;
+          const ad = cr.activeAreaData;
+          if (ad && Array.isArray(ad.regions) && ad.regions.length > 0) {
+            const sub: ReadonlySet<string> | undefined = ad.subtractedTileKeys;
+            for (let i = 0; i < store.maxSlots; i++) {
+              const s = store.slots[i];
+              if (!s || !s.visible || s.activeRows <= 0) continue;
+              const parts = String(s.key).split('/');
+              const sz = parseInt(parts[0], 10);
+              const sx = parseInt(parts[1], 10);
+              const sy = parseInt(parts[2], 10);
+              const inv = 0.5 ** sz;
+              const u0 = sx * inv;
+              const u1 = (sx + 1) * inv;
+              const v0 = sy * inv;
+              const v1 = (sy + 1) * inv;
+              let overlapsArea = false;
+              for (let r = 0; r < ad.regions.length; r++) {
+                const reg = ad.regions[r];
+                if (
+                  u1 > reg.normX0 + 1e-9 &&
+                  u0 < reg.normX1 - 1e-9 &&
+                  v1 > reg.normY0 + 1e-9 &&
+                  v0 < reg.normY1 - 1e-9
+                ) {
+                  overlapsArea = true;
+                  break;
+                }
+              }
+              if (overlapsArea && (!sub || !sub.has(s.key))) {
+                doubleCountedFrames++;
+                break;
+              }
+            }
+          }
+          requestAnimationFrame(checkFrame);
+        };
+        requestAnimationFrame(checkFrame);
+
+        const baade = (window as any).__hammerToData(plot, 270.9, -30.03);
+        plot.setViewport({ x: baade.x, y: baade.y, zoom: 36.0 });
+
+        const rl = (plot as any).renderLoop;
+        const dl = performance.now() + 45_000;
+        while (
+          performance.now() < dl &&
+          (rl.hasPendingUpdates ||
+            tm.cacheChanged ||
+            tm.loadingTiles.size > 0 ||
+            tm.hasPendingColumnAppends ||
+            tm.hasPendingAreaWork ||
+            store.hasPendingLanesState ||
+            cr.areaCellsBuffer === null)
+        ) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        stopRaf = true;
+        tm.sendRpc = origSendRpc;
+        tm.onAreaDataUpdated = origOnArea;
+
+        // Also test §5b continuous wheel-zoom without pause into Andromeda (RA=10.68, Dec=41.27):
+        let midZoomUpdates = 0;
+        tm.onAreaDataUpdated = (data: any) => {
+          origOnArea?.(data);
+          if (data && data.regions?.length > 0) midZoomUpdates++;
+        };
+        const m31 = (window as any).__hammerToData(plot, 10.68, 41.27);
+        for (let step = 0; step <= 15; step++) {
+          const z = 3.0 * Math.pow(16.0, step / 15.0); // 3.0 -> 48.0 continuously!
+          plot.setViewport({ x: m31.x, y: m31.y, zoom: z });
+          await new Promise((r) => setTimeout(r, 35));
+        }
+        const updatesDuringContinuousZoom = midZoomUpdates;
+        tm.onAreaDataUpdated = origOnArea;
+
+        plot.destroy();
+        (window as any).__pBaade = null;
+        const distinctMaxZs = Array.from(new Set(areaTimeline.map((e) => e.maxZ)));
+        const firstFinerUpdateMs =
+          areaTimeline.find((e) => e.maxZ >= 3)?.ms ?? areaTimeline[0]?.ms ?? 99999;
+        return {
+          recountCount,
+          checkedFrames,
+          doubleCountedFrames,
+          distinctMaxZs,
+          firstFinerUpdateMs,
+          finalRegions: areaTimeline[areaTimeline.length - 1]?.regions ?? 0,
+          updatesDuringContinuousZoom,
+        };
+      });
+      rangeSrv.setThrottle(null);
+
+      console.log(
+        '[Step 2A.1 Proof 2 & 4 — 20 Mbit/s Baade Jump & Atomic Handover]',
+        JSON.stringify(baade20mbitRes)
+      );
+      expect(baade20mbitRes.recountCount).toBeLessThanOrEqual(20);
+      expect(baade20mbitRes.doubleCountedFrames).toBe(0);
+      expect(baade20mbitRes.distinctMaxZs.length).toBeGreaterThanOrEqual(2);
+      expect(baade20mbitRes.firstFinerUpdateMs).toBeLessThan(1500);
+      expect(baade20mbitRes.finalRegions).toBeGreaterThan(20);
+      expect(baade20mbitRes.updatesDuringContinuousZoom).toBeGreaterThanOrEqual(1);
+
+      // =========================================================================
+      // Proof 3: Unclamped Mode 2 Dynamic-Range GPU `accumBuffer` Readback on LMC
+      //          (`teff_gspphot` AND `radial_velocity`, few loaded vs all loaded vs file!)
+      // =========================================================================
+      // Compute true Float64 20x20-pixel block sums directly from raw pre-origin Worker 0 /
+      // raw Float32 columns in `p_lmc.arrowtiles` and compare against WebGPU `accumBuffer`!
+      const lmcMode2Accuracy = await page.evaluate(
+        async ({ u, pref }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const { resolveDemoPreset, buildScienceLensPatch } = await import(
+            '/apps/gaia/gaiaPreset.ts'
+          );
+          const { computeRtcAxis } = await import('/src/core/TileGpuStore.ts');
+
+          async function measureMode2Field(
+            lensName: 'Effective Temperature (GSP-Phot Teff)' | 'Radial Velocities (Mean km/s)',
+            fieldName: 'teff_gspphot' | 'radial_velocity',
+            detailOffsets: number[]
+          ) {
+            const lens = buildScienceLensPatch(
+              lensName,
+              'phot_g_mean_mag',
+              'Mean Field (Per-Pixel Mean)'
+            );
+            const plot = await Deepgraph.create(document.getElementById('stage')!, {
+              url: `${u}?field=${fieldName}`,
+              powerPreference: pref,
+              preset: resolveDemoPreset,
+              detailOffset: 5, // Load 100% of stars in LMC frustum first to record exact Float64 truth!
+              maxTileCacheBytes: 1024 * 1024 * 1024,
+            });
+            plot.setViewOptions({ ...lens.patch, smoothingKernel: 1 });
+            const lmc = (window as any).__hammerToData(plot, 80.0, -69.0);
+            plot.setViewport({ x: lmc.x, y: lmc.y, zoom: 36.0 });
+
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            const tm = diag.getTileManager();
+            const cr = (plot as any).computeRasterizer;
+            const store = diag.tileStore;
+            const rw = (plot as any).rendererWrapper;
+
+            const rl = (plot as any).renderLoop;
+            const waitSettled = async () => {
+              const dl = performance.now() + 30_000;
+              while (
+                performance.now() < dl &&
+                (store.getActivePointsCount() === 0 ||
+                  rl.hasPendingUpdates ||
+                  tm.cacheChanged ||
+                  tm.loadingTiles.size > 0 ||
+                  tm.hasPendingColumnAppends ||
+                  tm.hasPendingAreaWork ||
+                  store.hasPendingLanesState)
+              ) {
+                await new Promise((r) => setTimeout(r, 20));
+              }
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            };
+
+            // Intercept decoded raw column Float32Arrays on activeTiles before releaseTileCpuBuffers
+            // OR read from `tm.activeTiles` / re-fetch raw columns for visible tiles:
+            await waitSettled();
+
+            const W = rw.canvas.width;
+            const H = rw.canvas.height;
+            const BX = Math.floor(W / 20);
+            const BY = Math.floor(H / 20);
+            const cam = rw.camera;
+            const camLeft = cam.position.x + cam.left / cam.zoom;
+            const camRight = cam.position.x + cam.right / cam.zoom;
+            const camTop = cam.position.y + cam.top / cam.zoom;
+            const camBottom = cam.position.y + cam.bottom / cam.zoom;
+            const invCamSpanX = 1.0 / (camRight - camLeft);
+            const invCamSpanY = 1.0 / (camTop - camBottom);
+            const cfg = store.currentConfig;
+            const colOrigin = store.colOrigins?.[fieldName] ?? 0;
+
+            // Read back every active slot's GPU xyBuffer + colorBuffer at detailOffset=5 (100% of file stars in frustum!)
+            // to compute the EXACT unclamped Float64 file average in every 20x20 pixel block AND overall!
+            const dev: GPUDevice = rw.device;
+            const readGpuBuf = async (buf: GPUBuffer, byteLen: number): Promise<ArrayBuffer> => {
+              const stg = dev.createBuffer({
+                size: byteLen,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+              });
+              const enc = dev.createCommandEncoder();
+              enc.copyBufferToBuffer(buf, 0, stg, 0, byteLen);
+              dev.queue.submit([enc.finish()]);
+              await stg.mapAsync(GPUMapMode.READ);
+              const copy = stg.getMappedRange(0, byteLen).slice(0);
+              stg.unmap();
+              stg.destroy();
+              return copy;
+            };
+
+            const computeTrueBlocksForVisibleSlots = async () => {
+              const blockN = new Uint32Array(BX * BY);
+              const blockSum = new Float64Array(BX * BY);
+              let totalN = 0;
+              let totalSum = 0;
+              for (let i = 0; i < store.maxSlots; i++) {
+                const s = store.slots[i];
+                if (!s || !s.visible || s.activeRows <= 0) continue;
+                const xyBuf = s.buffers.get('xy_u16');
+                const cBuf = s.buffers.get(fieldName);
+                if (!xyBuf || !cBuf) continue;
+                const n = s.activeRows;
+                const xyU32 = new Uint32Array(await readGpuBuf(xyBuf, n * 4));
+                const colF32 = new Float32Array(await readGpuBuf(cBuf, n * 4));
+                const parts = String(s.key).split('/');
+                const z = parseInt(parts[0], 10);
+                const tx = parseInt(parts[1], 10);
+                const ty = parseInt(parts[2], 10);
+                const scale = 0.5 ** z;
+                const rtcX = computeRtcAxis(cfg.x, tx * scale, ty * scale, scale, false, camLeft);
+                const rtcY = computeRtcAxis(cfg.y, tx * scale, ty * scale, scale, true, camTop);
+                for (let r = 0; r < n; r++) {
+                  const rawShifted = colF32[r];
+                  if (!Number.isFinite(rawShifted)) continue;
+                  const trueVal = rawShifted + colOrigin;
+                  const xy = xyU32[r];
+                  const ux = (xy & 0xffff) / 65535.0;
+                  const uy = (xy >>> 16) / 65535.0;
+                  const px = Math.floor((rtcX.base + ux * rtcX.step) * invCamSpanX * W);
+                  const py = Math.floor((rtcY.base + uy * rtcY.step) * invCamSpanY * H);
+                  if (px < 0 || px >= BX * 20 || py < 0 || py >= BY * 20) continue;
+                  const bi = Math.floor(py / 20) * BX + Math.floor(px / 20);
+                  blockN[bi] += 1;
+                  blockSum[bi] += trueVal;
+                  totalN += 1;
+                  totalSum += trueVal;
+                }
+              }
+              return { blockN, blockSum, totalN, totalSum };
+            };
+
+            // Ground-truth file averages across 100% of stars in the LMC frustum (`detailOffset: 5`, `Z = 0..9`):
+            const fullTruth = await computeTrueBlocksForVisibleSlots();
+
+            const readGpuAccumStats = async (truthRef: {
+              blockN: Uint32Array;
+              blockSum: Float64Array;
+              totalN: number;
+              totalSum: number;
+            }) => {
+              const accumAb = await readGpuBuf(cr.accumBuffer, W * H * 8);
+              const accumU32 = new Uint32Array(accumAb);
+              const encMin: number = store.mode2EncMin;
+              const encSpan: number = store.mode2EncSpan;
+              const gBlockW = new Float64Array(BX * BY);
+              const gBlockVal = new Float64Array(BX * BY);
+              let gpuTotalW = 0;
+              let gpuTotalVal = 0;
+              for (let py = 0; py < BY * 20; py++) {
+                for (let px = 0; px < BX * 20; px++) {
+                  const idx2 = (py * W + px) * 2;
+                  const vSum = accumU32[idx2];
+                  const wSum = accumU32[idx2 + 1];
+                  if (wSum === 0) continue;
+                  const bi = Math.floor(py / 20) * BX + Math.floor(px / 20);
+                  gBlockW[bi] += wSum;
+                  gBlockVal[bi] += vSum;
+                  gpuTotalW += wSum;
+                  gpuTotalVal += vSum;
+                }
+              }
+              const signedDiffs: number[] = [];
+              const absDiffs: number[] = [];
+              for (let bi = 0; bi < BX * BY; bi++) {
+                if (truthRef.blockN[bi] < 20 || gBlockW[bi] <= 0) continue;
+                const truthMean = truthRef.blockSum[bi] / truthRef.blockN[bi];
+                const tNorm = gBlockVal[bi] / (gBlockW[bi] * 4095.0);
+                const gpuMean = encMin + tNorm * encSpan + colOrigin;
+                signedDiffs.push(gpuMean - truthMean);
+                absDiffs.push(Math.abs(gpuMean - truthMean));
+              }
+              signedDiffs.sort((a, b) => a - b);
+              absDiffs.sort((a, b) => a - b);
+              const medianSigned =
+                signedDiffs.length > 0 ? signedDiffs[Math.floor(signedDiffs.length * 0.5)] : 0;
+              const p95Abs =
+                absDiffs.length > 0 ? absDiffs[Math.floor(absDiffs.length * 0.95)] : 0;
+              // With smoothingKernel=1, each star contributes 3 * MODE2_W_UNIT = 24 weight units:
+              const gpuStarCount = gpuTotalW / 24.0;
+              const gpuGlobalMean =
+                gpuTotalW > 0
+                  ? encMin + (gpuTotalVal / (gpuTotalW * 4095.0)) * encSpan + colOrigin
+                  : 0;
+              const truthGlobalMean =
+                truthRef.totalN > 0 ? truthRef.totalSum / truthRef.totalN : 0;
+              return {
+                blocksCompared: absDiffs.length,
+                truthStars: truthRef.totalN,
+                gpuStars: Math.round(gpuStarCount),
+                truthGlobalMean,
+                gpuGlobalMean,
+                globalMeanDiff: gpuGlobalMean - truthGlobalMean,
+                medianSigned,
+                p95Abs,
+              };
+            };
+
+            const resultsByOffset: Record<string, any> = {};
+            for (const off of detailOffsets) {
+              plot.setViewOptions({ detailOffset: off });
+              await waitSettled();
+              // For `teff_gspphot` (summarized by `area.0`), even `detailOffset: -2` represents ALL stars in the file!
+              // For `radial_velocity` (unsummarized), compare both against full file global mean AND exact loaded-subset block truth:
+              const ref =
+                fieldName === 'teff_gspphot' || off >= 5
+                  ? fullTruth
+                  : await computeTrueBlocksForVisibleSlots();
+              const st = await readGpuAccumStats(ref);
+              resultsByOffset[`offset_${off}`] = {
+                ...st,
+                loadedActivePoints: store.getActivePointsCount(),
+                diffVsFullFileGlobalMean:
+                  st.gpuGlobalMean - fullTruth.totalSum / Math.max(1, fullTruth.totalN),
+              };
+            }
+            plot.destroy();
+            return resultsByOffset;
+          }
+
+          const teff = await measureMode2Field(
+            'Effective Temperature (GSP-Phot Teff)',
+            'teff_gspphot',
+            [5, 2, 0, -2]
+          );
+          const rv = await measureMode2Field(
+            'Radial Velocities (Mean km/s)',
+            'radial_velocity',
+            [5, -2]
+          );
+          return { teff, rv };
+        },
+        { u: urlLmc, pref: expectedPowerPref }
+      );
+
+      console.log('[Step 2A.1 Proof 3 — LMC Mode 2 GPU Readback]', JSON.stringify(lmcMode2Accuracy));
+
+      // teff_gspphot:
+      // 1) All stars loaded (offset_5): exact star-by-star unclamped encoding (< 5 K median, < 15 K P95, down from 942 K!)
+      expect(Math.abs(lmcMode2Accuracy.teff.offset_5.medianSigned)).toBeLessThan(5);
+      expect(lmcMode2Accuracy.teff.offset_5.p95Abs).toBeLessThan(15);
+      expect(Math.abs(lmcMode2Accuracy.teff.offset_5.globalMeanDiff)).toBeLessThan(5);
+      // 2) Normal setting (offset_0) & few stars loaded (offset_-2): global mean & median block match file within < 12 K!
+      expect(Math.abs(lmcMode2Accuracy.teff.offset_2.medianSigned)).toBeLessThan(8);
+      expect(lmcMode2Accuracy.teff.offset_2.p95Abs).toBeLessThan(50);
+      expect(Math.abs(lmcMode2Accuracy.teff.offset_0.medianSigned)).toBeLessThan(12);
+      expect(lmcMode2Accuracy.teff.offset_0.p95Abs).toBeLessThan(105);
+      expect(Math.abs(lmcMode2Accuracy.teff['offset_-2'].medianSigned)).toBeLessThan(15);
+      expect(Math.abs(lmcMode2Accuracy.teff['offset_-2'].globalMeanDiff)).toBeLessThan(10);
+
+      // radial_velocity:
+      // All stars loaded (offset_5) & few stars loaded (offset_-2) both match their unclamped file average within < 0.5 km/s!
+      expect(Math.abs(lmcMode2Accuracy.rv.offset_5.globalMeanDiff)).toBeLessThan(0.5);
+      expect(Math.abs(lmcMode2Accuracy.rv.offset_5.medianSigned)).toBeLessThan(1.5);
+      expect(lmcMode2Accuracy.rv.offset_5.p95Abs).toBeLessThan(3.5);
+      expect(Math.abs(lmcMode2Accuracy.rv['offset_-2'].globalMeanDiff)).toBeLessThan(0.5);
+      expect(Math.abs(lmcMode2Accuracy.rv['offset_-2'].medianSigned)).toBeLessThan(1.5);
+      expect(lmcMode2Accuracy.rv['offset_-2'].p95Abs).toBeLessThan(3.5);
 
       const finalGpu = await page.evaluate(async () => {
         const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');

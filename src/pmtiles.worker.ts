@@ -59,7 +59,8 @@ let activeFilterU64: BigUint64Array | null = null;
 let hasActiveEgoFilter = false;
 let egoFilterU64: BigUint64Array | null = null;
 
-const MAX_CACHED_DECODED_AREA_GRIDS = 512;
+const MAX_CACHED_DECODED_AREA_GRIDS = 256;
+const MAX_CACHED_DECODED_AREA_BYTES = 16 * 1024 * 1024; // 16 MiB hard byte cap across decoded area grids
 let workerMode2AreaCols = new Set<string>();
 const cachedTileAreaRows = new Map<string, WorkerTileAreaRows>();
 const cachedDecodedAreaGrids = new Map<string, DecodedAreaGrid>();
@@ -79,7 +80,11 @@ function cacheDecodedAreaGridLru(cacheKey: string, grid: DecodedAreaGrid): void 
         cachedDecodedAreaGrids.delete(cacheKey);
         decodedAreaGridBytes = Math.max(0, decodedAreaGridBytes - prev.byteLength);
     }
-    while (cachedDecodedAreaGrids.size >= MAX_CACHED_DECODED_AREA_GRIDS) {
+    while (
+        cachedDecodedAreaGrids.size >= MAX_CACHED_DECODED_AREA_GRIDS ||
+        (cachedDecodedAreaGrids.size > 0 &&
+            decodedAreaGridBytes + grid.byteLength > MAX_CACHED_DECODED_AREA_BYTES)
+    ) {
         const oldestKey = cachedDecodedAreaGrids.keys().next().value;
         if (oldestKey === undefined) break;
         const evicted = cachedDecodedAreaGrids.get(oldestKey);
@@ -794,6 +799,8 @@ if (isWorkerScope) {
                 const colOrigin = Number(data.colOrigin ?? 0);
                 const pairPrefix = `${gridLane}:${sumLane}:`;
 
+                const corruptPieces: { key: string; error: string }[] = [];
+                const acceptedPieceKeys: string[] = [];
                 if (Array.isArray(data.newPieces)) {
                     for (const item of data.newPieces) {
                         if (
@@ -802,16 +809,24 @@ if (isWorkerScope) {
                             item.gridBuffer instanceof ArrayBuffer &&
                             item.sumBuffer instanceof ArrayBuffer
                         ) {
-                            const decoded = parseAreaGridAndSumTables(
-                                item.gridBuffer,
-                                item.sumBuffer,
-                                gridLane,
-                                sumLane,
-                                cells,
-                                laneConfigs,
-                                rawZstdDecompress
-                            );
-                            cacheDecodedAreaGridLru(`${pairPrefix}${item.key}`, decoded);
+                            try {
+                                const decoded = parseAreaGridAndSumTables(
+                                    item.gridBuffer,
+                                    item.sumBuffer,
+                                    gridLane,
+                                    sumLane,
+                                    cells,
+                                    laneConfigs,
+                                    rawZstdDecompress
+                                );
+                                cacheDecodedAreaGridLru(`${pairPrefix}${item.key}`, decoded);
+                                acceptedPieceKeys.push(item.key);
+                            } catch (pieceErr: any) {
+                                corruptPieces.push({
+                                    key: item.key,
+                                    error: pieceErr?.message || String(pieceErr),
+                                });
+                            }
                         }
                     }
                 }
@@ -827,6 +842,7 @@ if (isWorkerScope) {
                     normBounds: data.normBounds,
                     targetAreaZ: Number(data.targetAreaZ ?? 0),
                     archiveMaxZoom: Number(data.archiveMaxZoom ?? 0),
+                    cells,
                     readyAreaKeys: readySet,
                     absentAreaKeys: new Set<string>(
                         Array.isArray(data.absentAreaKeys) ? data.absentAreaKeys : []
@@ -883,6 +899,8 @@ if (isWorkerScope) {
                         neededTiles: plan.neededTiles,
                         cellsBuffer: outBuf,
                         decodedGridBytes: decodedAreaGridBytes,
+                        acceptedPieceKeys,
+                        corruptPieces,
                     },
                     { transfer: outBuf.byteLength > 0 ? [outBuf] : [] } as any
                 );

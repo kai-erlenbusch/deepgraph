@@ -1695,6 +1695,12 @@ export class ViewerLayer implements DeepgraphPlot {
         session.setAreaDataListener((areaData) => {
             if (this.destroyed || this.session !== session) return;
             this.computeRasterizer.setAreaGridData(areaData);
+            const activeArea = this.computeRasterizer.getActiveAreaData();
+            const cf = this.tileStore.currentConfig.color.field;
+            this.tileStore.applyAreaHandoverVisibility(
+                activeArea && activeArea.column === cf ? activeArea : null,
+                this.tileStore.computeMode === 2 && Boolean(session.getMode2AreaMatch(cf))
+            );
             this.renderLoop.markDirty();
         });
         const rawHoverFields =

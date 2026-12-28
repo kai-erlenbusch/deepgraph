@@ -17,20 +17,27 @@ import {
     aggregateGroupsForLoadedTiles,
     compileSlotBitmaskSlices,
     compileTileCategoryBitsets,
+    computeAreaResidualCells,
+    computeMaxAreaScreenTiles,
     decodeRowFromTables,
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
     inspectArchiveMetadata,
     mergeSpatialSelectionChunksInWorker,
+    parseAreaGridAndSumTables,
     parseGroupsLaneTable,
     parseLaneTablesFromPayloads,
     parseRowIdIterableInWorker,
     parseTileTablesFromPayloads,
     queryTileSpatialSelection,
     safeZstdDecompress,
+    selectDisjointAreaRegions,
     testProbeRowIdsInFilter,
+    type DecodedAreaGrid,
     type DecodedGroupsTable,
+    type ExtractedAreaColumnBuffer,
     type WorkerLaneConfig,
+    type WorkerTileAreaRows,
     type WorkerTileRowIndex,
 } from '../../src/workerCodec.ts';
 
@@ -55,6 +62,10 @@ function installInProcessCodecWorker(): () => void {
         private cachedRow: { key: string; tables: any[] } | null = null;
         private cachedGroups = new Map<number, DecodedGroupsTable>();
         private cachedRowIdx = new Map<string, WorkerTileRowIndex>();
+        private workerAreaCols = new Set<string>();
+        private cachedAreaRows = new Map<string, WorkerTileAreaRows>();
+        private cachedAreaGrids = new Map<string, DecodedAreaGrid>();
+        private decodedAreaBytes = 0;
         private hasRowFilt = false;
         private filtU32: Uint32Array | null = null;
         private filtU64: BigUint64Array | null = null;
@@ -106,9 +117,15 @@ function installInProcessCodecWorker(): () => void {
                         requireChecksum: l.requireChecksum !== false,
                     }));
                     this.catDicts = {};
+                    this.workerAreaCols = new Set<string>(
+                        Array.isArray(data.mode2AreaColumns) ? data.mode2AreaColumns : []
+                    );
                     this.cachedRow = null;
                     this.cachedGroups.clear();
                     this.cachedRowIdx.clear();
+                    this.cachedAreaRows.clear();
+                    this.cachedAreaGrids.clear();
+                    this.decodedAreaBytes = 0;
                     return;
                 }
                 if (data.action === 'set_category_columns') {
@@ -121,10 +138,54 @@ function installInProcessCodecWorker(): () => void {
                 }
                 if (data.action === 'drop_tile') {
                     this.cachedRowIdx.delete(data.key);
+                    this.cachedAreaRows.delete(data.key);
+                    return;
+                }
+                if (data.action === 'drop_tile_column') {
+                    this.cachedAreaRows.get(data.key)?.cols.delete(data.colName);
+                    return;
+                }
+                if (data.action === 'store_area_tile_cols') {
+                    let entry = this.cachedAreaRows.get(data.key);
+                    if (!entry) {
+                        const parts = String(data.key).split('/');
+                        entry = {
+                            z: parseInt(parts[0], 10) || 0,
+                            tx: parseInt(parts[1], 10) || 0,
+                            ty: parseInt(parts[2], 10) || 0,
+                            numRows: Number(data.numRows ?? 0),
+                            xyU32: null,
+                            cols: new Map(),
+                        };
+                        this.cachedAreaRows.set(data.key, entry);
+                    }
+                    if (data.xyBuffer instanceof ArrayBuffer) {
+                        entry.xyU32 = new Uint32Array(data.xyBuffer);
+                        if (entry.numRows <= 0) entry.numRows = entry.xyU32.length;
+                    }
+                    if (data.colBuffers && typeof data.colBuffers === 'object') {
+                        for (const [cName, spec] of Object.entries<ExtractedAreaColumnBuffer>(
+                            data.colBuffers
+                        )) {
+                            if (spec?.buffer instanceof ArrayBuffer) {
+                                entry.cols.set(
+                                    cName,
+                                    spec.isFloat64
+                                        ? new Float64Array(spec.buffer)
+                                        : new Float32Array(spec.buffer)
+                                );
+                            }
+                        }
+                    }
                     return;
                 }
                 if (data.action === 'clear_row_cache') {
                     this.cachedRow = null;
+                    if (data.clearArea) {
+                        if (data.clearAreaRows) this.cachedAreaRows.clear();
+                        this.cachedAreaGrids.clear();
+                        this.decodedAreaBytes = 0;
+                    }
                     if (data.clearRowIds) {
                         this.cachedRowIdx.clear();
                         this.hasRowFilt = false;
@@ -382,6 +443,94 @@ function installInProcessCodecWorker(): () => void {
                     }
                     return;
                 }
+                if (data.action === 'resolve_area_grids') {
+                    try {
+                        const cells = Number(data.cells ?? 32);
+                        const gridLane = Number(data.gridLane);
+                        const sumLane = Number(data.sumLane);
+                        const colName = String(data.colName ?? '');
+                        const colOrigin = Number(data.colOrigin ?? 0);
+                        const pairPrefix = `${gridLane}:${sumLane}:`;
+                        const acceptedPieceKeys: string[] = [];
+                        const corruptPieces: { key: string; error: string }[] = [];
+                        if (Array.isArray(data.newPieces)) {
+                            for (const item of data.newPieces) {
+                                try {
+                                    const decoded = parseAreaGridAndSumTables(
+                                        item.gridBuffer,
+                                        item.sumBuffer,
+                                        gridLane,
+                                        sumLane,
+                                        cells,
+                                        this.laneConfigs,
+                                        zstdDec
+                                    );
+                                    const prev = this.cachedAreaGrids.get(`${pairPrefix}${item.key}`);
+                                    if (prev) this.decodedAreaBytes -= prev.byteLength;
+                                    this.cachedAreaGrids.set(`${pairPrefix}${item.key}`, decoded);
+                                    this.decodedAreaBytes += decoded.byteLength;
+                                    acceptedPieceKeys.push(item.key);
+                                } catch (pieceErr: any) {
+                                    corruptPieces.push({
+                                        key: item.key,
+                                        error: pieceErr?.message || String(pieceErr),
+                                    });
+                                }
+                            }
+                        }
+                        const readySet = new Set<string>();
+                        for (const k of this.cachedAreaGrids.keys()) {
+                            if (k.startsWith(pairPrefix)) readySet.add(k.slice(pairPrefix.length));
+                        }
+                        const plan = selectDisjointAreaRegions({
+                            normBounds: data.normBounds,
+                            targetAreaZ: Number(data.targetAreaZ ?? 0),
+                            archiveMaxZoom: Number(data.archiveMaxZoom ?? 0),
+                            cells,
+                            readyAreaKeys: readySet,
+                            absentAreaKeys: new Set<string>(data.absentAreaKeys || []),
+                            failedAreaKeys: new Set<string>(data.failedAreaKeys || []),
+                            renderedPointKeys: new Set<string>(data.renderedPointKeys || []),
+                            knownEmptyPointKeys: new Set<string>(data.knownEmptyPointKeys || []),
+                        });
+                        const activeGrids = new Map<string, DecodedAreaGrid>();
+                        for (const dt of plan.distinctAreaTiles) {
+                            const g = this.cachedAreaGrids.get(`${pairPrefix}${dt.key}`);
+                            if (g) activeGrids.set(dt.key, g);
+                        }
+                        const cellsF32 = computeAreaResidualCells({
+                            cells,
+                            colName,
+                            colOrigin,
+                            distinctAreaTiles: plan.distinctAreaTiles,
+                            decodedGrids: activeGrids,
+                            renderedTileKeys: data.renderedPointKeys || [],
+                            tileRowsMap: this.cachedAreaRows,
+                        });
+                        const cellsSq = cells * cells;
+                        for (const reg of plan.regions) reg.cellBaseIndex *= cellsSq;
+                        this.onmessage({
+                            data: {
+                                id: data.id,
+                                action: 'resolve_area_grids',
+                                cells,
+                                colName,
+                                effectiveAreaZ: plan.effectiveAreaZ,
+                                regions: plan.regions,
+                                neededTiles: plan.neededTiles,
+                                cellsBuffer: cellsF32.buffer,
+                                decodedGridBytes: this.decodedAreaBytes,
+                                acceptedPieceKeys,
+                                corruptPieces,
+                            },
+                        });
+                    } catch (e: any) {
+                        this.onmessage({
+                            data: { id: data.id, action: 'resolve_area_grids', error: e.message },
+                        });
+                    }
+                    return;
+                }
                 if (data.action === 'decode_append') {
                     try {
                         const tables = this.parseTables(data.buffers, data.laneIndices);
@@ -391,7 +540,10 @@ function installInProcessCodecWorker(): () => void {
                             data.pooledColumns,
                             data.colOrigins,
                             this.catDicts,
-                            false
+                            false,
+                            this.workerAreaCols.size > 0
+                                ? { retainXY: false, areaColumns: this.workerAreaCols }
+                                : undefined
                         );
                         this.onmessage({
                             data: {
@@ -401,6 +553,7 @@ function installInProcessCodecWorker(): () => void {
                                 columns: ext.columns,
                                 numRows: ext.numRows,
                                 dictionaries: ext.dictionaries,
+                                areaColBuffers: ext.areaColBuffers,
                                 decodeMs: 0.1,
                                 wasWarm: true,
                             },
@@ -425,7 +578,11 @@ function installInProcessCodecWorker(): () => void {
                             data.requestedColumns,
                             data.pooledColumns,
                             data.colOrigins,
-                            this.catDicts
+                            this.catDicts,
+                            true,
+                            this.workerAreaCols.size > 0
+                                ? { retainXY: true, areaColumns: this.workerAreaCols }
+                                : undefined
                         );
                         let rowIndexBytes = 0;
                         let rowIndexHasAllCats = false;
@@ -469,6 +626,8 @@ function installInProcessCodecWorker(): () => void {
                                 rowMaskCatBitsets,
                                 rowIndexBytes,
                                 rowIndexHasAllCats,
+                                areaXyBuffer: ext.areaXyBuffer,
+                                areaColBuffers: ext.areaColBuffers,
                                 decodeMs: 0.1,
                                 wasWarm: true,
                             },
@@ -2301,6 +2460,426 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                 globalThis.clearTimeout = origClearTimeout;
             }
         } finally {
+            console.warn = origWarn;
+            restoreWorker();
+        }
+    });
+
+    it('Step 2A.1 Hardening: SharedPromiseCache rejected-directory eviction, 4-try area exponential backoff + column-reselection reset, deadTiles recovery & 16 MiB grid cap', async () => {
+        // 1. Verify computeMaxAreaScreenTiles bounds working set cleanly below Worker 0's 16 MiB decoded grid cap
+        assert.equal(computeMaxAreaScreenTiles(32), 160);
+        assert.equal(computeMaxAreaScreenTiles(256), 10);
+
+        const restoreWorker = installInProcessCodecWorker();
+        const origWarn = console.warn;
+        console.warn = () => {};
+        const origSetTimeout = globalThis.setTimeout;
+        const origClearTimeout = globalThis.clearTimeout;
+        type CapturedRetryTimer = {
+            handle: { __earlyTimer: true; idx: number };
+            delay: number;
+            cb: () => void;
+            cleared: boolean;
+        };
+        const capturedTimers: CapturedRetryTimer[] = [];
+        let nextTimerIdx = 1;
+        (globalThis as any).setTimeout = (
+            cb: (...args: any[]) => void,
+            ms?: number,
+            ...args: any[]
+        ) => {
+            const delay = Number(ms ?? 0);
+            if (delay >= 500 && delay <= 4000) {
+                const rec = {
+                    handle: { __earlyTimer: true as const, idx: nextTimerIdx++ },
+                    delay,
+                    cb: () => cb(...args),
+                    cleared: false,
+                };
+                capturedTimers.push(rec);
+                return rec.handle;
+            }
+            return origSetTimeout(cb, ms, ...args);
+        };
+        (globalThis as any).clearTimeout = (id: any) => {
+            if (id && id.__earlyTimer) {
+                const found = capturedTimers.find((t) => t.handle === id);
+                if (found) found.cleared = true;
+                return;
+            }
+            return origClearTimeout(id);
+        };
+
+        try {
+            const v02Path = path.resolve(__dirname, '../fixtures/real_builder_v02.arrowtiles');
+            const v02Buf = fs.readFileSync(v02Path);
+            const v02Ab = v02Buf.buffer.slice(
+                v02Buf.byteOffset,
+                v02Buf.byteOffset + v02Buf.byteLength
+            );
+
+            // 2. SharedPromiseCache rejected directory/header eviction + deadTiles recovery (via resetFailedColumns & 15s cooldown):
+            let failAllNetwork = true;
+            let headerOrDirFetches = 0;
+            const outageClient = new PMTilesClient(
+                {
+                    key: 'v02_shared_cache_evict_test',
+                    getBytes: async (off, len) => {
+                        headerOrDirFetches++;
+                        if (failAllNetwork) {
+                            throw new Error('HTTP 500 Transient Outage');
+                        }
+                        return { data: v02Ab.slice(off, off + len) };
+                    },
+                },
+                [],
+                { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+            );
+            await assert.rejects(() => outageClient.getHeaderAndMetadata(), /HTTP 500/);
+            assert.equal(headerOrDirFetches, 1);
+            // Once outage clears, SharedPromiseCache must NOT keep the rejected header Promise!
+            failAllNetwork = false;
+            const { header: hdr, metadata: meta } = await outageClient.getHeaderAndMetadata();
+            assert.ok(hdr.maxZoom >= 1);
+            const insp = inspectArchiveMetadata(meta, undefined, {});
+            outageClient.configureV02Lanes({
+                lanes: insp.v02Catalog!.lanes,
+                columnToLane: insp.v02Catalog!.columnToLane,
+                placeLaneIndex: insp.v02Catalog!.placeLaneIndex,
+                rowIdLaneIndex: insp.v02Catalog!.rowIdLaneIndex,
+                groupsColumnToLane: insp.v02Catalog!.groupsColumnToLane,
+                archiveMaxZoom: hdr.maxZoom,
+                rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+            });
+
+            // Now force root tile `0/0/0` to fail all 4 attempts -> enters `deadTiles`:
+            failAllNetwork = true;
+            capturedTimers.length = 0;
+            const fullBox = { minX: -1, maxX: 1, minY: -1, maxY: 1 };
+            outageClient.setRequestedColumns(['xy_u16', 'val_f32']);
+            outageClient.getVisibleTiles(fullBox, 0, false, true, true);
+            while ((outageClient as any).loadingTiles.size > 0) {
+                await new Promise((r) => origSetTimeout(r, 2));
+            }
+            for (const expectedDelay of [500, 1000, 2000]) {
+                const t = capturedTimers[capturedTimers.length - 1];
+                assert.equal(t.delay, expectedDelay);
+                t.cb();
+                outageClient.cacheChanged = false;
+                outageClient.getVisibleTiles(fullBox, 0, false, true, true);
+                while ((outageClient as any).loadingTiles.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+            }
+            assert.equal((outageClient as any).deadTiles.has('0/0/0'), true);
+
+            // Recovery path A: 15s cooldown expiry allows re-fetching `0/0/0` when network recovers!
+            failAllNetwork = false;
+            (outageClient as any).deadTileTimestamps.set('0/0/0', performance.now() - 16_000);
+            outageClient.getVisibleTiles(fullBox, 0, false, true, true);
+            while ((outageClient as any).loadingTiles.size > 0) {
+                await new Promise((r) => origSetTimeout(r, 2));
+            }
+            assert.equal((outageClient as any).deadTiles.has('0/0/0'), false);
+            assert.equal((outageClient as any).activeTiles.has('0/0/0'), true);
+
+            // Recovery path B: `resetFailedColumns` immediately clears `deadTiles` without waiting 15s!
+            (outageClient as any).deadTiles.add('1/0/0');
+            (outageClient as any).deadTileTimestamps.set('1/0/0', performance.now());
+            outageClient.resetFailedColumns(['val_f32']);
+            assert.equal((outageClient as any).deadTiles.has('1/0/0'), false);
+            outageClient.destroy();
+
+            // 3. 4-try `"area"` exponential backoff (500 / 1000 / 2000 ms) + column-reselection reset
+            //    + leaf-directory SharedPromiseCache eviction on local v0.2 Gaia archives when available:
+            const localGaiaSample = path.resolve(
+                __dirname,
+                '../../logs/assets/v02_test_files/p_gaia_sample.arrowtiles'
+            );
+            const localViews135m = path.resolve(
+                __dirname,
+                '../../logs/assets/v02_test_files/gaia_135m_views.arrowtiles'
+            );
+            if (fs.existsSync(localGaiaSample)) {
+                const sampleBuf = fs.readFileSync(localGaiaSample);
+                const sampleAb = sampleBuf.buffer.slice(
+                    sampleBuf.byteOffset,
+                    sampleBuf.byteOffset + sampleBuf.byteLength
+                );
+                // Discover `area.0` (`teff_gspphot`) Z=2 pieces so we can inject HTTP 500 specifically on Z=2 area pieces:
+                const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                    if (comp === Compression.None || (comp as number) === 1) return ab;
+                    if (comp === Compression.Gzip || (comp as number) === 2) {
+                        const out = zlib.gunzipSync(new Uint8Array(ab));
+                        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+                    }
+                    const out = zlibAny.zstdDecompressSync(new Uint8Array(ab));
+                    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+                };
+                const probeSrc = {
+                    getKey: () => 'probe_sample',
+                    getBytes: async (o: number, l: number) => ({ data: sampleAb.slice(o, o + l) }),
+                };
+                const probeCache = new SharedPromiseCache(64, true, decomp);
+                const probePm = new PMTiles(probeSrc, probeCache, decomp);
+                const sHdr = await probePm.getHeader();
+                const sMeta: any = await probePm.getMetadata();
+                const sInsp = inspectArchiveMetadata(sMeta, undefined, {});
+                const rootEntries = await probeCache.getDirectory(
+                    probeSrc,
+                    sHdr.rootDirectoryOffset,
+                    sHdr.rootDirectoryLength,
+                    sHdr
+                );
+                const areaMatch = sInsp.v02Catalog!.mode2AreaMatches['teff_gspphot']!;
+                assert.ok(areaMatch, 'expected Mode 2 teff_gspphot area grid match');
+                const z3AreaSpans: { start: number; end: number }[] = [];
+                for (const e of rootEntries) {
+                    if (e.runLength <= 0) continue;
+                    const lIdx = Math.floor(e.tileId / V02_LANE_STEP);
+                    const tId = e.tileId - lIdx * V02_LANE_STEP;
+                    if (
+                        (lIdx === areaMatch.gridLane || lIdx === areaMatch.sumLane) &&
+                        tId >= 21 &&
+                        tId <= 84
+                    ) {
+                        z3AreaSpans.push({
+                            start: sHdr.tileDataOffset + e.offset,
+                            end: sHdr.tileDataOffset + e.offset + e.length,
+                        });
+                    }
+                }
+                assert.ok(z3AreaSpans.length > 0);
+
+                let failZ3Area = false;
+                let z3AreaAttempts = 0;
+                const areaClient = new PMTilesClient(
+                    {
+                        key: 'v02_area_4try_backoff',
+                        getBytes: async (off, len) => {
+                            const end = off + len;
+                            if (
+                                failZ3Area &&
+                                z3AreaSpans.some((s) => off < s.end && s.start < end)
+                            ) {
+                                z3AreaAttempts++;
+                                throw new Error('HTTP 500 Z3 Area Outage');
+                            }
+                            return { data: sampleAb.slice(off, end) };
+                        },
+                    },
+                    [],
+                    { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+                );
+                await areaClient.getHeaderAndMetadata();
+                areaClient.configureV02Lanes({
+                    lanes: sInsp.v02Catalog!.lanes,
+                    columnToLane: sInsp.v02Catalog!.columnToLane,
+                    placeLaneIndex: sInsp.v02Catalog!.placeLaneIndex,
+                    rowIdLaneIndex: sInsp.v02Catalog!.rowIdLaneIndex,
+                    groupsColumnToLane: sInsp.v02Catalog!.groupsColumnToLane,
+                    mode2AreaMatches: sInsp.v02Catalog!.mode2AreaMatches,
+                    archiveMaxZoom: sHdr.maxZoom,
+                    rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                });
+                // Warm Z=0 points + Z=0..2 Tier-0 area grids first:
+                areaClient.setRequestedColumns(['xy_u16', 'teff_gspphot']);
+                areaClient.getVisibleTiles(fullBox, 0, false, true, true);
+                while ((areaClient as any).loadingTiles.size > 0) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                const renderedZ0 = ['0/0/0'] as const;
+                const fullNorm = { minU: 0, maxU: 1, minV: 0, maxV: 1 };
+                areaClient.syncMode2AreaGrids({
+                    colorField: 'teff_gspphot',
+                    colOrigin: 0,
+                    normBounds: fullNorm,
+                    targetAreaZ: 2,
+                    renderedPointKeys: renderedZ0,
+                });
+                while (areaClient.hasPendingAreaWork) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+
+                // Arm Z=3 Tier-1 area HTTP 500 and request `targetAreaZ = 3` on Galactic center `[0.45, 0.55]^2`:
+                failZ3Area = true;
+                capturedTimers.length = 0;
+                const qNorm = { minU: 0.45, maxU: 0.55, minV: 0.45, maxV: 0.55 };
+                areaClient.syncMode2AreaGrids({
+                    colorField: 'teff_gspphot',
+                    colOrigin: 0,
+                    normBounds: qNorm,
+                    targetAreaZ: 3,
+                    renderedPointKeys: renderedZ0,
+                });
+                // Wait for worker plan -> ensureAreaPieceFetched (Z=3) -> attempt 1 failure:
+                while (
+                    (areaClient as any).areaResolveInFlight || Boolean((areaClient as any).areaQueuedJob) ||
+                    (areaClient as any).areaFetchInflight.size > 0
+                ) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                const pairKey = `${areaMatch.gridLane}:${areaMatch.sumLane}`;
+                const bMap = (areaClient as any).areaBackoffByPair.get(pairKey) as Map<
+                    string,
+                    { attempts: number; nextRetryAt: number }
+                >;
+                assert.ok(bMap && bMap.size > 0, 'expected Z=3 area key in areaBackoffByPair');
+                const [firstKey, firstEntry] = Array.from(bMap.entries())[0];
+                assert.equal(firstEntry.attempts, 1);
+
+                // Drive attempts 2, 3, and 4 via the 500 / 1000 / 2000 ms exponential retry timers:
+                for (const expectedAttempt of [2, 3, 4]) {
+                    const batch = capturedTimers.filter((t) => !t.cleared);
+                    assert.ok(batch.length > 0);
+                    for (const t of batch) {
+                        t.cleared = true;
+                        t.cb();
+                    }
+                    areaClient.syncMode2AreaGrids({
+                        colorField: 'teff_gspphot',
+                        colOrigin: 0,
+                        normBounds: qNorm,
+                        targetAreaZ: 3,
+                        renderedPointKeys: renderedZ0,
+                    });
+                    while (
+                        (areaClient as any).areaFetchInflight.size > 0 ||
+                        (areaClient as any).areaResolveInFlight || Boolean((areaClient as any).areaQueuedJob)
+                    ) {
+                        await new Promise((r) => origSetTimeout(r, 2));
+                    }
+                    assert.equal(bMap.get(firstKey)?.attempts, expectedAttempt);
+                }
+                // After attempt 4, `hasPendingAreaWork` settles to `false` (0 retry storms at rest!):
+                assert.equal(areaClient.hasPendingAreaWork, false);
+
+                // Re-selecting the column (`resetFailedColumns(['teff_gspphot'])`) when the server recovers
+                // clears the exhausted 4-try backoff and promotes the view from Z=2 fallback to Z=3 fine grids!
+                failZ3Area = false;
+                areaClient.resetFailedColumns(['teff_gspphot']);
+                assert.equal(bMap.size, 0);
+                areaClient.syncMode2AreaGrids({
+                    colorField: 'teff_gspphot',
+                    colOrigin: 0,
+                    normBounds: qNorm,
+                    targetAreaZ: 3,
+                    renderedPointKeys: renderedZ0,
+                });
+                while (areaClient.hasPendingAreaWork) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+                const resolvedRegions: any[] = (areaClient as any).areaResolvedData?.regions ?? [];
+                assert.equal(
+                    resolvedRegions.some((r) => r.z === 3),
+                    true,
+                    'expected fine Z=3 area regions after resetFailedColumns recovery'
+                );
+                areaClient.destroy();
+            }
+
+            // 4. Multi-million-row leaf-directory `SharedPromiseCache` rejection eviction on `gaia_135m_views.arrowtiles`:
+            if (fs.existsSync(localViews135m)) {
+                const fd = fs.openSync(localViews135m, 'r');
+                try {
+                    let failLeafDirs = false;
+                    let leafDirReads = 0;
+                    let leafDirStart = -1;
+                    let leafDirEnd = -1;
+                    const leafClient = new PMTilesClient(
+                        {
+                            key: 'v02_leaf_dir_evict_135m',
+                            getBytes: async (off, len) => {
+                                if (
+                                    failLeafDirs &&
+                                    leafDirStart >= 0 &&
+                                    off < leafDirEnd &&
+                                    leafDirStart < off + len
+                                ) {
+                                    leafDirReads++;
+                                    throw new Error('HTTP 500 Leaf Directory Outage');
+                                }
+                                if (leafDirStart >= 0 && off < leafDirEnd && leafDirStart < off + len) {
+                                    leafDirReads++;
+                                }
+                                const buf = Buffer.alloc(len);
+                                const n = fs.readSync(fd, buf, 0, len, off);
+                                return {
+                                    data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + n),
+                                };
+                            },
+                        },
+                        [],
+                        { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+                    );
+                    const { header: lHdr, metadata: lMeta } =
+                        await leafClient.getHeaderAndMetadata();
+                    assert.ok(lHdr.leafDirectoryLength > 0, 'expected leaf directories on 135M archive');
+                    leafDirStart = lHdr.leafDirectoryOffset;
+                    leafDirEnd = lHdr.leafDirectoryOffset + lHdr.leafDirectoryLength;
+                    const lInsp = inspectArchiveMetadata(lMeta, undefined, {});
+                    leafClient.configureV02Lanes({
+                        lanes: lInsp.v02Catalog!.lanes,
+                        columnToLane: lInsp.v02Catalog!.columnToLane,
+                        placeLaneIndex: lInsp.v02Catalog!.placeLaneIndex,
+                        rowIdLaneIndex: lInsp.v02Catalog!.rowIdLaneIndex,
+                        groupsColumnToLane: lInsp.v02Catalog!.groupsColumnToLane,
+                        mode2AreaMatches: lInsp.v02Catalog!.mode2AreaMatches,
+                        archiveMaxZoom: lHdr.maxZoom,
+                        rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                    });
+                    // Find an actual populated piece inside a PMTiles leaf directory (`runLength === 0` in rootDir):
+                    const rootDir = await (leafClient as any).sharedCache.getDirectory(
+                        (leafClient as any).coreSource,
+                        lHdr.rootDirectoryOffset,
+                        lHdr.rootDirectoryLength,
+                        lHdr
+                    );
+                    const firstLeafPtr = rootDir.find((e: any) => e.runLength === 0);
+                    assert.ok(firstLeafPtr, 'expected at least one leaf directory pointer in rootDir');
+                    const leafLane = Math.floor(firstLeafPtr.tileId / V02_LANE_STEP);
+                    const deepTid = firstLeafPtr.tileId - leafLane * V02_LANE_STEP;
+                    const leafCtrl = new AbortController();
+                    failLeafDirs = true;
+                    await assert.rejects(
+                        () =>
+                            (leafClient as any).fetchSingleV02Piece(
+                                null,
+                                deepTid,
+                                leafLane,
+                                null,
+                                300,
+                                leafCtrl.signal,
+                                false,
+                                false
+                            ),
+                        /HTTP 500 Leaf Directory Outage/
+                    );
+                    assert.ok(leafDirReads >= 1);
+                    // When the outage ends, SharedPromiseCache must have evicted the rejected leaf directory Promise!
+                    failLeafDirs = false;
+                    const recoveredPiece = await (leafClient as any).fetchSingleV02Piece(
+                        null,
+                        deepTid,
+                        leafLane,
+                        null,
+                        300,
+                        leafCtrl.signal,
+                        false,
+                        false
+                    );
+                    assert.ok(
+                        recoveredPiece instanceof ArrayBuffer && recoveredPiece.byteLength > 0,
+                        'expected deep Z=8 piece fetch to succeed after leaf-directory SharedPromiseCache eviction'
+                    );
+                    leafClient.destroy();
+                } finally {
+                    fs.closeSync(fd);
+                }
+            }
+        } finally {
+            globalThis.setTimeout = origSetTimeout;
+            globalThis.clearTimeout = origClearTimeout;
             console.warn = origWarn;
             restoreWorker();
         }

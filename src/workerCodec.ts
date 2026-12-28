@@ -3165,6 +3165,17 @@ export function projectRowToAreaCell64(
 }
 
 /**
+ * Caps active on-screen `"area"` tile regions as a function of `cells` (`C`) so the active
+ * working set never thrashes Worker 0's `16 MiB` (`256`-grid) decoded `"area"` LRU cache
+ * (`C = 32` -> `160` tiles [`1.9 MiB`]; `C = 256` -> `10` tiles [`7.5 MiB`]).
+ */
+export function computeMaxAreaScreenTiles(cells: number): number {
+    const safeCells = Number.isFinite(cells) && cells >= 2 ? Math.trunc(cells) : 32;
+    const perGridEst = Math.max(12_288, safeCells * safeCells * 12);
+    return Math.min(160, Math.max(8, Math.floor((8 * 1024 * 1024) / perGridEst)));
+}
+
+/**
  * Walks the `[0, 1]^2` spatial quadtree over `normBounds` (`SPEC.md §7.5`) and selects a
  * pairwise-disjoint cover of `"area"` tile regions/quadrants, stepping into a child quadrant's
  * deeper `"area"` grid ONLY when that child has a ready `"area"` piece, clearing leaf quadrants
@@ -3180,6 +3191,7 @@ export function selectDisjointAreaRegions(params: {
     failedAreaKeys?: ReadonlySet<string>;
     renderedPointKeys: ReadonlySet<string>;
     knownEmptyPointKeys: ReadonlySet<string>;
+    cells?: number;
     maxScreenTiles?: number;
 }): {
     effectiveAreaZ: number;
@@ -3205,7 +3217,8 @@ export function selectDisjointAreaRegions(params: {
         return { effectiveAreaZ: 0, regions: [], distinctAreaTiles: [], neededTiles: [] };
     }
 
-    const maxTilesCap = params.maxScreenTiles ?? 160;
+    const maxTilesCap =
+        params.maxScreenTiles ?? computeMaxAreaScreenTiles(params.cells ?? 32);
     let effectiveAreaZ = Math.max(0, Math.min(archiveMaxZoom - 1, Math.trunc(params.targetAreaZ)));
     while (effectiveAreaZ > 0) {
         const nSide = 2 ** effectiveAreaZ;

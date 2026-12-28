@@ -1,6 +1,7 @@
 import { defineConfig, type Plugin } from 'vite';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compactWgslTemplates } from './scripts/viteWgslPlugin.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -73,7 +74,7 @@ function inlineWidgetWorkerPlugin(): Plugin {
 
 export default defineConfig({
     base: './',
-    plugins: [inlineWidgetWorkerPlugin()],
+    plugins: [compactWgslTemplates(), inlineWidgetWorkerPlugin()],
     worker: {
         format: 'es',
         rollupOptions: {

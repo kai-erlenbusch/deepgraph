@@ -605,6 +605,30 @@ export class ViewState {
         const cOrig = orig(this.colorField);
         const sOrig = orig(this.sizeField);
 
+        const cMinShifted = this.colorMin - cOrig;
+        const cMaxShifted = this.colorMax - cOrig;
+        const cLo = Math.min(cMinShifted, cMaxShifted);
+        const cHi = Math.max(cMinShifted, cMaxShifted);
+        const absCSpan = Math.max(1e-6, cHi - cLo);
+        let encLo = cLo - absCSpan;
+        let encHi = cHi + absCSpan;
+        if (this.colorField && this.colorField !== 'x_u16' && this.colorField !== 'y_u16') {
+            const st = session.summary.stats[this.colorField];
+            if (
+                st &&
+                st.type !== 'categorical' &&
+                Number.isFinite(st.min) &&
+                Number.isFinite(st.max)
+            ) {
+                const statLo = Math.min(st.min - cOrig, st.max - cOrig);
+                const statHi = Math.max(st.min - cOrig, st.max - cOrig);
+                encLo = Math.min(cLo, Math.max(cLo - 32.0 * absCSpan, statLo));
+                encHi = Math.max(cHi, Math.min(cHi + 32.0 * absCSpan, statHi));
+            }
+        }
+        const mode2EncMin = encLo;
+        const mode2EncSpan = Math.max(1e-6, encHi - encLo);
+
         const nextConfig = {
             x: {
                 field: mapped.internalXField,
@@ -635,6 +659,8 @@ export class ViewState {
             isOpticalPipeline: isOptical,
             computeMode,
             invertColorScale: this.invertScale,
+            mode2EncMin,
+            mode2EncSpan,
             pointShape: this.pointShape,
             maxDiscPixels: this.maxDiscPixels,
             lightBackground: this.lightBackground,

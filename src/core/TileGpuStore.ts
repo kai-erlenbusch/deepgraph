@@ -380,6 +380,7 @@ export interface GpuTileSlot {
     activeRows: number;
     inView: boolean;
     visible: boolean;
+    hasEverBeenVisible: boolean;
     tileOffsetX: number; // Float64 exact [0..1)
     tileOffsetY: number; // Float64 exact [0..1)
     tileScale: number;   // Float64 exact 2^-z
@@ -499,6 +500,9 @@ export class TileGpuStore {
     public lightBackground = false;
     public backgroundColorHex: number | null = null;
     public invertColorScale = false;
+    /** Unclamped `Mode 2` dynamic-range `[mode2EncMin, mode2EncMin + mode2EncSpan]` in `-colOrigins` units. */
+    public mode2EncMin = 0.0;
+    public mode2EncSpan = 1.0;
 
     // Phase 8b multiscale sizing & exposure state
     public pointSize = 1.0;
@@ -1019,7 +1023,7 @@ export class TileGpuStore {
         return this.getRequestedColumns();
     }
 
-    private isSlotReadyForCurrentAxes(slot: GpuTileSlot): boolean {
+    public isSlotReadyForCurrentAxes(slot: GpuTileSlot): boolean {
         if (slot.activeRows <= 0 || !slot.buffers.has('xy_u16')) return false;
         const hasCol = (field: string | undefined): boolean =>
             !this.isPayloadColumn(field) || slot.buffers.has(field);
@@ -1121,6 +1125,93 @@ export class TileGpuStore {
             }
         }
         return sum;
+    }
+
+    /** Returns keys of all in-view slots that have finished uploading required axis/channel buffers. */
+    public getReadyInViewTileKeys(): string[] {
+        const keys: string[] = [];
+        for (let i = 0; i < this.maxSlots; i++) {
+            const s = this.slots[i];
+            if (s && s.inView && s.activeRows > 0 && this.isSlotReadyForCurrentAxes(s)) {
+                keys.push(s.key);
+            }
+        }
+        return keys;
+    }
+
+    /**
+     * Atomically synchronizes `slot.visible` with the active `ResolvedAreaData` (`subtractedTileKeys`)
+     * so newly uploaded point tiles and updated `"area"` residuals appear on the exact same frame
+     * (`0` transient double-counting on zoom-in, `0` 1-frame missing-star dip on zoom-out, and
+     * `fadeAlpha = 1.0` [`spawnTime = -1e9`] when promoting tiles out of `"area"`).
+     */
+    public applyAreaHandoverVisibility(
+        areaData: {
+            regions: ReadonlyArray<{
+                normX0: number;
+                normX1: number;
+                normY0: number;
+                normY1: number;
+            }>;
+            subtractedTileKeys: ReadonlySet<string>;
+        } | null,
+        areaEligible = false
+    ): void {
+        const hasActiveRegions =
+            areaEligible && areaData !== null && areaData.regions.length > 0;
+        const overlapsAnyRegion = (s: GpuTileSlot): boolean => {
+            if (!areaData) return false;
+            const tx0 = s.tileOffsetX;
+            const tx1 = tx0 + s.tileScale;
+            const ty0 = s.tileOffsetY;
+            const ty1 = ty0 + s.tileScale;
+            for (let r = 0; r < areaData.regions.length; r++) {
+                const reg = areaData.regions[r];
+                if (
+                    tx1 > reg.normX0 + 1e-12 &&
+                    tx0 < reg.normX1 - 1e-12 &&
+                    ty1 > reg.normY0 + 1e-12 &&
+                    ty0 < reg.normY1 - 1e-12
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (let i = 0; i < this.maxSlots; i++) {
+            const s = this.slots[i];
+            if (!s) continue;
+            const ready = this.isSlotReadyForCurrentAxes(s);
+            if (!ready) {
+                s.visible = false;
+                continue;
+            }
+            if (!hasActiveRegions) {
+                s.visible = s.inView;
+                if (s.visible && !s.hasEverBeenVisible) {
+                    if (areaEligible) {
+                        s.spawnTime = -1e9;
+                    }
+                    s.hasEverBeenVisible = true;
+                }
+                continue;
+            }
+            const isSubtracted = areaData!.subtractedTileKeys.has(s.key);
+            if (s.inView) {
+                if (isSubtracted || !overlapsAnyRegion(s)) {
+                    if (!s.hasEverBeenVisible) {
+                        s.spawnTime = -1e9;
+                        s.hasEverBeenVisible = true;
+                    }
+                    s.visible = true;
+                } else {
+                    s.visible = false;
+                }
+            } else {
+                s.visible = isSubtracted && overlapsAnyRegion(s);
+            }
+        }
     }
 
     public getLiveTileGpuBytes(): number {
@@ -1300,6 +1391,7 @@ export class TileGpuStore {
                     activeRows: 0,
                     inView: true,
                     visible: false,
+                    hasEverBeenVisible: false,
                     tileOffsetX: 0,
                     tileOffsetY: 0,
                     tileScale: 1,
@@ -1341,6 +1433,7 @@ export class TileGpuStore {
                 this.ensureSlotSampleIndices(slot, tile.numRows);
                 slot.totalRows = tile.numRows;
                 slot.activeRows = Math.max(0, tile.numRows);
+                slot.hasEverBeenVisible = false;
                 slot.spawnTime = performance.now() * 0.001;
 
                 for (const col of activeCols) {

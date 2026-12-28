@@ -109,11 +109,13 @@ struct SlotUniforms {
 `;
 
 // Mode 2 (Per-Pixel Unbiased Mean Field):
-// Separated valSum in word0 and wSum in word1 (4-bit sub-unit fixed point: 1 kernel unit = 16u),
-// interval-gated at 2,097,152u (2,097,152 * 1,023 = 2,145,386,496 < 2^31 < 2^32, zero carry)
+// Separated valSum in word0 and wSum in word1 (3-bit sub-unit fixed point: 1 kernel unit = 8u),
+// 12-bit quantized value tU in [0..4095] across the archive's unclamped [mode2EncMin, mode2EncMin + mode2EncSpan],
+// interval-gated at 1,048,576u (1,048,576 * 4,095 = 4,293,918,720 < 2^32, preserving 18,724 stars/px capacity with zero carry)
 const SHARED_SPLATTING_MEAN_WGSL = /* wgsl */ `
-const MODE2_MAX_WSUM: u32 = 2097152u;
-const MODE2_W_UNIT: u32 = 16u;
+const MODE2_MAX_WSUM: u32 = 1048576u;
+const MODE2_W_UNIT: u32 = 8u;
+const MODE2_MAX_TU: u32 = 4095u;
 
 fn splat_mean_pixel(px: i32, py: i32, tNorm: f32, rawWeight: u32) {
     if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight) || rawWeight == 0u) {
@@ -131,6 +133,7 @@ fn splat_mean_pixel(px: i32, py: i32, tNorm: f32, rawWeight: u32) {
     }
     let claimedPrevW = atomicAdd(&accumBuf[base2 + 1u], weight);
     if (claimedPrevW >= MODE2_MAX_WSUM) {
+        // Roll back excess weight if saturated simultaneously
         atomicSub(&accumBuf[base2 + 1u], weight);
         return;
     }
@@ -138,7 +141,7 @@ fn splat_mean_pixel(px: i32, py: i32, tNorm: f32, rawWeight: u32) {
     if (w < weight) {
         atomicSub(&accumBuf[base2 + 1u], weight - w);
     }
-    let tU = min(u32(clamp(tNorm, 0.0, 1.0) * 1023.0 + 0.5), 1023u);
+    let tU = min(u32(clamp(tNorm, 0.0, 1.0) * f32(MODE2_MAX_TU) + 0.5), MODE2_MAX_TU);
     atomicAdd(&accumBuf[base2], tU * w);
 }
 `;
@@ -329,7 +332,7 @@ export class ComputeRasterizer {
         this.accumBuffer = this.device.createBuffer({
             label: 'ComputeRasterizer_AccumBuffer_2xU32',
             size: safeBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         });
 
         for (let i = 0; i < this.maxSlots; i++) {
@@ -666,6 +669,11 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     );
 }
 
+// Mode 0 (Additive Optical RGB Splatting — D10):
+// 16-bit channels in 2 x u32 (word0 = R16 | G16<<16, word1 = B16 | fluxTickets16<<16), scale 1.0 = 1024.0.
+// Reserves ticket = ceil(max(rU, gU, bU) / 16) (1..32) gated at <= 3840u (3840 * 16 = 61,440 < 65,535),
+// allowing up to 3,840 points/pixel (40x higher than 96-hit cap) with zero R16->G16/B16 carry and 0.0000% shimmer
+// even on 80+ SM discrete GPUs where hundreds of warps hit dense-core pixels concurrently.
 fn splat_optical_pixel(px: i32, py: i32, baseColor: vec3<f32>, safeAlpha: f32, exposure: f32) {
     if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight)) {
         return;
@@ -707,6 +715,13 @@ fn splat_optical_pixel(px: i32, py: i32, baseColor: vec3<f32>, safeAlpha: f32, e
     }
 }
 
+// Mode 1 (BOTH Categorical & Generic Numeric Log-Density — D10 + v0.1.1 Pushback #11):
+// - Categorical (isCat=true):
+//   - word0 = rSum_u16 | (wRgbSum_u16 << 16), word1 = gSum_u16 | (bSum_u16 << 16)
+//   - Q = 12.0 (64/64 unique palette colors), wRgb = max(1u, (w + 1u) >> 1u), interval-gated at
+//     wRgbSum < 5120u (5120 * 12 = 61,440 < 65,535 -> 2,560 center hits, zero carry, 0.0000% shimmer)
+// - Numeric (isCat=false):
+//   - word0 = exact 32-bit weighted hit count, word1 = sum(tU * wVal) gated at prevW < 1048576u
 fn splat_log_density_pixel(px: i32, py: i32, baseColor: vec3<f32>, tNorm: f32, w: u32, isCat: bool, isDiscShape: bool) {
     if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight) || w == 0u) {
         return;
@@ -758,6 +773,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     if (gid.x >= u.numPoints) {
         return;
     }
+    // 2048-element bijective Hilbert warp de-correlation (chunk-local for 262,144-row slices)
     let blockEnd = (gid.x & ~2047u) + 2048u;
     let scrambled = gid.x ^ ((gid.x & 31u) << 6u);
     let localI = select(gid.x, scrambled, blockEnd <= u.numPoints);
@@ -786,6 +802,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     let camSpanX = max(1e-12, u.camRight - u.camLeft);
     let camSpanY = max(1e-12, u.camTop - u.camBottom);
 
+    // 1. RTC-accurate coarse frustum culling (skipped during 2s axis transition)
     if (isXSpatial && isYSpatial && !isTransitioning) {
         let coarseRelX = u.rtcBaseX + select(rawX, rawY, xIsY16) * u.rtcStepX;
         let coarseFromTopY = u.rtcBaseY + select(rawY, rawX, yIsX16) * u.rtcStepY;
@@ -797,6 +814,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         }
     }
 
+    // 2. Sub-texel anti-aliasing jitter + normalized size / opt-in zoomReveal check
     let jitterX = (pcg_hash(i) - 0.5) / 65535.0;
     let jitterY = (pcg_hash(i + 12345u) - 0.5) / 65535.0;
     let subX = rawX + jitterX;
@@ -872,6 +890,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         );
     }
 
+    // 3b. Zero-SQL GPU Cross-Filter & 2D Brush/Lasso/Bitmask evaluation (in target axis space BEFORE 2s mix)
     if (filterU.header.x != 0u) {
         var filtCVal = 0.0;
         if (hasColorBuf) { filtCVal = colorBuf[i]; }
@@ -909,6 +928,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         return;
     }
 
+    // Smooth 2-second WGSL axis transition (D9)
     if (isTransitioning) {
         let prevIsXSpatial = (u.extraFlags & 131072u) != 0u;
         let prevIsYSpatial = (u.extraFlags & 262144u) != 0u;
@@ -973,6 +993,9 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     let cpx = clamp(i32(fx), 0, i32(u.screenWidth) - 1);
     let cpy = clamp(i32(fy), 0, i32(u.screenHeight) - 1);
 
+    // =========================================================================
+    // MODE 2: Per-Pixel Statistical Mean Field (Unclamped 12-bit Archive Range)
+    // =========================================================================
     if (u.mode == 2u) {
         let colorSrc2 = (u.flags >> 14u) & 3u;
         var val = 0.0;
@@ -991,10 +1014,8 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
             val = rawC;
         }
 
-        let rawCSpan = u.colorMax - u.colorMin;
-        let cSpan = select(rawCSpan, 1e-6, abs(rawCSpan) < 1e-6);
-        let tNorm = (val - u.colorMin) / cSpan;
-        let tEnc = clamp((tNorm - 0.5) / 3.0 + 0.5, 0.0, 1.0);
+        // u.overviewContrastT / u.deepHighlightT carry [mode2EncMin, mode2EncSpan] when u.mode != 0u
+        let tEnc = clamp((val - u.overviewContrastT) / max(1e-6, u.deepHighlightT), 0.0, 1.0);
 
         splat_mean_pixel(cpx, cpy, tEnc, 3u * MODE2_W_UNIT);
         if (u.kernelRadius >= 0.5) {
@@ -1018,6 +1039,9 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         return;
     }
 
+    // =========================================================================
+    // MODES 0 & 1: Additive Optical (0) & Log-Density Points (1)
+    // =========================================================================
     var colorVal = 0.0;
     if (hasColorBuf) {
         colorVal = colorBuf[i];
@@ -1102,6 +1126,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     let threshold = 1.0 / 255.0;
     let exposure = u.resolvedExposure;
 
+    // MODE 1 (Both Categorical AND Generic Numeric Points — D10 Resolve-Pass Log-Density & Priority 2 Crisp SDF Discs):
     if (u.mode == 1u) {
         if (fadeAlpha <= 0.02) {
             return;
@@ -1167,6 +1192,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         return;
     }
 
+    // MODE 0: Additive Optical RGB Splatting (16-bit R16/G16/B16 commutative accumulation)
     let subPivot0 = 1.35;
     if (diameterPx <= subPivot0) {
         let rawSubW = clamp((diameterPx / subPivot0) * (diameterPx / subPivot0), 0.02, 1.0);
@@ -1323,6 +1349,7 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     let w0 = accumBuf[base2];
     let w1 = accumBuf[base2 + 1u];
 
+    // Mode 1 Resolve (Categorical & Generic Numeric Log-Density — D10 + v0.1.1 Pushback #11 + Priority 2 Crisp Discs):
     if (u.mode == 1u) {
         let m1 = eval_mode1_lit_and_cov(w0, w1, isLightBg, isDiscShape, false, 1.0);
         if (m1.w < 0.0) {
@@ -1335,21 +1362,26 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(bg, 1.0);
     }
 
+    // Mode 2: Per-Pixel Unbiased Mean Field Resolve (12-bit unclamped archive range -> active color domain)
     if (u.mode == 2u) {
         if (w1 == 0u) {
             return vec4<f32>(bg, 1.0);
         }
-        let meanEnc = f32(w0) / (f32(w1) * 1023.0);
-        var meanT = clamp((meanEnc - 0.5) * 3.0 + 0.5, 0.0, 1.0);
+        let meanEnc = f32(w0) / (f32(w1) * 4095.0);
+        let meanVal = u.overviewContrastT + meanEnc * u.deepHighlightT;
+        let rawCSpan = u.colorMax - u.colorMin;
+        let cSpan = select(rawCSpan, 1e-6, abs(rawCSpan) < 1e-6);
+        var meanT = clamp((meanVal - u.colorMin) / cSpan, 0.0, 1.0);
         if ((u.extraFlags & 2u) != 0u) {
             meanT = 1.0 - meanT;
         }
         let scaleId = (u.flags >> 8u) & 15u;
         let col = eval_ramp(meanT, scaleId);
-        let coverage = smoothstep(0.0, 2.5, f32(w1) * 0.0625);
+        let coverage = smoothstep(0.0, 2.5, f32(w1) * 0.125);
         return vec4<f32>(mix(bg, col, coverage), 1.0);
     }
 
+    // Mode 0: 16-bit Optical RGB Resolve (scale 1024.0 — additive RGB bloom)
     let r = f32(min(w0 & 0xFFFFu, 1024u)) / 1024.0;
     let g = f32(min(w0 >> 16u, 1024u)) / 1024.0;
     let b = f32(min(w1 & 0xFFFFu, 1024u)) / 1024.0;
@@ -1363,6 +1395,8 @@ fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(clamp(bg + rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
+// Pass 1 of 2-pass context dim (unselectedOpacity > 0 in Mode 0 / Mode 1):
+// Resolves unselected background points desaturated at unselectedOpacity over opaque bg.
 @fragment
 fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     let px = min(u32(fragCoord.x), u.screenWidth - 1u);
@@ -1404,6 +1438,8 @@ fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> 
     return vec4<f32>(clamp(bg + mutedOpt * dimOp, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
+// Pass 2 of 2-pass context dim: Premultiplied-alpha foreground resolve (one / one-minus-src-alpha).
+// Outputs vec4(0.0) on empty pixels so Pass 1's dimmed context cloud is preserved with zero halos.
 @fragment
 fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
     let px = min(u32(fragCoord.x), u.screenWidth - 1u);
@@ -1433,13 +1469,16 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         if (w1 == 0u) {
             return vec4<f32>(0.0);
         }
-        let meanEnc = f32(w0) / (f32(w1) * 1023.0);
-        var meanT = clamp((meanEnc - 0.5) * 3.0 + 0.5, 0.0, 1.0);
+        let meanEnc = f32(w0) / (f32(w1) * 4095.0);
+        let meanVal = u.overviewContrastT + meanEnc * u.deepHighlightT;
+        let rawCSpan = u.colorMax - u.colorMin;
+        let cSpan = select(rawCSpan, 1e-6, abs(rawCSpan) < 1e-6);
+        var meanT = clamp((meanVal - u.colorMin) / cSpan, 0.0, 1.0);
         if ((u.extraFlags & 2u) != 0u) {
             meanT = 1.0 - meanT;
         }
         let col = eval_ramp(meanT, (u.flags >> 8u) & 15u);
-        let coverage = smoothstep(0.0, 2.5, f32(w1) * 0.0625);
+        let coverage = smoothstep(0.0, 2.5, f32(w1) * 0.125);
         return vec4<f32>(col * coverage, coverage);
     }
 
@@ -1628,6 +1667,10 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         }
     }
 
+    public getActiveAreaData(): ResolvedMode2AreaData | null {
+        return this.activeAreaData;
+    }
+
     public setAreaGridData(data: ResolvedMode2AreaData | null): void {
         if (this.disposed) return;
         if (!data || data.regions.length === 0 || data.cellsBuffer.byteLength === 0) {
@@ -1765,6 +1808,8 @@ fn area_main(
     let subX = select(axisX, axisY, swapped);
     let subY = select(axisY, axisX, swapped);
 
+    // Intra-tile / intra-subquadrant [minCell + 0.5, maxCell - 0.5] clamped bilinear interpolation
+    // over (remCount, remShiftedSum) so empty cells (remCount == 0) never bias neighbors toward zero.
     let cF = f32(C);
     let bx = areaDispatch[rBase + 10u];
     let by = areaDispatch[rBase + 11u];
@@ -1802,10 +1847,7 @@ fn area_main(
     }
 
     let val = (w00 * c00.y + w10 * c10.y + w01 * c01.y + w11 * c11.y) / bilerpCount;
-    let rawCSpan = u.colorMax - u.colorMin;
-    let cSpan = select(rawCSpan, 1e-6, abs(rawCSpan) < 1e-6);
-    let tNorm = (val - u.colorMin) / cSpan;
-    let tEnc = clamp((tNorm - 0.5) / 3.0 + 0.5, 0.0, 1.0);
+    let tEnc = clamp((val - u.overviewContrastT) / max(1e-6, u.deepHighlightT), 0.0, 1.0);
 
     splat_mean_pixel(i32(px), i32(py), tEnc, weight);
 }
@@ -1858,7 +1900,7 @@ fn area_main(
 
         const wKernel =
             (kernelRadius >= 2.5 ? 15.0 : kernelRadius >= 1.5 ? 11.0 : kernelRadius >= 0.5 ? 7.0 : 3.0) *
-            16.0;
+            8.0;
         const cells = data.cells;
 
         this.ensureAreaDispatchScratchWords(4 + data.regions.length * 12);
@@ -2368,8 +2410,8 @@ fn area_main(
             this.uniformU32[base + 30] = flags;
             this.uniformU32[base + 31] = dictLen;
 
-            this.uniformF32[base + 32] = overviewContrastT;
-            this.uniformF32[base + 33] = deepHighlightT;
+            this.uniformF32[base + 32] = isOptical ? overviewContrastT : tileStore.mode2EncMin;
+            this.uniformF32[base + 33] = isOptical ? deepHighlightT : tileStore.mode2EncSpan;
             this.uniformF32[base + 34] = tileStore.kernelRadius;
             this.uniformU32[base + 35] = extraFlags;
 

@@ -151,6 +151,7 @@ export class RenderLoop {
         if (!eligible) {
             session.clearMode2AreaActiveResult?.();
             this.computeRasterizer.clearAreaGridData?.();
+            store.applyAreaHandoverVisibility?.(null, false);
             return;
         }
 
@@ -177,21 +178,30 @@ export class RenderLoop {
             ? { minU: yN0, maxU: yN1, minV: xN0, maxV: xN1 }
             : { minU: xN0, maxU: xN1, minV: yN0, maxV: yN1 };
 
-        const renderedKeys: string[] = [];
-        for (let i = 0; i < store.maxSlots; i++) {
-            const s = store.slots[i];
-            if (s && s.visible && s.activeRows > 0) {
-                renderedKeys.push(s.key);
-            }
-        }
+        const readyInViewKeys = store.getReadyInViewTileKeys
+            ? store.getReadyInViewTileKeys()
+            : (() => {
+                  const keys: string[] = [];
+                  for (let i = 0; i < store.maxSlots; i++) {
+                      const s = store.slots[i];
+                      if (s && s.visible && s.activeRows > 0) keys.push(s.key);
+                  }
+                  return keys;
+              })();
 
         session.syncMode2AreaGrids?.({
             colorField: cf,
             colOrigin: store.colOrigins?.[cf] ?? 0,
             targetAreaZ: Math.max(currentZ + 1, Math.max(0, Math.floor(currentZoom)) + 1),
             normBounds,
-            renderedPointKeys: renderedKeys,
+            renderedPointKeys: readyInViewKeys,
         });
+
+        const activeArea = this.computeRasterizer.getActiveAreaData?.() ?? null;
+        store.applyAreaHandoverVisibility?.(
+            activeArea && activeArea.column === cf ? activeArea : null,
+            true
+        );
     }
 
     public resetViewCache(): void {
