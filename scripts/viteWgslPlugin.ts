@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Plugin } from 'vite';
 
 /**
@@ -23,9 +26,8 @@ const WGSL_PROTECTED_NAMES = new Set([
     'ae_hist',
     'ae_solve',
     'pick_main',
-    // Cross-module WGSL structs, bindings, helpers & constants
+    // Cross-module WGSL structs, bindings & helpers (FilterGpuResources <-> ComputeRasterizer / PickingLayer)
     'SlotUniforms',
-    'PaletteUniforms',
     'GlobalFilterUniforms',
     'SlotVisibilityMask',
     'filterU',
@@ -33,24 +35,14 @@ const WGSL_PROTECTED_NAMES = new Set([
     'egoRowMaskU',
     'slotMask',
     'egoSlotMask',
-    'palette',
-    'accumBuf',
-    'areaCells',
-    'areaDispatch',
-    'MODE2_W_UNIT',
-    'MODE2_MAX_TU',
-    'MODE2_MAX_WSUM',
-    'LINEAR_FLUX_MAX_U32',
-    'splat_mean_pixel',
-    'splat_linear_flux_pixel',
-    'unpack_rgb24',
-    'ramp5',
     'scaleId',
+    'ramp5',
     'pcg_hash',
     'project_non_spatial_rtc',
     'eval_lasso_contains',
     'eval_point_selected',
-    'eval_ramp',
+    'eval_user_filter_selected',
+    'eval_ego_slot_mask_selected',
     // WGSL builtins, types, address spaces & stdlib
     'position',
     'front_facing',
@@ -179,6 +171,18 @@ export function compactWgslTemplates(): Plugin {
         ['words', 'f8'],
     ]);
     let nextFieldIdx = 9;
+    const allWgslTokens = new Set<string>(WGSL_PROTECTED_NAMES);
+    const coreDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/core');
+    for (const fn of fs.readdirSync(coreDir)) {
+        if (!fn.endsWith('.ts')) continue;
+        const txt = fs.readFileSync(path.join(coreDir, fn), 'utf8');
+        for (const bm of txt.matchAll(/\/\*\s*wgsl\s*\*\/\s*`((?:\\`|[^`])*)`/g)) {
+            const clean = bm[1].replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+            for (const tm of clean.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
+                allWgslTokens.add(tm[0]);
+            }
+        }
+    }
 
     return {
         name: 'deepgraph-compact-wgsl',
@@ -188,7 +192,7 @@ export function compactWgslTemplates(): Plugin {
             if (!cleanId.endsWith('.ts')) return null;
 
             let out = code.replace(
-                /\blabel\s*:\s*(?:'(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore)[^']*'|`(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore)[^`]*`)\s*,?/g,
+                /\blabel\s*:\s*(?:'(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore|TileSlot|EdgeLayer|Highlight|Selection|Filter|Pick)[^']*'|`(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore|TileSlot|EdgeLayer|Highlight|Selection|Filter|Pick)[^`]*`)\s*,?/g,
                 ''
             );
 
@@ -210,6 +214,9 @@ export function compactWgslTemplates(): Plugin {
                 .replace(/\/\*[\s\S]*?\*\//g, ' ')
                 .replace(/\/\/[^\n]*/g, ' ');
 
+            const existingTokens = new Set<string>(
+                joinedWgsl.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []
+            );
             const fileFieldNames = new Set<string>(globalFieldMap.keys());
             for (const f of globalFieldMap.keys()) protectedSet.add(f);
 
@@ -222,7 +229,11 @@ export function compactWgslTemplates(): Plugin {
                     if (fName.length >= 3 && !WGSL_PROTECTED_NAMES.has(fName)) {
                         fileFieldNames.add(fName);
                         if (!globalFieldMap.has(fName)) {
-                            globalFieldMap.set(fName, 'f' + (nextFieldIdx++).toString(36));
+                            let candF = '';
+                            do {
+                                candF = 'f' + (nextFieldIdx++).toString(36);
+                            } while (existingTokens.has(candF) || WGSL_PROTECTED_NAMES.has(candF));
+                            globalFieldMap.set(fName, candF);
                         }
                     }
                 }
@@ -232,8 +243,11 @@ export function compactWgslTemplates(): Plugin {
                 bindingNames.push(bm[1]);
             }
 
-            const renameMap = new Map<string, string>();
+            const isSharedFilterFile = cleanId.replace(/\\/g, '/').endsWith('/FilterGpuResources.ts');
+            const varPrefix = isSharedFilterFile ? 'q' : 'v';
             let nextVarIdx = 0;
+            const localUsed = new Set<string>(allWgslTokens);
+            const renameMap = new Map<string, string>();
             const addIdent = (ident: string | undefined) => {
                 if (
                     !ident ||
@@ -243,7 +257,12 @@ export function compactWgslTemplates(): Plugin {
                 ) {
                     return;
                 }
-                renameMap.set(ident, 'v' + (nextVarIdx++).toString(36));
+                let candV = '';
+                do {
+                    candV = varPrefix + (nextVarIdx++).toString(36);
+                } while (localUsed.has(candV));
+                localUsed.add(candV);
+                renameMap.set(ident, candV);
             };
             for (const sn of structNames) addIdent(sn);
             for (const bn of bindingNames) addIdent(bn);
@@ -293,7 +312,8 @@ export function compactWgslTemplates(): Plugin {
                             .replace(/\bvec([234])<f32>/g, 'vec$1f')
                             .replace(/\bvec([234])<u32>/g, 'vec$1u')
                             .replace(/\bvec([234])<i32>/g, 'vec$1i')
-                            .replace(/(?<![.\w])(\d+)\.0(?![0-9eEfFhH_A-Za-z])/g, '$1.');
+                            .replace(/(?<![.\w])(\d+)\.0(?![0-9eEfFhH_A-Za-z])/g, '$1.')
+                            .replace(/(?<![.\w])0\.(\d)/g, '.$1');
                         chunk = chunk.replace(
                             /\b(struct\s+[A-Za-z_][A-Za-z0-9_]*\s*\{)([^}]*)(\})/g,
                             (_sm, head: string, members: string, tail: string) => {
@@ -319,7 +339,7 @@ export function compactWgslTemplates(): Plugin {
                         parts[i] = chunk
                             .replace(/ ?(->|<<|>>|<=|>=|==|!=|&&|\|\|) ?/g, '$1')
                             .replace(/ ?([{}()[\];,:*\/%^]) ?/g, '$1')
-                            .replace(/ ?([=+&|<>]) (?![-=+&|<>])/g, '$1');
+                            .replace(/ ?([-=+&|<>]) (?![-=+&|<>])/g, '$1');
                     }
                     return '`' + parts.join('').trim() + '`';
                 }

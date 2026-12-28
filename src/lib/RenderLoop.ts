@@ -232,14 +232,16 @@ export class RenderLoop {
             });
         }
         const activeArea = this.computeRasterizer.getActiveAreaData?.() ?? null;
-        store.applyAreaHandoverVisibility?.(
+        const matchedArea =
             activeArea &&
-                (activeArea.areaKind ?? 'mode2') === expKind &&
-                activeArea.column === expCol
+            (activeArea.areaKind ?? 'mode2') === expKind &&
+            activeArea.column === expCol
                 ? activeArea
-                : null,
-            true
-        );
+                : null;
+        if (activeArea && !matchedArea) {
+            this.computeRasterizer.clearAreaGridData?.();
+        }
+        store.applyAreaHandoverVisibility?.(matchedArea, true);
     }
 
     public resetViewCache(): void {

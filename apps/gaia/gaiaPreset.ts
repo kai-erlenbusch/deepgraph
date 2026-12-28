@@ -67,6 +67,42 @@ export const GAIA_OPTICAL_TONE: OpticalToneMapping = {
     },
 };
 
+/**
+ * True-Light physical linear-flux + live GPU Lupton `arcsinh` tone-mapping profile (`Column C` / `P0`)
+ * for `.arrowtiles v0.2` Gaia archives with 2-magnitude split `"area"` grids (`SPEC.md §7.5.4`).
+ */
+export const GAIA_TRUE_LIGHT_OPTICAL_TONE: OpticalToneMapping = {
+    fluxModel: {
+        pow10: -0.4,
+        brightCompression: true,
+        brightKnee: {
+            base: 6.5,
+            log10ZoomSlope: 7.6,
+            limit: 20.3,
+            exponent: 0.4,
+            deepZoomLog10Range: [1.6, 2.5],
+            minGate: 0.4,
+        },
+        psf: {
+            baseSigma: 0.42,
+            deepSigmaAdd: 0.25,
+            brightGrow: 0.12,
+            maxSigma: 4.0,
+        },
+    },
+    arcsinhStretch: {
+        gamma: 2.1,
+        saturation: 2.7,
+        blackPoint: 0.8,
+        whiteRange: 4.0,
+        peakWeight: 0.6,
+        stretchK: 0.4,
+        maxK: 60.0,
+        topScale: 0.68,
+        highlightKnee: 0.8,
+    },
+};
+
 export const GAIA_FALLBACK_STATS: Record<string, { min: number; max: number }> = {
     phot_g_mean_mag: { min: 0.0, max: 21.0 },
     abs_m: { min: -2.0, max: 18.0 },
@@ -109,6 +145,26 @@ export const GAIA_DEMO_PRESET: DeepgraphPreset = {
     },
 };
 
+export const GAIA_V02_DEMO_PRESET: DeepgraphPreset = {
+    ...GAIA_DEMO_PRESET,
+    defaultEncoding: {
+        pipeline: 'optical',
+        flipY: false,
+        color: {
+            field: 'bp_rp',
+            scale: GAIA_BLACKBODY_STOPS,
+            domain: [-5.0, 5.0],
+        },
+        size: {
+            field: 'phot_g_mean_mag',
+            domain: [21.0, 0.0],
+            zoomReveal: null,
+        },
+        opticalTone: GAIA_TRUE_LIGHT_OPTICAL_TONE,
+        exposure: 'auto',
+    },
+};
+
 export function isGaiaSourceHint(source: TileSource): boolean {
     let rawName = '';
     if (typeof source === 'string') {
@@ -130,13 +186,38 @@ export function isGaiaMetadata(rawMetadata: Record<string, any> | undefined): bo
         typeof rawMetadata.view === 'object' && rawMetadata.view !== null
             ? rawMetadata.view
             : rawMetadata;
-    return viewObj?.mode === 'Gaia Baseline';
+    if (viewObj?.mode === 'Gaia Baseline') return true;
+    const stats = rawMetadata.stats;
+    return Boolean(
+        stats &&
+            typeof stats === 'object' &&
+            Object.prototype.hasOwnProperty.call(stats, 'phot_g_mean_mag') &&
+            Object.prototype.hasOwnProperty.call(stats, 'bp_rp')
+    );
+}
+
+export function hasGaiaV02SplitFluxArea(rawMetadata: Record<string, any> | undefined): boolean {
+    const grids = rawMetadata?.area?.grids;
+    if (!Array.isArray(grids)) return false;
+    return grids.some(
+        (g: any) =>
+            g &&
+            typeof g === 'object' &&
+            g.split?.column === 'phot_g_mean_mag' &&
+            Array.isArray(g.sums) &&
+            g.sums.some(
+                (s: any) =>
+                    (s?.column === undefined || s?.column === null) &&
+                    s?.weight?.column === 'phot_g_mean_mag'
+            )
+    );
 }
 
 /** Preset resolver invoked inside `DatasetSession.open()` right after reading archive metadata. */
 export const resolveDemoPreset: DeepgraphPresetResolver = (rawMetadata, source) => {
-    if (isGaiaSourceHint(source) || isGaiaMetadata(rawMetadata as Record<string, any>)) {
-        return GAIA_DEMO_PRESET;
+    const meta = rawMetadata as Record<string, any>;
+    if (isGaiaSourceHint(source) || isGaiaMetadata(meta)) {
+        return hasGaiaV02SplitFluxArea(meta) ? GAIA_V02_DEMO_PRESET : GAIA_DEMO_PRESET;
     }
     return undefined;
 };
@@ -178,7 +259,8 @@ export interface ScienceLensApplication {
 export function buildScienceLensPatch(
     lens: string,
     gaiaMagCol: string,
-    currentAggregationLabel: string
+    currentAggregationLabel: string,
+    useTrueLight = false
 ): ScienceLensApplication {
     if (lens === 'Sky in Colour (G, BP-RP)') {
         return {
@@ -197,8 +279,9 @@ export function buildScienceLensPatch(
                 sizeField: gaiaMagCol,
                 sizeMin: 21.0,
                 sizeMax: 0.0,
-                sizeZoomReveal: GAIA_ZOOM_REVEAL,
-                opticalTone: GAIA_OPTICAL_TONE,
+                sizeZoomReveal: useTrueLight ? null : GAIA_ZOOM_REVEAL,
+                opticalTone: useTrueLight ? GAIA_TRUE_LIGHT_OPTICAL_TONE : GAIA_OPTICAL_TONE,
+                ...(useTrueLight ? { exposure: 'auto' as const } : {}),
                 lightBackground: false,
                 invertScale: false,
             },

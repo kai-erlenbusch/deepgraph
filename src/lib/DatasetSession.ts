@@ -170,8 +170,8 @@ export class DatasetSession {
             if (v02Catalog) {
                 if (v02Catalog.skippedLanes.length > 0) {
                     console.warn(
-                        `[ArrowTiles] Skipping unknown v0.2 lanes: ${v02Catalog.skippedLanes
-                            .map((l) => `${l.name}(${l.kind})`)
+                        `[ArrowTiles] Skipping ${v02Catalog.skippedLanes.length} unknown v0.2 lane(s): ${v02Catalog.skippedLanes
+                            .map((l) => `#${l.index} '${l.name}' (kind='${l.kind}')`)
                             .join(', ')}`
                     );
                 }

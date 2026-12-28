@@ -5,14 +5,18 @@ import type {
     DatasetMetadataSummary,
     DeepgraphPlot,
     InteractionMode,
+    OpticalToneMapping,
     PointHitEvent,
     TelemetrySnapshot,
     ViewOptionsPatch,
 } from '../../src/index.ts';
 import {
     buildScienceLensPatch,
+    GAIA_OPTICAL_TONE,
     GAIA_SCIENCE_LENS_NAMES,
+    GAIA_TRUE_LIGHT_OPTICAL_TONE,
     GAIA_UNBUILT_ARCHIVE_VIEWS,
+    GAIA_ZOOM_REVEAL,
 } from './gaiaPreset.ts';
 
 const SPATIAL_X_OPTION = '(Spatial X)';
@@ -282,6 +286,8 @@ export class ControlsPanel {
             : schemaFields.includes('abs_m')
               ? 'abs_m'
               : schemaFields[0] ?? 'x';
+        const hasV02SplitFlux = Boolean(summary.splitAreaColumns?.includes(gaiaMagCol));
+        const initTrueLight = Boolean(vs.opticalTone?.fluxModel);
 
         let activeCustomStops: CustomColorStops | null = Array.isArray(vs.colorScale)
             ? vs.colorScale
@@ -309,6 +315,10 @@ export class ControlsPanel {
             sizeMax: vs.sizeMax,
             sizeZoomReveal: vs.sizeZoomReveal,
             opticalTone: vs.opticalTone,
+            trueLightFlux: initTrueLight,
+            contrastGamma: vs.opticalTone?.arcsinhStretch?.gamma ?? 2.1,
+            colorSaturation: vs.opticalTone?.arcsinhStretch?.saturation ?? 2.7,
+            brightStarCompression: vs.opticalTone?.fluxModel?.brightCompression ?? true,
             flipY: vs.flipY,
             pointSize: vs.pointSize,
             zoomBalance: vs.zoomBalance,
@@ -350,6 +360,44 @@ export class ControlsPanel {
             return state.colorScaleLabel as ColorScaleName;
         };
 
+        const buildEffectiveOpticalTone = (): OpticalToneMapping | null => {
+            if (state.trueLightFlux) {
+                const baseFm =
+                    state.opticalTone?.fluxModel ?? GAIA_TRUE_LIGHT_OPTICAL_TONE.fluxModel!;
+                const baseSt =
+                    state.opticalTone?.arcsinhStretch ??
+                    GAIA_TRUE_LIGHT_OPTICAL_TONE.arcsinhStretch ??
+                    {};
+                return {
+                    fluxModel: {
+                        ...baseFm,
+                        brightCompression: state.brightStarCompression,
+                    },
+                    arcsinhStretch: {
+                        ...baseSt,
+                        gamma: state.contrastGamma,
+                        saturation: state.colorSaturation,
+                    },
+                };
+            }
+            if (state.opticalTone && !state.opticalTone.fluxModel) {
+                return state.opticalTone;
+            }
+            return isGaia ? GAIA_OPTICAL_TONE : null;
+        };
+
+        const syncToneStateFromPatch = (ot: OpticalToneMapping | null | undefined) => {
+            state.opticalTone = ot ?? null;
+            if (ot?.fluxModel) {
+                state.trueLightFlux = true;
+                state.contrastGamma = ot.arcsinhStretch?.gamma ?? 2.1;
+                state.colorSaturation = ot.arcsinhStretch?.saturation ?? 2.7;
+                state.brightStarCompression = ot.fluxModel.brightCompression ?? true;
+            } else if (ot) {
+                state.trueLightFlux = false;
+            }
+        };
+
         const pushStateToPlot = () => {
             const isOpticalBaseline = state.mode === 'Gaia Baseline';
             const isCat = Boolean(this.plot.getCategories(state.colorField));
@@ -357,6 +405,10 @@ export class ControlsPanel {
                 !isCat && state.aggregationMode === 'Mean Field (Per-Pixel Mean)'
                     ? 'mean_field'
                     : 'points';
+            const effOpticalTone = isOpticalBaseline ? buildEffectiveOpticalTone() : null;
+            if (isOpticalBaseline) {
+                state.opticalTone = effOpticalTone;
+            }
 
             const patch: ViewOptionsPatch = {
                 pipeline: isOpticalBaseline ? 'optical' : 'cartesian',
@@ -374,8 +426,12 @@ export class ControlsPanel {
                 sizeField: state.sizeField,
                 sizeMin: state.sizeMin,
                 sizeMax: state.sizeMax,
-                sizeZoomReveal: isOpticalBaseline ? state.sizeZoomReveal : null,
-                opticalTone: isOpticalBaseline ? state.opticalTone : null,
+                sizeZoomReveal: isOpticalBaseline
+                    ? state.trueLightFlux
+                        ? null
+                        : state.sizeZoomReveal ?? (isGaia ? GAIA_ZOOM_REVEAL : null)
+                    : null,
+                opticalTone: effOpticalTone,
                 flipY: state.flipY,
                 pointSize: state.pointSize,
                 zoomBalance: state.zoomBalance,
@@ -416,7 +472,12 @@ export class ControlsPanel {
 
         const applyScienceLens = (lens: string) => {
             state.scienceLens = lens;
-            const app = buildScienceLensPatch(lens, gaiaMagCol, state.aggregationMode);
+            const app = buildScienceLensPatch(
+                lens,
+                gaiaMagCol,
+                state.aggregationMode,
+                hasV02SplitFlux || state.trueLightFlux
+            );
             state.mode = app.modeLabel;
             if (app.aggregationLabel) {
                 state.aggregationMode =
@@ -453,7 +514,13 @@ export class ControlsPanel {
                 state.sizeZoomReveal = app.patch.sizeZoomReveal ?? null;
             }
             if ('opticalTone' in app.patch) {
-                state.opticalTone = app.patch.opticalTone ?? null;
+                syncToneStateFromPatch(app.patch.opticalTone);
+            }
+            if (app.patch.exposure !== undefined) {
+                state.autoExposure = app.patch.exposure === 'auto';
+                if (typeof app.patch.exposure === 'number') {
+                    state.exposureValue = app.patch.exposure;
+                }
             }
             if (app.patch.smoothingKernel !== undefined) {
                 state.smoothingKernel = app.patch.smoothingKernel;
@@ -681,14 +748,6 @@ export class ControlsPanel {
 
         const multiscaleFolder = gui.addFolder('Multiscale & Tone Mapping');
         multiscaleFolder
-            .add(state, 'pointSize', 0.25, 3.0, 0.05)
-            .name('Point Size')
-            .onChange(pushStateToPlot);
-        multiscaleFolder
-            .add(state, 'zoomBalance', 0.0, 0.6, 0.02)
-            .name('Zoom Balance')
-            .onChange(pushStateToPlot);
-        multiscaleFolder
             .add(state, 'autoExposure')
             .name('Auto Exposure')
             .onChange(pushStateToPlot);
@@ -702,6 +761,41 @@ export class ControlsPanel {
                 }
                 pushStateToPlot();
             });
+        if (isGaia || initTrueLight) {
+            const pushTrueLightTone = () => {
+                if (!state.trueLightFlux) {
+                    state.trueLightFlux = true;
+                    if (this.gui) {
+                        this.gui.controllersRecursive().forEach((c: any) => c.updateDisplay());
+                    }
+                }
+                pushStateToPlot();
+            };
+            multiscaleFolder
+                .add(state, 'trueLightFlux')
+                .name('True-Light Flux')
+                .onChange(pushStateToPlot);
+            multiscaleFolder
+                .add(state, 'contrastGamma', 0.8, 3.5, 0.05)
+                .name('Contrast Gamma')
+                .onChange(pushTrueLightTone);
+            multiscaleFolder
+                .add(state, 'colorSaturation', 0.5, 4.0, 0.05)
+                .name('Color Saturation')
+                .onChange(pushTrueLightTone);
+            multiscaleFolder
+                .add(state, 'brightStarCompression')
+                .name('Bright-Star Compression')
+                .onChange(pushTrueLightTone);
+        }
+        multiscaleFolder
+            .add(state, 'pointSize', 0.25, 3.0, 0.05)
+            .name('Point Size')
+            .onChange(pushStateToPlot);
+        multiscaleFolder
+            .add(state, 'zoomBalance', 0.0, 0.6, 0.02)
+            .name('Zoom Balance')
+            .onChange(pushStateToPlot);
         multiscaleFolder
             .add(state, 'autoOpacity')
             .name('Auto Opacity')

@@ -489,7 +489,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 const msg =
                     event?.error?.message ?? String(event?.error ?? 'Unknown WebGPU error');
                 const err = new Error(`WebGPU VRAM Crash: ${msg}`);
-                console.error('WebGPU uncapturederror:', event?.error);
+                console.error('WebGPU uncapturederror:', msg);
                 this.emit('error', err);
             };
             device.addEventListener('uncapturederror', this.boundUncapturedError);
@@ -1170,25 +1170,7 @@ export class ViewerLayer implements DeepgraphPlot {
         session.setAreaDataListener((areaData) => {
             if (this.destroyed || this.session !== session) return;
             this.computeRasterizer.setAreaGridData(areaData);
-            const activeArea = this.computeRasterizer.getActiveAreaData();
-            const cf = this.tileStore.currentConfig.color.field;
-            const sf = this.tileStore.currentConfig.size.field;
-            const fm = this.tileStore.opticalTone?.fluxModel;
-            const isM0 =
-                this.tileStore.isLinearFluxMode0 &&
-                Boolean(fm && session.getMode0SplitAreaMatch(sf, fm.pow10));
-            const isM2 =
-                this.tileStore.computeMode === 2 && Boolean(session.getMode2AreaMatch(cf));
-            const matchedArea =
-                activeArea &&
-                (isM0
-                    ? activeArea.areaKind === 'mode0_split' && activeArea.column === sf
-                    : isM2 &&
-                      (activeArea.areaKind ?? 'mode2') === 'mode2' &&
-                      activeArea.column === cf)
-                    ? activeArea
-                    : null;
-            this.tileStore.applyAreaHandoverVisibility(matchedArea, isM0 || isM2);
+            this.syncActiveAreaHandover(false);
             this.renderLoop.markDirty();
         });
         const rawHoverFields =
@@ -2004,6 +1986,40 @@ export class ViewerLayer implements DeepgraphPlot {
         this.renderLoop.markDirty();
     }
 
+    private syncActiveAreaHandover(clearOnMismatch: boolean): void {
+        const session = this.session;
+        if (!session) return;
+        const activeArea = this.computeRasterizer.getActiveAreaData();
+        if (clearOnMismatch && !activeArea) return;
+        const cf = this.tileStore.currentConfig.color.field;
+        const sf = this.tileStore.currentConfig.size.field;
+        const fm = this.tileStore.opticalTone?.fluxModel;
+        const ready = !this.tileStore.hasPendingLanesState;
+        const isM0 =
+            ready &&
+            this.tileStore.isLinearFluxMode0 &&
+            Boolean(fm && session.getMode0SplitAreaMatch(sf, fm.pow10));
+        const isM2 =
+            ready &&
+            !this.tileStore.isOpticalPipeline &&
+            this.tileStore.computeMode === 2 &&
+            Boolean(session.getMode2AreaMatch(cf));
+        const matched =
+            activeArea &&
+            (isM0
+                ? activeArea.areaKind === 'mode0_split' && activeArea.column === sf
+                : isM2 && (activeArea.areaKind ?? 'mode2') === 'mode2' && activeArea.column === cf)
+                ? activeArea
+                : null;
+        if (clearOnMismatch && !matched) {
+            session.clearMode2AreaActiveResult();
+            this.computeRasterizer.clearAreaGridData();
+            this.tileStore.applyAreaHandoverVisibility(null, false);
+        } else if (!clearOnMismatch) {
+            this.tileStore.applyAreaHandoverVisibility(matched, isM0 || isM2);
+        }
+    }
+
     private commitViewStateChange(
         prevSpatialX: boolean,
         prevSpatialY: boolean,
@@ -2023,6 +2039,7 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!storeHoldsPendingAxisChange(this.tileStore)) {
             this.deferredViewOp = null;
         }
+        this.syncActiveAreaHandover(true);
         this.syncCameraBaseZoom();
         if (
             forceCache ||

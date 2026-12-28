@@ -279,6 +279,7 @@ export class ComputeRasterizer {
     public autoExpParamsU32 = new Uint32Array(this.autoExpParamsBuf);
     public autoExpParamsF32 = new Float32Array(this.autoExpParamsBuf);
     public autoExpSolved = false;
+    public autoExpCamKey = '';
 
     private width = 0;
     private height = 0;
@@ -402,6 +403,7 @@ export class ComputeRasterizer {
             this.accumBuffer = null;
         }
         this.autoExpSolved = false;
+        this.autoExpCamKey = '';
         if (this.autoExpBlurBuffer) {
             this.autoExpBlurBuffer.destroy();
             this.autoExpBlurBuffer = null;
@@ -410,6 +412,7 @@ export class ComputeRasterizer {
             this.autoExpStateBuffer.destroy();
             this.autoExpStateBuffer = null;
             this.autoExpSolved = false;
+        this.autoExpCamKey = '';
         }
         this.autoExpBindGroup = null;
 
@@ -439,6 +442,7 @@ export class ComputeRasterizer {
             });
             if (!this.autoExpStateBuffer) {
                 this.autoExpSolved = false;
+        this.autoExpCamKey = '';
                 this.autoExpStateBuffer = this.device.createBuffer({
                     label: 'ComputeRasterizer_AutoExpState_U32',
                     size: AUTO_EXP_STATE_BYTES,
@@ -454,7 +458,20 @@ export class ComputeRasterizer {
             this.slotBindGroups[i] = null;
         }
         this.areaBindGroup = null;
+        this.rebuildResolveBindGroup();
+    }
 
+    private rebuildResolveBindGroup(): void {
+        if (
+            !this.device ||
+            !this.uniformBuffer ||
+            !this.accumBuffer ||
+            !this.paletteBuffer ||
+            !this.dummyStorageBuffer ||
+            !this.filterResources?.globalFilterBuffer
+        ) {
+            return;
+        }
         this.resolveBindGroup = this.device.createBindGroup({
             layout: this.resolveBindGroupLayout,
             entries: [
@@ -486,35 +503,7 @@ export class ComputeRasterizer {
             this.slotBindGroups[i] = null;
         }
         this.areaBindGroup = null;
-        if (
-            this.accumBuffer &&
-            this.paletteBuffer &&
-            this.dummyStorageBuffer &&
-            this.filterResources?.globalFilterBuffer
-        ) {
-            this.resolveBindGroup = this.device.createBindGroup({
-                layout: this.resolveBindGroupLayout,
-                entries: [
-                    {
-                        binding: 0,
-                        resource: {
-                            buffer: this.uniformBuffer,
-                            offset: 0,
-                            size: UNIFORM_BINDING_SIZE,
-                        },
-                    },
-                    { binding: 1, resource: { buffer: this.accumBuffer } },
-                    { binding: 2, resource: { buffer: this.filterResources.globalFilterBuffer } },
-                    { binding: 3, resource: { buffer: this.paletteBuffer } },
-                    {
-                        binding: 4,
-                        resource: {
-                            buffer: this.autoExpStateBuffer ?? this.dummyStorageBuffer,
-                        },
-                    },
-                ],
-            });
-        }
+        this.rebuildResolveBindGroup();
     }
 
     private createPipelines(): void {
@@ -1700,56 +1689,27 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             bindGroupLayouts: [this.resolveBindGroupLayout],
         });
 
-        this.resolvePipeline = this.device.createRenderPipeline({
-            label: 'ComputeRasterizer_ResolvePipeline',
-            layout: resolveLayout,
-            vertex: { module: resolveModule, entryPoint: 'vs_main' },
-            fragment: {
-                module: resolveModule,
-                entryPoint: 'fs_main',
-                targets: [{ format: this.canvasFormat }],
-            },
-            primitive: { topology: 'triangle-list' },
-        });
-
-        this.resolveDimBgPipeline = this.device.createRenderPipeline({
-            label: 'ComputeRasterizer_ResolveDimBgPipeline',
-            layout: resolveLayout,
-            vertex: { module: resolveModule, entryPoint: 'vs_main' },
-            fragment: {
-                module: resolveModule,
-                entryPoint: 'fs_dim_bg',
-                targets: [{ format: this.canvasFormat }],
-            },
-            primitive: { topology: 'triangle-list' },
-        });
-
-        this.resolveFgOverlayPipeline = this.device.createRenderPipeline({
-            label: 'ComputeRasterizer_ResolveFgOverlayPipeline',
-            layout: resolveLayout,
-            vertex: { module: resolveModule, entryPoint: 'vs_main' },
-            fragment: {
-                module: resolveModule,
-                entryPoint: 'fs_fg_overlay',
-                targets: [
-                    {
-                        format: this.canvasFormat,
-                        blend: {
-                            color: {
-                                srcFactor: 'one',
-                                dstFactor: 'one-minus-src-alpha',
-                                operation: 'add',
-                            },
-                            alpha: {
-                                srcFactor: 'one',
-                                dstFactor: 'one-minus-src-alpha',
-                                operation: 'add',
-                            },
-                        },
-                    },
-                ],
-            },
-            primitive: { topology: 'triangle-list' },
+        const mkResPipe = (entryPoint: string, blend?: GPUBlendState) =>
+            this.device.createRenderPipeline({
+                layout: resolveLayout,
+                vertex: { module: resolveModule, entryPoint: 'vs_main' },
+                fragment: {
+                    module: resolveModule,
+                    entryPoint,
+                    targets: [{ format: this.canvasFormat, ...(blend ? { blend } : {}) }],
+                },
+                primitive: { topology: 'triangle-list' },
+            });
+        const pmBlend: GPUBlendComponent = {
+            srcFactor: 'one',
+            dstFactor: 'one-minus-src-alpha',
+            operation: 'add',
+        };
+        this.resolvePipeline = mkResPipe('fs_main');
+        this.resolveDimBgPipeline = mkResPipe('fs_dim_bg');
+        this.resolveFgOverlayPipeline = mkResPipe('fs_fg_overlay', {
+            color: pmBlend,
+            alpha: pmBlend,
         });
     }
 
@@ -2760,7 +2720,7 @@ fn area_main(
 
         const runSplat = (ep: SplatEntry) => {
             if (activeSlots.length === 0) return;
-            const p = encoder.beginComputePass();
+            const p = encoder.beginComputePass({ label: 'Splat' });
             p.setPipeline(this.getSplatPipeline(ep));
             for (const item of activeSlots) {
                 p.setBindGroup(0, item.bindGroup, [
@@ -2797,7 +2757,14 @@ fn area_main(
             encoder.clearBuffer(this.accumBuffer);
             runSplat('main_unselected');
             if (fluxParams) {
-                encodeAutoExposurePass(this, encoder, tileStore, fluxParams.fluxToU32Scale);
+                encodeAutoExposurePass(
+                    this,
+                    encoder,
+                    camera,
+                    tileStore,
+                    fluxParams.fluxToU32Scale,
+                    activeSlots.length > 0
+                );
             }
             runResolve(this.resolveDimBgPipeline, true);
             if (beforeForegroundPass) {
@@ -2809,6 +2776,7 @@ fn area_main(
         } else {
             encoder.clearBuffer(this.accumBuffer);
             runSplat('main');
+            let dispatchedArea = false;
 
             if (
                 this.activeAreaData &&
@@ -2836,11 +2804,19 @@ fn area_main(
                     areaPass.setBindGroup(0, this.getOrCreateAreaBindGroup(globalFilterBuf));
                     areaPass.dispatchWorkgroups(grid3D[0], grid3D[1], grid3D[2]);
                     areaPass.end();
+                    dispatchedArea = true;
                 }
             }
 
             if (fluxParams) {
-                encodeAutoExposurePass(this, encoder, tileStore, fluxParams.fluxToU32Scale);
+                encodeAutoExposurePass(
+                    this,
+                    encoder,
+                    camera,
+                    tileStore,
+                    fluxParams.fluxToU32Scale,
+                    activeSlots.length > 0 || dispatchedArea
+                );
             }
 
             if (beforeForegroundPass) {
@@ -2884,6 +2860,7 @@ fn area_main(
         this.autoExpPipelines = null;
         this.autoExpBindGroupLayout = null;
         this.autoExpSolved = false;
+        this.autoExpCamKey = '';
         if (this.autoExpBlurBuffer) {
             this.autoExpBlurBuffer.destroy();
             this.autoExpBlurBuffer = null;
@@ -2924,8 +2901,10 @@ fn area_main(
 function encodeAutoExposurePass(
     r: ComputeRasterizer,
     encoder: GPUCommandEncoder,
+    camera: Camera2D,
     tileStore: TileGpuStore,
-    fluxToU32Scale: number
+    fluxToU32Scale: number,
+    hasContent: boolean
 ): void {
     if (tileStore.exposure !== 'auto' && r.autoExpSolved) return;
     const dev = (r as any).device as GPUDevice | null;
@@ -2991,7 +2970,7 @@ fn ae_blur7(
     let bw = ldU(8u);
     let bh = ldU(9u);
     let bCells = bw * bh;
-    let kw = array<f32, 4>(0.272478, 0.231671, 0.106997, 0.025093);
+    var kw = array<f32, 4>(0.272478, 0.231671, 0.106997, 0.025093);
     var bVal = 0.0;
     if (gid.x < bw && gid.y < bh) {
         let maxBx = i32(bw) - 1;
@@ -3065,15 +3044,15 @@ fn ae_hist(
 
 fn solve_hist_percentile(baseWord: u32, total: u32, pct: f32) -> f32 {
     if (total == 0u) { return 1e-5; }
-    let target = clamp(pct * f32(total), 0.5, max(0.5, f32(total) - 0.5));
+    let goal = clamp(pct * f32(total), 0.5, max(0.5, f32(total) - 0.5));
     var cum = 0u;
     var lastVal = 1e-5;
     for (var b = 0u; b < 1024u; b = b + 1u) {
         let c = ldU(baseWord + b);
         if (c > 0u) {
             lastVal = exp2(-30.0 + (f32(b + 1u) * (48.0 / 1024.0)));
-            if (f32(cum + c) >= target) {
-                return exp2(-30.0 + ((f32(b) + clamp((target - f32(cum)) / f32(c), 0.0, 1.0)) * (48.0 / 1024.0)));
+            if (f32(cum + c) >= goal) {
+                return exp2(-30.0 + ((f32(b) + clamp((goal - f32(cum)) / f32(c), 0.0, 1.0)) * (48.0 / 1024.0)));
             }
             cum = cum + c;
         }
@@ -3094,10 +3073,23 @@ fn ae_solve() {
         rawHi = solve_hist_percentile(32u, countB, 0.997);
     }
     let pk = select(rawHi, solve_hist_percentile(1056u, countQ, 0.997), countQ > 0u);
-    let lo = rawLo * ldF(12u);
+    var lo = rawLo * ldF(12u);
     let md = max(rawMd - lo, 1e-9);
-    let w = max(rawHi - lo, max(ldF(13u) * md, ldF(14u) * pk));
-    let k = min(ldF(15u) / md, ldF(16u) / max(w, 1e-9));
+    var w = max(rawHi - lo, max(ldF(13u) * md, ldF(14u) * pk));
+    var k = min(ldF(15u) / md, ldF(16u) / max(w, 1e-9));
+    if (ldU(11u) != 0u && countB > 0u) {
+        let pLo = ldF(0u);
+        let pK = ldF(1u);
+        let pW = ldF(2u);
+        if (pK > 0.0 && pW > 0.0) {
+            let dMax = max(abs(lo - pLo) / max(pLo, 1e-7), max(abs(k - pK) / pK, abs(w - pW) / pW));
+            if (dMax < 0.05) {
+                lo = pLo;
+                k = pK;
+                w = pW;
+            }
+        }
+    }
     let wk = w * k;
     stF(0u, lo);
     stF(1u, k);
@@ -3127,12 +3119,16 @@ fn ae_solve() {
     const nWgY = Math.ceil(bh / 16);
     const st = tileStore.opticalTone?.arcsinhStretch;
 
+    const camKey = `${camera.position.x.toFixed(7)},${camera.position.y.toFixed(7)},${camera.zoom.toFixed(7)}`;
+    const stationary = r.autoExpSolved && hasContent && camKey === r.autoExpCamKey ? 1 : 0;
+    if (hasContent) r.autoExpCamKey = camKey;
+
     const u32 = r.autoExpParamsU32;
     const f32 = r.autoExpParamsF32;
     u32[0] = bw >>> 0;
     u32[1] = bh >>> 0;
     u32[2] = (nWgX * nWgY) >>> 0;
-    u32[3] = 1;
+    u32[3] = stationary;
     f32[4] = st?.blackPoint ?? 0.8;
     f32[5] = st?.whiteRange ?? 4.0;
     f32[6] = st?.peakWeight ?? 0.6;
@@ -3163,5 +3159,5 @@ fn ae_solve() {
     pass.setPipeline(pipes[3]);
     pass.dispatchWorkgroups(1, 1, 1);
     pass.end();
-    r.autoExpSolved = true;
+    if (hasContent) r.autoExpSolved = true;
 }
