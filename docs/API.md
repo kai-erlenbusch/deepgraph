@@ -157,7 +157,9 @@ interface DeepgraphOptions {
 
 - **Spatial Coordinates by Default:** Omitting `x` and `y` on `create()` / `load()` uses the archive's built-in spatial quadtree coordinates. Calling `plot.setEncoding({ x: null, y: null })` transitions any custom chart axis back to spatial positions without exposing internal tile column names.
 - **Multiscale Zoom-Adaptive Density & Optical RGB / Log-Density Resolve (`Phase 8b`):**
-  - **Optical Additive RGB (`pipeline: 'optical'`):** Evaluates per-point RGB from any `ColorScaleName` (including `'turbo'`) or `CustomColorStops` (`2..16` `0xRRGGBB` stops) + signed `size.domain` (`[min, max]` ascending or `[max, min]` reversed, with optional `size.zoomReveal`), applies `three_aces_filmic` + `linear_to_srgb`, and accumulates 16-bit integer channels (`word0 = R16 | (G16 << 16)`, `word1 = B16 | (fluxTickets16 << 16)`, scale `1.0 = 1024.0`, flux-proportional atomic ticket `ceil(max(rU, gU, bU) / 16) <= 3,840`) resolved via `min(ch, 1024u) / 1024.0` (`0.0000%` stationary shimmer and natural additive multi-hue mixing).
+  - **Optical Additive RGB (`pipeline: 'optical'`):** Supports two data-agnostic accumulation & tone-mapping paths:
+    - **Baseline 16-bit ACES Optical (`opticalTone.fluxModel` omitted):** Evaluates per-point RGB from any `ColorScaleName` (including `'turbo'`) or `CustomColorStops` (`2..16` `0xRRGGBB` stops) + signed `size.domain` (`[min, max]` ascending or `[max, min]` reversed, with optional `size.zoomReveal`), applies `three_aces_filmic` + `linear_to_srgb`, and accumulates 16-bit integer channels (`word0 = R16 | (G16 << 16)`, `word1 = B16 | (fluxTickets16 << 16)`, scale `1.0 = 1024.0`, flux-proportional atomic ticket `ceil(max(rU, gU, bU) / 16) <= 3,840`) resolved via `min(ch, 1024u) / 1024.0` (`0.0000%` stationary shimmer).
+    - **Physical Linear-Flux + Lupton `arcsinh` + Split-`"area"` Residual (`opticalTone.fluxModel` set):** Maps `size` values `v` to physical linear flux `10^(pow10 * v)` with optional zoom-dependent bright-point knee compression and energy-conserving Gaussian PSF splatting into `3 × atomic<u32>` (`12 B/px`) storage buffers. On `.arrowtiles v0.2` archives with matching `grid.split` `"area"` lanes (`SPEC.md §7.5.4`), Worker 0 subtracts rendered overlapping tile rows per bin (`Float64`, nullable `range: Int16` guard) and dispatches `32×32` linear-RGB residual cells with single-frame `subtractedTileKeys` handover (`fadeAlpha = 1.0`, `0` double-counting, synchronous auto-disable on chart axes, transitions, and non-spatial filters). A single-encoder GPU compute pass solves screen log-luminance `[4%, 50%, 99.7%]` percentiles `(lo, k, w)` with `0` `mapAsync` stalls and resolves luminance-preserving Lupton `arcsinh` + `gamma` + `saturation` + soft highlight knee (`> 0.8`) + `sRGB`.
   - **Log-Density Points (`'points'` / `D10`):** Both categorical and generic numeric `'points'` modes accumulate into the same `2 × u32` compute buffer and resolve via `log2(1 + count)` brightness with a continuous zoom-adaptive `refCount` (`96 → 1.15` across `Z=0..12+`): categorical Mode 1 packs `word0 = rSum_u16 | (wRgbSum_u16 << 16)` and `word1 = gSum_u16 | (bSum_u16 << 16)` (`Q = 12.0`, `64/64` unique palette colors, `wRgbSum < 5,120` = `2,560` center hits with `0.0000%` shimmer), while numeric Mode 1 accumulates an order-independent `1,024`-level normalized value sum (`word1 = Σ(tU * wVal)`, `prevW < 1,048,576`) and evaluates the colormap on the exact mean scalar in Resolve (`0.0000%` stationary shimmer, `1,024` levels, preventing dense cores from saturating to white).
   - **Continuous Log-Zoom Point Sizing & `'auto'` Exposure/Opacity Semantics:** Rendered point diameter scales smoothly past `zoom = 64` via `pointSize` (`1.0` default) and `zoomBalance` (`0.22` default). When `exposure: 'auto'` or `pointOpacity: 'auto'` is active, gain follows a deterministic `log2(zoom)` curve — preserving the baseline optical exposure/opacity across `Z=0..7` (`zoom <= 36`) and ramping exposure smoothly above `zoom > 36` so deep-zoom starfields (`Z >= 8`) and faint extragalactic overdensities remain crisp without pan-induced brightness pumping.
 
@@ -227,6 +229,37 @@ interface DeepgraphEncoding {
   /** Tone-mapping exposure multiplier, or `'auto'` (`'auto'` default). */
   exposure?: 'auto' | number;
 }
+
+interface OpticalFluxModel {
+  pow10: number;
+  brightCompression?: boolean;
+  brightKnee?: {
+    base: number;
+    log10ZoomSlope?: number;
+    limit?: number;
+    exponent?: number;
+    deepZoomLog10Range?: [number, number];
+    minGate?: number;
+  };
+  psf?: {
+    baseSigma?: number;
+    deepSigmaAdd?: number;
+    brightGrow?: number;
+    maxSigma?: number;
+  };
+}
+
+interface OpticalArcsinhStretch {
+  gamma?: number;
+  saturation?: number;
+  blackPoint?: number;
+  whiteRange?: number;
+  peakWeight?: number;
+  stretchK?: number;
+  maxK?: number;
+  topScale?: number;
+  highlightKnee?: number;
+}
 ```
 
 ### Graph Edges & Screen-Space Pill Labels (`EdgeStyleOptions`, `LabelSpec`, `LabelStyleOptions`)
@@ -284,7 +317,7 @@ interface LabelStyleOptions {
 | **`getEncoding`** | `getEncoding(): DeepgraphEncoding` | Returns a copy of the active declarative encoding. |
 | **`setViewOptions`** | `setViewOptions(patch: ViewOptionsPatch): void` | Low-level pipeline (`'cartesian' \| 'optical'`), channel/domain, multiscale (`pointSize`, `zoomBalance`, `pointOpacity`, `exposure`), and `detailOffset` controls. |
 | **`getViewState`** | `getViewState(): ViewStateSnapshot` | Returns a read-only snapshot of active view parameters (including canonical `effectiveFlipY`, `pointSize`, `zoomBalance`, `pointOpacity`, and `exposure`). |
-| **`getMetadata`** | `getMetadata(): DatasetMetadataSummary \| null` | Returns parsed archive metadata (`format`, `version`, `tiling`, `archiveMaxZoom`, `totalRows`, `droppedColumns`, `schemaFields`, `stats`, `categories`, `dataBounds`). |
+| **`getMetadata`** | `getMetadata(): DatasetMetadataSummary \| null` | Returns parsed archive metadata (`format`, `version`, `tiling`, `archiveMaxZoom`, `totalRows`, `droppedColumns`, `schemaFields`, `stats`, `categories`, `dataBounds`, `areaColumns`, `splitAreaColumns`, `groupsColumns`). |
 | **`getCategories`** | `getCategories(field: string): string[] \| undefined` | Returns ordered category labels (`0..K-1`) for a categorical column. |
 | **`getCategoryCounts`** | `getCategoryCounts(field: string): Promise<CategoryCountsSummary \| null>` | Returns whole-table (`stats[field].counts`) and per-loaded-tile own-row category counts (`groups[field].lane` on `v0.2` archives). |
 | **`getCategoryColorHex`** | `getCategoryColorHex(index: number): number` | Returns the deterministic 24-bit RGB hex color (`0xRRGGBB`) for category `index` (`0..63` palette + golden-ratio HSV above `64`). |

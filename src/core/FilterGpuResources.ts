@@ -1039,6 +1039,54 @@ fn eval_lasso_contains(px: f32, py: f32, nVerts: u32) -> bool {
 `;
 }
 
+export function bgEntry(
+    binding: number,
+    buffer: GPUBuffer,
+    size?: number
+): GPUBindGroupEntry {
+    return { binding, resource: size ? { buffer, offset: 0, size } : { buffer } };
+}
+
+export function compBglEntry(
+    binding: number,
+    type: GPUBufferBindingType = 'read-only-storage',
+    minBindingSize?: number,
+    hasDynamicOffset?: boolean
+): GPUBindGroupLayoutEntry {
+    return {
+        binding,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: {
+            type,
+            ...(hasDynamicOffset ? { hasDynamicOffset } : {}),
+            ...(minBindingSize ? { minBindingSize } : {}),
+        },
+    };
+}
+
+export const SHARED_PCG_RTC_WGSL = /* wgsl */ `
+fn pcg_hash(v_in: u32) -> f32 {
+    let state = v_in * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return f32((word >> 22u) ^ word) / 4294967295.0;
+}
+
+fn project_non_spatial_rtc(
+    val: f32,
+    domMin: f32,
+    domMax: f32,
+    rtcAnchor: f32,
+    rtcScale: f32,
+    isLiteral: bool
+) -> f32 {
+    let effVal = select(clamp(val, min(domMin, domMax), max(domMin, domMax)), val, isLiteral);
+    if (rtcScale == 0.0) {
+        return rtcAnchor;
+    }
+    return (effVal - rtcAnchor) * rtcScale;
+}
+`;
+
 /**
  * Shared WGSL struct definitions & predicates injected into both `ComputeRasterizer`
  * (`@binding(10..12)`) and `PickingLayer` (`@binding(9..11)`).

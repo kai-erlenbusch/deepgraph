@@ -1,27 +1,327 @@
 import type { Plugin } from 'vite';
 
 /**
- * Strips WGSL `//` line comments, leading horizontal indentation, and blank lines inside
- * `/* wgsl *\/ \`...\`` template literals at build time while preserving `${...}` interpolations,
- * keeping human-readable WGSL explanations in `src/` at `0 B` bundle cost.
+ * Build-time WGSL template & WebGPU descriptor-label compactor.
+ *
+ * Strips WGSL comments/whitespace, normalizes `vecN<f32|u32|i32>` to standard WGSL 1.0 predeclared
+ * aliases (`vecNf`/`vecNu`/`vecNi`), shortens internal WGSL struct field and local/parameter/helper
+ * identifiers to sequential tokens, and strips internal debug-only WebGPU `label:` strings while
+ * keeping `src/` 100% human-readable.
  */
+const WGSL_PROTECTED_NAMES = new Set([
+    // Shader entry points
+    'main',
+    'main_unselected',
+    'main_selected',
+    'vs_main',
+    'fs_main',
+    'fs_dim_bg',
+    'fs_fg_overlay',
+    'area_main',
+    'ae_box4',
+    'ae_blur7',
+    'ae_hist',
+    'ae_solve',
+    'pick_main',
+    // Cross-module WGSL structs, bindings, helpers & constants
+    'SlotUniforms',
+    'PaletteUniforms',
+    'GlobalFilterUniforms',
+    'SlotVisibilityMask',
+    'filterU',
+    'rowMaskU',
+    'egoRowMaskU',
+    'slotMask',
+    'egoSlotMask',
+    'palette',
+    'accumBuf',
+    'areaCells',
+    'areaDispatch',
+    'MODE2_W_UNIT',
+    'MODE2_MAX_TU',
+    'MODE2_MAX_WSUM',
+    'LINEAR_FLUX_MAX_U32',
+    'splat_mean_pixel',
+    'splat_linear_flux_pixel',
+    'unpack_rgb24',
+    'ramp5',
+    'scaleId',
+    'pcg_hash',
+    'project_non_spatial_rtc',
+    'eval_lasso_contains',
+    'eval_point_selected',
+    'eval_ramp',
+    // WGSL builtins, types, address spaces & stdlib
+    'position',
+    'front_facing',
+    'frag_depth',
+    'sample_index',
+    'sample_mask',
+    'vertex_index',
+    'instance_index',
+    'global_invocation_id',
+    'local_invocation_id',
+    'local_invocation_index',
+    'workgroup_id',
+    'num_workgroups',
+    'bool',
+    'i32',
+    'u32',
+    'f32',
+    'f16',
+    'vec2',
+    'vec3',
+    'vec4',
+    'vec2f',
+    'vec3f',
+    'vec4f',
+    'vec2u',
+    'vec3u',
+    'vec4u',
+    'vec2i',
+    'vec3i',
+    'vec4i',
+    'mat2x2',
+    'mat3x3',
+    'mat4x4',
+    'array',
+    'atomic',
+    'struct',
+    'fn',
+    'let',
+    'var',
+    'const',
+    'if',
+    'else',
+    'for',
+    'while',
+    'loop',
+    'break',
+    'continue',
+    'return',
+    'discard',
+    'switch',
+    'case',
+    'default',
+    'true',
+    'false',
+    'uniform',
+    'storage',
+    'workgroup',
+    'private',
+    'function',
+    'read',
+    'write',
+    'read_write',
+    'select',
+    'clamp',
+    'min',
+    'max',
+    'mix',
+    'step',
+    'smoothstep',
+    'abs',
+    'sign',
+    'floor',
+    'ceil',
+    'round',
+    'trunc',
+    'fract',
+    'sqrt',
+    'inverseSqrt',
+    'exp',
+    'exp2',
+    'log',
+    'log2',
+    'pow',
+    'sin',
+    'cos',
+    'tan',
+    'asin',
+    'acos',
+    'atan',
+    'atan2',
+    'dot',
+    'cross',
+    'length',
+    'distance',
+    'normalize',
+    'bitcast',
+    'pack4x8unorm',
+    'unpack4x8unorm',
+    'atomicLoad',
+    'atomicStore',
+    'atomicAdd',
+    'atomicSub',
+    'atomicMax',
+    'atomicMin',
+    'atomicOr',
+    'atomicAnd',
+    'atomicXor',
+    'atomicExchange',
+    'workgroupBarrier',
+    'storageBarrier',
+    'dpdx',
+    'dpdy',
+    'fwidth',
+]);
+
 export function compactWgslTemplates(): Plugin {
+    const globalFieldMap = new Map<string, string>([
+        ['header', 'f0'],
+        ['rectRelBounds', 'f1'],
+        ['lassoRelAabb', 'f2'],
+        ['styleParams', 'f3'],
+        ['rangeBounds', 'f4'],
+        ['rangeMeta', 'f5'],
+        ['catBitmasks', 'f6'],
+        ['lassoVerts', 'f7'],
+        ['words', 'f8'],
+    ]);
+    let nextFieldIdx = 9;
+
     return {
         name: 'deepgraph-compact-wgsl',
         enforce: 'pre',
         transform(code: string, id: string) {
-            if (!id.endsWith('.ts') || !code.includes('/* wgsl */')) return null;
-            const out = code.replace(
+            const cleanId = id.split('?')[0];
+            if (!cleanId.endsWith('.ts')) return null;
+
+            let out = code.replace(
+                /\blabel\s*:\s*(?:'(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore)[^']*'|`(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore)[^`]*`)\s*,?/g,
+                ''
+            );
+
+            if (!out.includes('/* wgsl */')) {
+                return out !== code ? { code: out, map: null } : null;
+            }
+
+            const protectedSet = new Set<string>(WGSL_PROTECTED_NAMES);
+            for (const em of out.matchAll(/entryPoint\s*:\s*['"]([A-Za-z0-9_]+)['"]/g)) {
+                protectedSet.add(em[1]);
+            }
+
+            const wgslBlocks: string[] = [];
+            for (const bm of out.matchAll(/\/\*\s*wgsl\s*\*\/\s*`((?:\\`|[^`])*)`/g)) {
+                wgslBlocks.push(bm[1]);
+            }
+            const joinedWgsl = wgslBlocks
+                .join('\n')
+                .replace(/\/\*[\s\S]*?\*\//g, ' ')
+                .replace(/\/\/[^\n]*/g, ' ');
+
+            const fileFieldNames = new Set<string>(globalFieldMap.keys());
+            for (const f of globalFieldMap.keys()) protectedSet.add(f);
+
+            const structNames: string[] = [];
+            for (const sm of joinedWgsl.matchAll(/\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}/g)) {
+                structNames.push(sm[1]);
+                for (const fm of sm[2].matchAll(/(?:@[A-Za-z_]+\([^)]*\)\s*)*\b([A-Za-z_][A-Za-z0-9_]*)\s*:/g)) {
+                    const fName = fm[1];
+                    protectedSet.add(fName);
+                    if (fName.length >= 3 && !WGSL_PROTECTED_NAMES.has(fName)) {
+                        fileFieldNames.add(fName);
+                        if (!globalFieldMap.has(fName)) {
+                            globalFieldMap.set(fName, 'f' + (nextFieldIdx++).toString(36));
+                        }
+                    }
+                }
+            }
+            const bindingNames: string[] = [];
+            for (const bm of joinedWgsl.matchAll(/@binding\([^)]*\)\s*var(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)/g)) {
+                bindingNames.push(bm[1]);
+            }
+
+            const renameMap = new Map<string, string>();
+            let nextVarIdx = 0;
+            const addIdent = (ident: string | undefined) => {
+                if (
+                    !ident ||
+                    ident.length < 3 ||
+                    protectedSet.has(ident) ||
+                    renameMap.has(ident)
+                ) {
+                    return;
+                }
+                renameMap.set(ident, 'v' + (nextVarIdx++).toString(36));
+            };
+            for (const sn of structNames) addIdent(sn);
+            for (const bn of bindingNames) addIdent(bn);
+
+            for (const dm of joinedWgsl.matchAll(
+                /\b(?:let|const|var(?:<[^>]*>)?)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b/g
+            )) {
+                addIdent(dm[1]);
+            }
+            for (const fnm of joinedWgsl.matchAll(
+                /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/g
+            )) {
+                addIdent(fnm[1]);
+                for (const pm of fnm[2].matchAll(
+                    /(?:@[A-Za-z_]+(?:\([^)]*\))?\s*)*\b([A-Za-z_][A-Za-z0-9_]{3,})\s*:/g
+                )) {
+                    addIdent(pm[1]);
+                }
+            }
+
+            const identRe =
+                renameMap.size > 0
+                    ? new RegExp(
+                          `(?<![.@A-Za-z0-9_])(${Array.from(renameMap.keys())
+                              .sort((a, b) => b.length - a.length)
+                              .join('|')})(?![A-Za-z0-9_])`,
+                          'g'
+                      )
+                    : null;
+
+            const sortedFields = Array.from(fileFieldNames).sort((a, b) => b.length - a.length);
+            const dotFieldRe =
+                sortedFields.length > 0
+                    ? new RegExp(`\\.(${sortedFields.join('|')})(?![A-Za-z0-9_])`, 'g')
+                    : null;
+
+            out = out.replace(
                 /\/\*\s*wgsl\s*\*\/\s*`((?:\\`|[^`])*)`/g,
                 (_m, body: string) => {
                     const parts = body.split(/(\$\{[^}]*\})/g);
                     for (let i = 0; i < parts.length; i += 2) {
-                        parts[i] = parts[i]
-                            .replace(/^[ \t]*\/\/[^\r\n]*/gm, '')
-                            .replace(/^[ \t]+/gm, '')
-                            .replace(/\n{2,}/g, '\n');
+                        let chunk = parts[i]
+                            .replace(/\r\n/g, '\n')
+                            .replace(/\/\*[\s\S]*?\*\//g, ' ')
+                            .replace(/\/\/[^\n]*/g, ' ')
+                            .replace(/[ \t\n]+/g, ' ')
+                            .replace(/\bvec([234])<f32>/g, 'vec$1f')
+                            .replace(/\bvec([234])<u32>/g, 'vec$1u')
+                            .replace(/\bvec([234])<i32>/g, 'vec$1i')
+                            .replace(/(?<![.\w])(\d+)\.0(?![0-9eEfFhH_A-Za-z])/g, '$1.');
+                        chunk = chunk.replace(
+                            /\b(struct\s+[A-Za-z_][A-Za-z0-9_]*\s*\{)([^}]*)(\})/g,
+                            (_sm, head: string, members: string, tail: string) => {
+                                const compactMembers = members.replace(
+                                    /\b([A-Za-z_][A-Za-z0-9_]*)\s*:/g,
+                                    (full, fName: string) => {
+                                        const mapped = globalFieldMap.get(fName);
+                                        return mapped ? `${mapped}:` : full;
+                                    }
+                                );
+                                return head + compactMembers + tail;
+                            }
+                        );
+                        if (dotFieldRe) {
+                            chunk = chunk.replace(
+                                dotFieldRe,
+                                (_full, fName: string) => '.' + (globalFieldMap.get(fName) ?? fName)
+                            );
+                        }
+                        if (identRe) {
+                            chunk = chunk.replace(identRe, (tok) => renameMap.get(tok) ?? tok);
+                        }
+                        parts[i] = chunk
+                            .replace(/ ?(->|<<|>>|<=|>=|==|!=|&&|\|\|) ?/g, '$1')
+                            .replace(/ ?([{}()[\];,:*\/%^]) ?/g, '$1')
+                            .replace(/ ?([=+&|<>]) (?![-=+&|<>])/g, '$1');
                     }
-                    return '`' + parts.join('') + '`';
+                    return '`' + parts.join('').trim() + '`';
                 }
             );
             return out !== code ? { code: out, map: null } : null;

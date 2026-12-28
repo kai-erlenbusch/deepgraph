@@ -286,10 +286,64 @@ export interface ZoomRevealConfig {
 export type ZoomRevealSpec = [number, number] | ZoomRevealConfig;
 
 /**
+ * Physical linear-flux point & split-`"area"` emission model for `pipeline: 'optical'`.
+ * Maps active `size` channel values `v` to linear flux `10^(pow10 * v)` (`SPEC.md §7.5.4`),
+ * optional zoom-dependent bright-point knee compression, and energy-conserving Gaussian PSF splatting.
+ */
+export interface OpticalFluxModel {
+    /** Base-10 exponent factor matching `.arrowtiles` `weight.pow10` (e.g. `-0.4` for inverse log scales, `1.0` for base-10 log values). */
+    pow10: number;
+    /** Whether to compress bright-point linear flux above the zoom-dependent knee (`true` default). */
+    brightCompression?: boolean;
+    /** Optional zoom-dependent bright-point knee in `size` column units (`cap = clamp(base + log10ZoomSlope * log10(relZoom), limit)`). */
+    brightKnee?: {
+        base: number;
+        log10ZoomSlope?: number;
+        limit?: number;
+        exponent?: number;
+        deepZoomLog10Range?: [number, number];
+        minGate?: number;
+    };
+    /** Gaussian point-spread function (`sigma` in backing pixels). */
+    psf?: {
+        baseSigma?: number;
+        deepSigmaAdd?: number;
+        brightGrow?: number;
+        maxSigma?: number;
+    };
+}
+
+/**
+ * Lupton-style luminance-preserving `arcsinh` stretch & live GPU screen-percentile auto-exposure
+ * for `pipeline: 'optical'` when `fluxModel` is active.
+ */
+export interface OpticalArcsinhStretch {
+    /** Post-`arcsinh` contrast gamma (`2.1` default when `arcsinhStretch` is active). */
+    gamma?: number;
+    /** Luminance-preserving chromaticity power (`2.7` default; `1.0` = neutral linear ratios). */
+    saturation?: number;
+    /** Multiplier on the 4th-percentile sky background luminance `lo` (`0.8` default). */
+    blackPoint?: number;
+    /** Minimum white-point dynamic range in multiples of `(median - lo)` (`4.0` default). */
+    whiteRange?: number;
+    /** Weight of the 99.7th-percentile raw peak luminance in white-point `w` (`0.6` default). */
+    peakWeight?: number;
+    /** Median stretch gain `k = min(stretchK / (median - lo), maxK / w)` (`0.4` default). */
+    stretchK?: number;
+    /** Ceiling on `k * w` to prevent noise amplification in sparse fields (`60.0` default). */
+    maxK?: number;
+    /** Post-gamma output scale before the soft highlight knee (`0.68` default). */
+    topScale?: number;
+    /** Soft exponential highlight shoulder threshold in `[0.5..0.98]` (`0.8` default). */
+    highlightKnee?: number;
+}
+
+/**
  * Optional high-dynamic-range contrast & zoom-exposure transfer profile for `pipeline: 'optical'`.
  * All `t` thresholds are normalized `[0..1]` positions within `size.domain`.
- * When omitted (`null` / `undefined`), `'optical'` mode uses dataset-neutral linear sizing,
- * unit opacity weight, and unit `'auto'` exposure (`1.0`).
+ * When `fluxModel` is provided, activates physical `3 × atomic<u32>` linear-flux accumulation,
+ * split `"area"` grid rendering (`v0.2`), and live GPU screen-percentile Lupton `arcsinh` stretch.
+ * When `fluxModel` is omitted, `'optical'` mode runs the `v0.1` 16-bit ACES additive pipeline.
  */
 export interface OpticalToneMapping {
     overviewContrast?: {
@@ -315,6 +369,10 @@ export interface OpticalToneMapping {
             power?: number;
         }>;
     };
+    /** Optional physical linear-flux & PSF emission model (`Mode 0` True-Light + `v0.2` split `"area"` grids). */
+    fluxModel?: OpticalFluxModel | null;
+    /** Optional Lupton `arcsinh` tone-stretch & live GPU screen auto-exposure parameters when `fluxModel` is set. */
+    arcsinhStretch?: OpticalArcsinhStretch | null;
 }
 
 export interface SizeChannelEncoding {
@@ -543,6 +601,8 @@ export interface DatasetMetadataSummary {
     presetName?: string;
     stats: Record<string, ColumnStat>;
     categories: Record<string, string[]>;
+    /** Size/weight columns summarized by `v0.2` split-flux `"area"` grids (`[]` on `v0.1` or unsplit archives). */
+    splitAreaColumns?: string[];
     pyramidSummary: string;
     rawMetadata: Record<string, unknown>;
 }

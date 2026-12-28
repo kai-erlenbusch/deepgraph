@@ -1,10 +1,13 @@
 import type { ResolvedMode2AreaData } from '../PMTilesClient.ts';
 import {
+    bgEntry,
     buildGlobalFilterUniformsAndLassoWGSL,
     buildSharedFilterWGSL,
+    compBglEntry,
     FilterGpuResources,
     GLOBAL_FILTER_UNIFORM_BYTES,
     hasNonGeoFilterClauses,
+    SHARED_PCG_RTC_WGSL,
     SLOT_MASK_ROWS_PER_SLICE,
     SLOT_MASK_SLICE_BYTES,
     type AxisProjectionContext,
@@ -12,10 +15,13 @@ import {
 import type { Camera2D, Renderer } from './Renderer.ts';
 import {
     computeRtcAxis,
+    RAMP5_STOPS,
     resolveBackgroundRgb,
     smoothstep01 as smoothstepCpu,
+    TURBO_POLY,
     type AnyColorScaleName,
     type InternalAxisConfig,
+    type Rgb3,
     type TileGpuStore,
 } from './TileGpuStore.ts';
 
@@ -23,7 +29,8 @@ type SplatEntry = 'main' | 'main_unselected' | 'main_selected';
 
 const SLOT_UNIFORM_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment is 256 bytes
 const UNIFORM_BINDING_SIZE = 256; // 64 x 4-byte scalars (16-byte aligned, exact 256-byte slot stride)
-const PALETTE_UNIFORM_BYTES = 100 * 4; // 64 categorical + 16 custom stops + vec4 stopCount + 3xvec4 optical tone + vec4 bgColor = 400 B
+const PALETTE_UNIFORM_BYTES = 116 * 4; // 64 cat + 16 custom + vec4 meta + 3xvec4 v0.1 tone + vec4 bg + 4xvec4 linear-flux/arcsinh = 464 B
+const AUTO_EXP_STATE_BYTES = 3072 * 4; // 12 KiB (solved lo/k/w/invAsinh + params + 2 x 1024-bin log2 histograms)
 
 const SHARED_SLOT_UNIFORM_STRUCT_WGSL = /* wgsl */ `
 struct SlotUniforms {
@@ -146,6 +153,52 @@ fn splat_mean_pixel(px: i32, py: i32, tNorm: f32, rawWeight: u32) {
 }
 `;
 
+// Mode 0 True-Light Linear-Flux (3 x atomic<u32>, 12 B/px):
+// Order-independent commutative fixed-point RGB accumulation gated at 0xE0000000u (< 2^32)
+// so concurrent warps never wrap u32 and stationary frames exhibit 0.0000% shimmer.
+const SHARED_SPLATTING_LINEAR_FLUX_WGSL = /* wgsl */ `
+const LINEAR_FLUX_MAX_ACCUM: u32 = 3758096384u;
+const LINEAR_FLUX_MAX_STEP: u32 = 402653184u;
+
+fn splat_linear_flux_ch(wordIdx: u32, addU: u32) {
+    if (addU == 0u) {
+        return;
+    }
+    let pre = atomicLoad(&accumBuf[wordIdx]);
+    if (pre >= LINEAR_FLUX_MAX_ACCUM) {
+        return;
+    }
+    let prev = atomicAdd(&accumBuf[wordIdx], addU);
+    if (prev >= LINEAR_FLUX_MAX_ACCUM) {
+        atomicSub(&accumBuf[wordIdx], addU);
+        return;
+    }
+    if (prev + addU > LINEAR_FLUX_MAX_ACCUM) {
+        atomicSub(&accumBuf[wordIdx], (prev + addU) - LINEAR_FLUX_MAX_ACCUM);
+    }
+}
+
+fn splat_linear_flux_pixel(px: i32, py: i32, scaledRgb: vec3<f32>) {
+    if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight)) {
+        return;
+    }
+    let idx = u32(py) * u.screenWidth + u32(px);
+    if (idx >= u.maxAccumPixels) {
+        return;
+    }
+    let rU = min(u32(max(0.0, scaledRgb.r + 0.5)), LINEAR_FLUX_MAX_STEP);
+    let gU = min(u32(max(0.0, scaledRgb.g + 0.5)), LINEAR_FLUX_MAX_STEP);
+    let bU = min(u32(max(0.0, scaledRgb.b + 0.5)), LINEAR_FLUX_MAX_STEP);
+    if ((rU | gU | bU) == 0u) {
+        return;
+    }
+    let base3 = idx * 3u;
+    splat_linear_flux_ch(base3, rU);
+    splat_linear_flux_ch(base3 + 1u, gU);
+    splat_linear_flux_ch(base3 + 2u, bU);
+}
+`;
+
 interface CachedSlotBindGroup {
     bindGroup: GPUBindGroup;
     uniformBuf: GPUBuffer;
@@ -216,10 +269,22 @@ export class ComputeRasterizer {
     private areaDispatchU32 = new Uint32Array(this.areaDispatchScratch);
     private areaDispatchF32 = new Float32Array(this.areaDispatchScratch);
 
+    private accumWordsPerPixel: 2 | 3 = 2;
+    public autoExpBindGroupLayout: GPUBindGroupLayout | null = null;
+    public autoExpPipelines: GPUComputePipeline[] | null = null;
+    public autoExpBlurBuffer: GPUBuffer | null = null;
+    public autoExpStateBuffer: GPUBuffer | null = null;
+    public autoExpBindGroup: GPUBindGroup | null = null;
+    public autoExpParamsBuf = new ArrayBuffer(64);
+    public autoExpParamsU32 = new Uint32Array(this.autoExpParamsBuf);
+    public autoExpParamsF32 = new Float32Array(this.autoExpParamsBuf);
+    public autoExpSolved = false;
+
     private width = 0;
     private height = 0;
     private maxAccumPixels = 0;
     private lastUploadedBgKey = '';
+    private lastUploadedFluxKey = '';
     private initialized = false;
     private disposed = false;
 
@@ -298,10 +363,12 @@ export class ComputeRasterizer {
         return true;
     }
 
-    private ensureScreenBuffers(): void {
+    private ensureScreenBuffers(wordsPerPixel: 2 | 3 = 2): void {
         if (
+            !this.device ||
             !this.uniformBuffer ||
             !this.paletteBuffer ||
+            !this.dummyStorageBuffer ||
             !this.filterResources ||
             !this.filterResources.globalFilterBuffer
         ) {
@@ -311,29 +378,77 @@ export class ComputeRasterizer {
         const w = Math.max(1, canvas.width);
         const h = Math.max(1, canvas.height);
 
+        const bytesPerPx = wordsPerPixel * 4;
         const maxBind = this.maxAccumBytes();
-        const requestedBytes = w * h * 8;
-        if (w === this.width && h === this.height && this.accumBuffer && this.resolveBindGroup) {
+        const requestedBytes = w * h * bytesPerPx;
+        const needAutoExp = wordsPerPixel === 3;
+        if (
+            w === this.width &&
+            h === this.height &&
+            wordsPerPixel === this.accumWordsPerPixel &&
+            this.accumBuffer &&
+            this.resolveBindGroup &&
+            (!needAutoExp || (this.autoExpBlurBuffer && this.autoExpStateBuffer))
+        ) {
             return;
         }
 
         this.width = w;
         this.height = h;
+        this.accumWordsPerPixel = wordsPerPixel;
 
         if (this.accumBuffer) {
             this.accumBuffer.destroy();
             this.accumBuffer = null;
         }
+        this.autoExpSolved = false;
+        if (this.autoExpBlurBuffer) {
+            this.autoExpBlurBuffer.destroy();
+            this.autoExpBlurBuffer = null;
+        }
+        if (!needAutoExp && this.autoExpStateBuffer) {
+            this.autoExpStateBuffer.destroy();
+            this.autoExpStateBuffer = null;
+            this.autoExpSolved = false;
+        }
+        this.autoExpBindGroup = null;
 
-        const alignedMaxBind = Math.floor(Number(maxBind) / 8) * 8;
-        const safeBytes = Math.max(16, Math.min(alignedMaxBind, requestedBytes));
-        this.maxAccumPixels = Math.floor(safeBytes / 8);
+        const alignedMaxBind = Math.floor(Number(maxBind) / bytesPerPx) * bytesPerPx;
+        const safeBytes = Math.max(24, Math.min(alignedMaxBind, requestedBytes));
+        this.maxAccumPixels = Math.floor(safeBytes / bytesPerPx);
 
         this.accumBuffer = this.device.createBuffer({
-            label: 'ComputeRasterizer_AccumBuffer_2xU32',
+            label:
+                wordsPerPixel === 3
+                    ? 'ComputeRasterizer_AccumBuffer_3xU32'
+                    : 'ComputeRasterizer_AccumBuffer_2xU32',
             size: safeBytes,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         });
+
+        if (needAutoExp) {
+            const bw = Math.max(1, Math.ceil(w / 4));
+            const bh = Math.max(1, Math.ceil(h / 4));
+            const bCells = bw * bh;
+            const nWgTotal = Math.ceil(bw / 16) * Math.ceil(bh / 16);
+            const blurBytes = Math.max(256, (2 * bCells + nWgTotal + 16) * 4);
+            this.autoExpBlurBuffer = this.device.createBuffer({
+                label: 'ComputeRasterizer_AutoExpBlur_F32',
+                size: blurBytes,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+            if (!this.autoExpStateBuffer) {
+                this.autoExpSolved = false;
+                this.autoExpStateBuffer = this.device.createBuffer({
+                    label: 'ComputeRasterizer_AutoExpState_U32',
+                    size: AUTO_EXP_STATE_BYTES,
+                    usage:
+                        GPUBufferUsage.STORAGE |
+                        GPUBufferUsage.COPY_DST |
+                        GPUBufferUsage.COPY_SRC,
+                });
+            }
+        }
 
         for (let i = 0; i < this.maxSlots; i++) {
             this.slotBindGroups[i] = null;
@@ -343,32 +458,11 @@ export class ComputeRasterizer {
         this.resolveBindGroup = this.device.createBindGroup({
             layout: this.resolveBindGroupLayout,
             entries: [
-                {
-                    binding: 0,
-                    resource: {
-                        buffer: this.uniformBuffer,
-                        offset: 0,
-                        size: UNIFORM_BINDING_SIZE,
-                    },
-                },
-                {
-                    binding: 1,
-                    resource: {
-                        buffer: this.accumBuffer,
-                    },
-                },
-                {
-                    binding: 2,
-                    resource: {
-                        buffer: this.filterResources.globalFilterBuffer,
-                    },
-                },
-                {
-                    binding: 3,
-                    resource: {
-                        buffer: this.paletteBuffer,
-                    },
-                },
+                bgEntry(0, this.uniformBuffer, UNIFORM_BINDING_SIZE),
+                bgEntry(1, this.accumBuffer),
+                bgEntry(2, this.filterResources.globalFilterBuffer),
+                bgEntry(3, this.paletteBuffer),
+                bgEntry(4, this.autoExpStateBuffer ?? this.dummyStorageBuffer),
             ],
         });
     }
@@ -392,7 +486,12 @@ export class ComputeRasterizer {
             this.slotBindGroups[i] = null;
         }
         this.areaBindGroup = null;
-        if (this.accumBuffer && this.paletteBuffer && this.filterResources?.globalFilterBuffer) {
+        if (
+            this.accumBuffer &&
+            this.paletteBuffer &&
+            this.dummyStorageBuffer &&
+            this.filterResources?.globalFilterBuffer
+        ) {
             this.resolveBindGroup = this.device.createBindGroup({
                 layout: this.resolveBindGroupLayout,
                 entries: [
@@ -407,6 +506,12 @@ export class ComputeRasterizer {
                     { binding: 1, resource: { buffer: this.accumBuffer } },
                     { binding: 2, resource: { buffer: this.filterResources.globalFilterBuffer } },
                     { binding: 3, resource: { buffer: this.paletteBuffer } },
+                    {
+                        binding: 4,
+                        resource: {
+                            buffer: this.autoExpStateBuffer ?? this.dummyStorageBuffer,
+                        },
+                    },
                 ],
             });
         }
@@ -424,8 +529,22 @@ struct PaletteUniforms {
     optOpacityContrast: vec4<f32>,
     optFeatherAndDeep: vec4<f32>,
     bgColor: vec4<f32>,
+    optFluxParams0: vec4<f32>,
+    optFluxParams1: vec4<f32>,
+    optStretch0: vec4<f32>,
+    optStretch1: vec4<f32>,
 };
 `;
+
+        const fmtRamp5 = (stops: readonly [Rgb3, Rgb3, Rgb3, Rgb3, Rgb3]) =>
+            stops.map((c) => `vec3f(${c.map((x) => x.toFixed(3)).join(',')})`).join(',');
+        const rampBranchesWgsl = (['plasma', 'magma', 'inferno', 'rdbu', 'coolwarm', 'jet'] as const)
+            .map((k, i) => `if(scaleId==${i + 1}u){return ramp5(t,${fmtRamp5(RAMP5_STOPS[k])});}`)
+            .join('');
+        const turboWgsl = TURBO_POLY.map(
+            ([c0, c1, c2, c3, c4, c5]) =>
+                `dot(v4,vec4f(${c0},${c1},${c2},${c3}))+dot(v2,vec2f(${c4},${c5}))`
+        ).join(',');
 
         const sharedColormapWGSL = /* wgsl */ `
 fn unpack_rgb24(hex: u32) -> vec3<f32> {
@@ -444,64 +563,12 @@ fn ramp5(t: f32, c1: vec3<f32>, c2: vec3<f32>, c3: vec3<f32>, c4: vec3<f32>, c5:
 }
 
 fn eval_ramp(t: f32, scaleId: u32) -> vec3<f32> {
-    if (scaleId == 1u) {
-        return ramp5(t,
-            vec3<f32>(0.050, 0.030, 0.528),
-            vec3<f32>(0.494, 0.012, 0.658),
-            vec3<f32>(0.798, 0.280, 0.470),
-            vec3<f32>(0.973, 0.580, 0.254),
-            vec3<f32>(0.940, 0.975, 0.131));
-    }
-    if (scaleId == 2u) {
-        return ramp5(t,
-            vec3<f32>(0.001, 0.000, 0.014),
-            vec3<f32>(0.316, 0.071, 0.485),
-            vec3<f32>(0.716, 0.215, 0.475),
-            vec3<f32>(0.987, 0.535, 0.382),
-            vec3<f32>(0.987, 0.991, 0.750));
-    }
-    if (scaleId == 3u) {
-        return ramp5(t,
-            vec3<f32>(0.001, 0.000, 0.014),
-            vec3<f32>(0.341, 0.062, 0.429),
-            vec3<f32>(0.735, 0.216, 0.330),
-            vec3<f32>(0.978, 0.557, 0.035),
-            vec3<f32>(0.988, 0.998, 0.645));
-    }
-    if (scaleId == 4u) {
-        return ramp5(t,
-            vec3<f32>(0.035, 0.188, 0.420),
-            vec3<f32>(0.259, 0.573, 0.776),
-            vec3<f32>(0.965, 0.965, 0.965),
-            vec3<f32>(0.937, 0.396, 0.282),
-            vec3<f32>(0.502, 0.000, 0.149));
-    }
-    if (scaleId == 5u) {
-        return ramp5(t,
-            vec3<f32>(0.230, 0.299, 0.754),
-            vec3<f32>(0.553, 0.690, 0.996),
-            vec3<f32>(0.865, 0.865, 0.865),
-            vec3<f32>(0.957, 0.604, 0.482),
-            vec3<f32>(0.706, 0.016, 0.150));
-    }
-    if (scaleId == 6u) {
-        return ramp5(t,
-            vec3<f32>(0.050, 0.050, 0.650),
-            vec3<f32>(0.000, 0.650, 0.950),
-            vec3<f32>(0.350, 0.900, 0.350),
-            vec3<f32>(0.980, 0.750, 0.050),
-            vec3<f32>(0.800, 0.050, 0.050));
-    }
+    ${rampBranchesWgsl}
     if (scaleId == 7u) {
-        // Canonical Turbo polynomial (Anton Mikhailov, Apache-2.0)
         let x = clamp(t, 0.0, 1.0);
         let v4 = vec4<f32>(1.0, x, x * x, x * x * x);
         let v2 = v4.zw * v4.z;
-        return clamp(vec3<f32>(
-            dot(v4, vec4<f32>(0.13572138, 4.61539260, -42.66032258, 132.13108234)) + dot(v2, vec2<f32>(-152.94239396, 59.28637943)),
-            dot(v4, vec4<f32>(0.09140261, 2.19418839, 4.84296658, -14.18503333)) + dot(v2, vec2<f32>(4.27729857, 2.82956604)),
-            dot(v4, vec4<f32>(0.10667330, 12.64194608, -60.58204836, 110.36276771)) + dot(v2, vec2<f32>(-89.90310912, 27.34824973))
-        ), vec3<f32>(0.0), vec3<f32>(1.0));
+        return clamp(vec3<f32>(${turboWgsl}), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     if (scaleId == 8u && palette.customMeta.x >= 2u) {
         let nStops = min(palette.customMeta.x, 16u);
@@ -513,12 +580,7 @@ fn eval_ramp(t: f32, scaleId: u32) -> vec3<f32> {
         let c1 = unpack_rgb24(palette.customStops[idx1 >> 2u][idx1 & 3u]);
         return mix(c0, c1, localT);
     }
-    return ramp5(t,
-        vec3<f32>(0.267, 0.005, 0.329),
-        vec3<f32>(0.230, 0.322, 0.546),
-        vec3<f32>(0.128, 0.567, 0.551),
-        vec3<f32>(0.369, 0.789, 0.383),
-        vec3<f32>(0.993, 0.906, 0.144));
+    return ramp5(t, ${fmtRamp5(RAMP5_STOPS.viridis)});
 }
 `;
 
@@ -537,32 +599,7 @@ ${sharedPaletteStructWGSL}
 @group(0) @binding(8) var<storage, read> prevXBuf: array<f32>;
 @group(0) @binding(9) var<storage, read> prevYBuf: array<f32>;
 ${buildSharedFilterWGSL(10, 11, 12)}
-
-fn pcg_hash(v_in: u32) -> f32 {
-    let state = v_in * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    let res = (word >> 22u) ^ word;
-    return f32(res) / 4294967295.0;
-}
-
-fn project_non_spatial_rtc(
-    val: f32,
-    domMin: f32,
-    domMax: f32,
-    rtcAnchor: f32,
-    rtcScale: f32,
-    isLiteral: bool
-) -> f32 {
-    let effVal = select(
-        clamp(val, min(domMin, domMax), max(domMin, domMax)),
-        val,
-        isLiteral
-    );
-    if (rtcScale == 0.0) {
-        return rtcAnchor;
-    }
-    return (effVal - rtcAnchor) * rtcScale;
-}
+${SHARED_PCG_RTC_WGSL}
 
 ${sharedColormapWGSL}
 
@@ -768,6 +805,73 @@ fn splat_log_density_pixel(px: i32, py: i32, baseColor: vec3<f32>, tNorm: f32, w
 }
 
 ${SHARED_SPLATTING_MEAN_WGSL}
+${SHARED_SPLATTING_LINEAR_FLUX_WGSL}
+
+fn norm_cdf_approx(z: f32) -> f32 {
+    let x = abs(z) * 0.70710678;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let erfcVal = poly * exp(-x * x);
+    return select(1.0 - 0.5 * erfcVal, 0.5 * erfcVal, z < 0.0);
+}
+
+fn splat_linear_flux_star(fx: f32, fy: f32, sig: f32, scaledAmpRgb: vec3<f32>) {
+    if (sig <= 0.45) {
+        let px = fx - 0.5;
+        let py = fy - 0.5;
+        let ix = i32(floor(px));
+        let iy = i32(floor(py));
+        let tx = px - f32(ix);
+        let ty = py - f32(iy);
+        splat_linear_flux_pixel(ix, iy, scaledAmpRgb * ((1.0 - tx) * (1.0 - ty)));
+        splat_linear_flux_pixel(ix + 1, iy, scaledAmpRgb * (tx * (1.0 - ty)));
+        splat_linear_flux_pixel(ix, iy + 1, scaledAmpRgb * ((1.0 - tx) * ty));
+        splat_linear_flux_pixel(ix + 1, iy + 1, scaledAmpRgb * (tx * ty));
+        return;
+    }
+
+    let rad = min(12.0, ceil(3.0 * sig));
+    let rawMinX = i32(floor(fx - rad));
+    let rawMaxX = i32(floor(fx + rad));
+    let rawMinY = i32(floor(fy - rad));
+    let rawMaxY = i32(floor(fy + rad));
+    let minPx = max(0, rawMinX);
+    let maxPx = min(i32(u.screenWidth) - 1, rawMaxX);
+    let minPy = max(0, rawMinY);
+    let maxPy = min(i32(u.screenHeight) - 1, rawMaxY);
+    if (minPx > maxPx || minPy > maxPy) {
+        return;
+    }
+
+    let invSig = 1.0 / sig;
+    let spanX = max(1e-6, norm_cdf_approx((f32(rawMaxX + 1) - fx) * invSig) - norm_cdf_approx((f32(rawMinX) - fx) * invSig));
+    let spanY = max(1e-6, norm_cdf_approx((f32(rawMaxY + 1) - fy) * invSig) - norm_cdf_approx((f32(rawMinY) - fy) * invSig));
+    let normAmp = scaledAmpRgb / (spanX * spanY);
+
+    var wxArr: array<f32, 26>;
+    let countX = min(25, maxPx - minPx + 1);
+    var prevCdfX = norm_cdf_approx((f32(minPx) - fx) * invSig);
+    for (var kx = 0; kx < countX; kx = kx + 1) {
+        let nextCdfX = norm_cdf_approx((f32(minPx + kx + 1) - fx) * invSig);
+        wxArr[kx] = max(0.0, nextCdfX - prevCdfX);
+        prevCdfX = nextCdfX;
+    }
+
+    var prevCdfY = norm_cdf_approx((f32(minPy) - fy) * invSig);
+    for (var py = minPy; py <= maxPy; py = py + 1) {
+        let nextCdfY = norm_cdf_approx((f32(py + 1) - fy) * invSig);
+        let wy = max(0.0, nextCdfY - prevCdfY);
+        prevCdfY = nextCdfY;
+        if (wy > 0.0) {
+            for (var kx = 0; kx < countX; kx = kx + 1) {
+                let wxy = wy * wxArr[kx];
+                if (wxy > 0.0) {
+                    splat_linear_flux_pixel(minPx + kx, py, normAmp * wxy);
+                }
+            }
+        }
+    }
+}
 
 fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     if (gid.x >= u.numPoints) {
@@ -983,13 +1087,19 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
 
     let ndcX = relWorldX * u.invCamSpanX;
     let ndcY = fromTopY * u.invCamSpanY;
-    let inScreen = (ndcX >= 0.0 && ndcX < 1.0 && ndcY >= 0.0 && ndcY < 1.0);
-    if (!inScreen) {
-        return;
-    }
-
+    let isLinearFlux0 = (u.mode == 0u) && ((u.extraFlags & 32u) != 0u);
     let fx = ndcX * f32(u.screenWidth);
     let fy = ndcY * f32(u.screenHeight);
+    if (isLinearFlux0) {
+        if (fx <= -12.0 || fx >= f32(u.screenWidth) + 12.0 || fy <= -12.0 || fy >= f32(u.screenHeight) + 12.0) {
+            return;
+        }
+    } else {
+        let inScreen = (ndcX >= 0.0 && ndcX < 1.0 && ndcY >= 0.0 && ndcY < 1.0);
+        if (!inScreen) {
+            return;
+        }
+    }
     let cpx = clamp(i32(fx), 0, i32(u.screenWidth) - 1);
     let cpy = clamp(i32(fy), 0, i32(u.screenHeight) - 1);
 
@@ -1067,6 +1177,36 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     let extraZoomGrowth =
         pow(2.0, max(0.0, u.logZoom - 6.0) * u.zoomBalance) *
         pow(2.0, min(u.logZoom, 6.0) * (u.zoomBalance - 0.22));
+
+    if (isLinearFlux0) {
+        if (fadeAlpha <= 0.001) {
+            return;
+        }
+        var cValFlux = colorVal;
+        if (!(cValFlux == cValFlux)) {
+            cValFlux = 0.5 * (u.colorMin + u.colorMax);
+        }
+        let fluxCol = eval_color(cValFlux, globalX, globalY);
+        let pow10 = palette.optFluxParams0.x;
+        let deltaCap = rawSize - palette.optFluxParams0.y;
+        let log10F = clamp(pow10 * deltaCap, -20.0, 20.0);
+        var fDisp = exp2(log10F * 3.32192809);
+        let ex = palette.optFluxParams0.z;
+        if (fDisp > 1.0 && ex != 1.0) {
+            fDisp = pow(fDisp, ex);
+        }
+        let brightExcess = select(max(0.0, deltaCap), max(0.0, -deltaCap), pow10 < 0.0);
+        let s0 = max(0.2, palette.optFluxParams1.x);
+        let rawSig = min(
+            s0 + palette.optFluxParams1.y + palette.optFluxParams1.z * brightExcess,
+            palette.optFluxParams1.w
+        );
+        let sig = clamp(rawSig * u.pointSizeScale, 0.2, 12.0);
+        let ampFactor = fDisp * ((rawSig / s0) * (rawSig / s0));
+        let opMul = select(1.0, clamp(u.resolvedPointOpacity, 0.01, 1.0), u.resolvedPointOpacity >= 0.0) * fadeAlpha;
+        splat_linear_flux_star(fx, fy, sig, fluxCol * (ampFactor * opMul * palette.optFluxParams0.w));
+        return;
+    }
 
     var diameterPx = 1.0;
     var dynamicOpacity = 0.1;
@@ -1264,8 +1404,53 @@ struct ResolveFilterUniforms {
 @group(0) @binding(1) var<storage, read> accumBuf: array<u32>;
 @group(0) @binding(2) var<uniform> filterStyle: ResolveFilterUniforms;
 @group(0) @binding(3) var<uniform> palette: PaletteUniforms;
+@group(0) @binding(4) var<storage, read> autoExpOut: array<f32>;
 
 ${sharedColormapWGSL}
+
+fn linear_to_srgb_res(c: vec3<f32>) -> vec3<f32> {
+    let p = max(c, vec3<f32>(0.0));
+    return clamp(select(1.055 * pow(p, vec3<f32>(1.0 / 2.4)) - 0.055, p * 12.92, p <= vec3<f32>(0.0031308)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn resolve_lupton_linear_rgb(idx: u32) -> vec3<f32> {
+    let base3 = idx * 3u;
+    let rU = accumBuf[base3];
+    let gU = accumBuf[base3 + 1u];
+    let bU = accumBuf[base3 + 2u];
+    if ((rU | gU | bU) == 0u) {
+        return vec3<f32>(0.0);
+    }
+    let invScale = palette.optStretch1.x;
+    let tRgb = vec3<f32>(f32(rU), f32(gU), f32(bU)) * invScale;
+    let wv = vec3<f32>(0.30, 0.59, 0.11);
+    let L = dot(tRgb, wv);
+    if (L <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let lo = autoExpOut[0];
+    let k = max(1e-9, autoExpOut[1]);
+    let invAsinh = max(1e-9, autoExpOut[3]);
+    let expGain = max(0.02, palette.optStretch1.y);
+    let x = max(L - lo, 0.0) * expGain * k;
+    let T = log(x + sqrt(x * x + 1.0)) * invAsinh;
+    if (T <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let gamma = palette.optStretch0.x;
+    let sat = palette.optStretch0.y;
+    let topScale = palette.optStretch0.z;
+    let knee = clamp(palette.optStretch0.w, 0.5, 0.98);
+    var ch = pow(max(tRgb, vec3<f32>(0.0)) / max(L, 1e-15), vec3<f32>(sat));
+    ch = ch / max(dot(ch, wv), 1e-9);
+    var rgb = topScale * pow(T, gamma) * ch;
+    let mx = max(rgb.r, max(rgb.g, rgb.b));
+    if (mx > knee) {
+        let sh = max(1.0 - knee, 1e-4);
+        rgb = (rgb / max(mx, 1e-9)) * (1.0 - sh * exp(-(mx - knee) / sh));
+    }
+    return max(rgb, vec3<f32>(0.0));
+}
 
 struct VSOut {
     @builtin(position) pos: vec4<f32>,
@@ -1332,142 +1517,71 @@ fn eval_mode1_lit_and_cov(w0: u32, w1: u32, isLightBg: bool, isDiscShape: bool, 
     return vec4<f32>(litCol, cov);
 }
 
-@fragment
-fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
-    let px = min(u32(fragCoord.x), u.screenWidth - 1u);
-    let py = min(u32(fragCoord.y), u.screenHeight - 1u);
-    let idx = py * u.screenWidth + px;
-
-    let isLightBg = (u.extraFlags & 1u) != 0u;
-    let isDiscShape = (u.extraFlags & 8u) != 0u;
-    let bg = palette.bgColor.rgb;
-    if (idx >= u.maxAccumPixels) {
-        return vec4<f32>(bg, 1.0);
-    }
-
-    let base2 = idx * 2u;
-    let w0 = accumBuf[base2];
-    let w1 = accumBuf[base2 + 1u];
-
-    // Mode 1 Resolve (Categorical & Generic Numeric Log-Density — D10 + v0.1.1 Pushback #11 + Priority 2 Crisp Discs):
-    if (u.mode == 1u) {
-        let m1 = eval_mode1_lit_and_cov(w0, w1, isLightBg, isDiscShape, false, 1.0);
-        if (m1.w < 0.0) {
-            return vec4<f32>(bg, 1.0);
-        }
-        return vec4<f32>(mix(bg, m1.rgb, m1.w), 1.0);
-    }
-
-    if (w0 == 0u && w1 == 0u) {
-        return vec4<f32>(bg, 1.0);
-    }
-
-    // Mode 2: Per-Pixel Unbiased Mean Field Resolve (12-bit unclamped archive range -> active color domain)
-    if (u.mode == 2u) {
-        if (w1 == 0u) {
-            return vec4<f32>(bg, 1.0);
-        }
-        let meanEnc = f32(w0) / (f32(w1) * 4095.0);
-        let meanVal = u.overviewContrastT + meanEnc * u.deepHighlightT;
-        let rawCSpan = u.colorMax - u.colorMin;
-        let cSpan = select(rawCSpan, 1e-6, abs(rawCSpan) < 1e-6);
-        var meanT = clamp((meanVal - u.colorMin) / cSpan, 0.0, 1.0);
-        if ((u.extraFlags & 2u) != 0u) {
-            meanT = 1.0 - meanT;
-        }
-        let scaleId = (u.flags >> 8u) & 15u;
-        let col = eval_ramp(meanT, scaleId);
-        let coverage = smoothstep(0.0, 2.5, f32(w1) * 0.125);
-        return vec4<f32>(mix(bg, col, coverage), 1.0);
-    }
-
-    // Mode 0: 16-bit Optical RGB Resolve (scale 1024.0 — additive RGB bloom)
-    let r = f32(min(w0 & 0xFFFFu, 1024u)) / 1024.0;
-    let g = f32(min(w0 >> 16u, 1024u)) / 1024.0;
-    let b = f32(min(w1 & 0xFFFFu, 1024u)) / 1024.0;
-    let rgb = vec3<f32>(r, g, b);
-
-    if (isLightBg) {
-        let lum = clamp(max(r, max(g, b)), 0.0, 1.0);
-        return vec4<f32>(mix(bg, clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), lum), 1.0);
-    }
-
-    return vec4<f32>(clamp(bg + rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-}
-
-// Pass 1 of 2-pass context dim (unselectedOpacity > 0 in Mode 0 / Mode 1):
-// Resolves unselected background points desaturated at unselectedOpacity over opaque bg.
-@fragment
-fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
+fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
     let px = min(u32(fragCoord.x), u.screenWidth - 1u);
     let py = min(u32(fragCoord.y), u.screenHeight - 1u);
     let idx = py * u.screenWidth + px;
     let isLightBg = (u.extraFlags & 1u) != 0u;
     let isDiscShape = (u.extraFlags & 8u) != 0u;
+    let isLinearFlux0 = (u.mode == 0u) && ((u.extraFlags & 32u) != 0u);
     let bg = palette.bgColor.rgb;
     let dimOp = clamp(filterStyle.styleParams.x, 0.0, 1.0);
-
-    if (idx >= u.maxAccumPixels || dimOp <= 0.0) {
-        return vec4<f32>(bg, 1.0);
+    let emptyCol = select(vec4<f32>(bg, 1.0), vec4<f32>(0.0), passKind == 2u);
+    if (idx >= u.maxAccumPixels || (passKind == 1u && dimOp <= 0.0)) {
+        return emptyCol;
     }
+
+    if (isLinearFlux0) {
+        let linRgb = resolve_lupton_linear_rgb(idx);
+        if (passKind == 0u) {
+            if (isLightBg) {
+                let srgbFg = linear_to_srgb_res(clamp(linRgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+                let lum = clamp(max(srgbFg.r, max(srgbFg.g, srgbFg.b)), 0.0, 1.0);
+                return vec4<f32>(mix(bg, srgbFg, lum), 1.0);
+            }
+            let bgLin = vec3<f32>(palette.optStretch1.z, palette.optStretch1.w, palette.bgColor.w);
+            return vec4<f32>(linear_to_srgb_res(clamp(linRgb + bgLin, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
+        }
+        if (max(linRgb.r, max(linRgb.g, linRgb.b)) <= 0.0) {
+            return emptyCol;
+        }
+        let srgbFg = linear_to_srgb_res(clamp(linRgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+        let lum0 = clamp(max(srgbFg.r, max(srgbFg.g, srgbFg.b)), 0.0, 1.0);
+        if (passKind == 1u) {
+            let luma0 = dot(srgbFg, vec3<f32>(0.299, 0.587, 0.114));
+            let muted0 = mix(vec3<f32>(luma0), srgbFg, 0.35);
+            if (isLightBg) {
+                return vec4<f32>(mix(bg, muted0, lum0 * dimOp), 1.0);
+            }
+            return vec4<f32>(clamp(bg + muted0 * dimOp, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        }
+        if (isLightBg) {
+            return vec4<f32>(srgbFg * lum0, lum0);
+        }
+        return vec4<f32>(srgbFg, 0.0);
+    }
+
     let base2 = idx * 2u;
     let w0 = accumBuf[base2];
     let w1 = accumBuf[base2 + 1u];
     if (w0 == 0u && w1 == 0u) {
-        return vec4<f32>(bg, 1.0);
+        return emptyCol;
     }
 
     if (u.mode == 1u) {
-        let m1 = eval_mode1_lit_and_cov(w0, w1, isLightBg, isDiscShape, true, dimOp);
+        let m1 = eval_mode1_lit_and_cov(w0, w1, isLightBg, isDiscShape, passKind == 1u, select(1.0, dimOp, passKind == 1u));
         if (m1.w < 0.0) {
-            return vec4<f32>(bg, 1.0);
+            return emptyCol;
+        }
+        if (passKind == 2u) {
+            return vec4<f32>(m1.rgb * m1.w, m1.w);
         }
         return vec4<f32>(mix(bg, m1.rgb, m1.w), 1.0);
     }
 
-    let r = f32(min(w0 & 0xFFFFu, 1024u)) / 1024.0;
-    let g = f32(min(w0 >> 16u, 1024u)) / 1024.0;
-    let b = f32(min(w1 & 0xFFFFu, 1024u)) / 1024.0;
-    let rgb = vec3<f32>(r, g, b);
-    let luma = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let mutedOpt = mix(vec3<f32>(luma), rgb, 0.35);
-    if (isLightBg) {
-        let lum = clamp(max(r, max(g, b)), 0.0, 1.0) * dimOp;
-        return vec4<f32>(mix(bg, clamp(mutedOpt, vec3<f32>(0.0), vec3<f32>(1.0)), lum), 1.0);
-    }
-    return vec4<f32>(clamp(bg + mutedOpt * dimOp, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-}
-
-// Pass 2 of 2-pass context dim: Premultiplied-alpha foreground resolve (one / one-minus-src-alpha).
-// Outputs vec4(0.0) on empty pixels so Pass 1's dimmed context cloud is preserved with zero halos.
-@fragment
-fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
-    let px = min(u32(fragCoord.x), u.screenWidth - 1u);
-    let py = min(u32(fragCoord.y), u.screenHeight - 1u);
-    let idx = py * u.screenWidth + px;
-    if (idx >= u.maxAccumPixels) {
-        return vec4<f32>(0.0);
-    }
-    let base2 = idx * 2u;
-    let w0 = accumBuf[base2];
-    let w1 = accumBuf[base2 + 1u];
-    if (w0 == 0u && w1 == 0u) {
-        return vec4<f32>(0.0);
-    }
-    let isLightBg = (u.extraFlags & 1u) != 0u;
-    let isDiscShape = (u.extraFlags & 8u) != 0u;
-
-    if (u.mode == 1u) {
-        let m1 = eval_mode1_lit_and_cov(w0, w1, isLightBg, isDiscShape, false, 1.0);
-        if (m1.w < 0.0) {
-            return vec4<f32>(0.0);
-        }
-        return vec4<f32>(m1.rgb * m1.w, m1.w);
-    }
-
-    if (u.mode == 2u) {
+    if (u.mode == 2u && passKind != 1u) {
         if (w1 == 0u) {
-            return vec4<f32>(0.0);
+            return emptyCol;
         }
         let meanEnc = f32(w0) / (f32(w1) * 4095.0);
         let meanVal = u.overviewContrastT + meanEnc * u.deepHighlightT;
@@ -1479,54 +1593,78 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         }
         let col = eval_ramp(meanT, (u.flags >> 8u) & 15u);
         let coverage = smoothstep(0.0, 2.5, f32(w1) * 0.125);
-        return vec4<f32>(col * coverage, coverage);
+        if (passKind == 2u) {
+            return vec4<f32>(col * coverage, coverage);
+        }
+        return vec4<f32>(mix(bg, col, coverage), 1.0);
     }
 
-    let r = f32(min(w0 & 0xFFFFu, 1024u)) / 1024.0;
-    let g = f32(min(w0 >> 16u, 1024u)) / 1024.0;
-    let b = f32(min(w1 & 0xFFFFu, 1024u)) / 1024.0;
-    let clampedRgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
-    if (isLightBg) {
-        let lum = clamp(max(r, max(g, b)), 0.0, 1.0);
-        return vec4<f32>(clampedRgb * lum, lum);
+    let rgb = vec3<f32>(f32(min(w0 & 0xFFFFu, 1024u)), f32(min(w0 >> 16u, 1024u)), f32(min(w1 & 0xFFFFu, 1024u))) / 1024.0;
+    let clampedRgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lum = clamp(max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0);
+    if (passKind == 2u) {
+        if (isLightBg) {
+            return vec4<f32>(clampedRgb * lum, lum);
+        }
+        return vec4<f32>(clampedRgb, 0.0);
     }
-    return vec4<f32>(clampedRgb, 0.0);
+    if (passKind == 1u) {
+        let luma = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let mutedOpt = mix(vec3<f32>(luma), rgb, 0.35);
+        if (isLightBg) {
+            return vec4<f32>(mix(bg, clamp(mutedOpt, vec3<f32>(0.0), vec3<f32>(1.0)), lum * dimOp), 1.0);
+        }
+        return vec4<f32>(clamp(bg + mutedOpt * dimOp, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+    if (isLightBg) {
+        return vec4<f32>(mix(bg, clampedRgb, lum), 1.0);
+    }
+    return vec4<f32>(clamp(bg + rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
+    return resolve_pixel_impl(fragCoord, 0u);
+}
+
+@fragment
+fn fs_dim_bg(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
+    return resolve_pixel_impl(fragCoord, 1u);
+}
+
+@fragment
+fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
+    return resolve_pixel_impl(fragCoord, 2u);
 }
 `;
+
+        const fragEntry = (
+            binding: number,
+            type: GPUBufferBindingType,
+            minBindingSize?: number
+        ): GPUBindGroupLayoutEntry => ({
+            binding,
+            visibility: GPUShaderStage.FRAGMENT,
+            buffer: { type, ...(minBindingSize ? { minBindingSize } : {}) },
+        });
 
         // 5 uniform buffers (0, 6, 10, 11, 12; 3 dynamic <= 8) and 8 storage buffers (1..5, 7..9 <= 8) <= universal WebGPU baseline!
         this.computeBindGroupLayout = this.device.createBindGroupLayout({
             label: 'ComputeRasterizer_ComputeBGL',
             entries: [
-                {
-                    binding: 0,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: UNIFORM_BINDING_SIZE },
-                },
-                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform', minBindingSize: PALETTE_UNIFORM_BYTES } },
-                { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-                { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                {
-                    binding: 10,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'uniform', minBindingSize: GLOBAL_FILTER_UNIFORM_BYTES },
-                },
-                {
-                    binding: 11,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: SLOT_MASK_SLICE_BYTES },
-                },
-                {
-                    binding: 12,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: SLOT_MASK_SLICE_BYTES },
-                },
+                compBglEntry(0, 'uniform', UNIFORM_BINDING_SIZE, true),
+                compBglEntry(1),
+                compBglEntry(2),
+                compBglEntry(3),
+                compBglEntry(4),
+                compBglEntry(5),
+                compBglEntry(6, 'uniform', PALETTE_UNIFORM_BYTES),
+                compBglEntry(7, 'storage'),
+                compBglEntry(8),
+                compBglEntry(9),
+                compBglEntry(10, 'uniform', GLOBAL_FILTER_UNIFORM_BYTES),
+                compBglEntry(11, 'uniform', SLOT_MASK_SLICE_BYTES, true),
+                compBglEntry(12, 'uniform', SLOT_MASK_SLICE_BYTES, true),
             ],
         });
 
@@ -1545,22 +1683,11 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         this.resolveBindGroupLayout = this.device.createBindGroupLayout({
             label: 'ComputeRasterizer_ResolveBGL',
             entries: [
-                {
-                    binding: 0,
-                    visibility: GPUShaderStage.FRAGMENT,
-                    buffer: { type: 'uniform', minBindingSize: UNIFORM_BINDING_SIZE },
-                },
-                { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-                {
-                    binding: 2,
-                    visibility: GPUShaderStage.FRAGMENT,
-                    buffer: { type: 'uniform', minBindingSize: GLOBAL_FILTER_UNIFORM_BYTES },
-                },
-                {
-                    binding: 3,
-                    visibility: GPUShaderStage.FRAGMENT,
-                    buffer: { type: 'uniform', minBindingSize: PALETTE_UNIFORM_BYTES },
-                },
+                fragEntry(0, 'uniform', UNIFORM_BINDING_SIZE),
+                fragEntry(1, 'read-only-storage'),
+                fragEntry(2, 'uniform', GLOBAL_FILTER_UNIFORM_BYTES),
+                fragEntry(3, 'uniform', PALETTE_UNIFORM_BYTES),
+                fragEntry(4, 'read-only-storage'),
             ],
         });
 
@@ -1722,31 +1849,11 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         this.areaBindGroupLayout = this.device.createBindGroupLayout({
             label: 'ComputeRasterizer_AreaBGL',
             entries: [
-                {
-                    binding: 0,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'uniform', minBindingSize: UNIFORM_BINDING_SIZE },
-                },
-                {
-                    binding: 1,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'read-only-storage' },
-                },
-                {
-                    binding: 2,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'read-only-storage' },
-                },
-                {
-                    binding: 3,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'storage' },
-                },
-                {
-                    binding: 4,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'uniform', minBindingSize: GLOBAL_FILTER_UNIFORM_BYTES },
-                },
+                compBglEntry(0, 'uniform', UNIFORM_BINDING_SIZE),
+                compBglEntry(1),
+                compBglEntry(2),
+                compBglEntry(3, 'storage'),
+                compBglEntry(4, 'uniform', GLOBAL_FILTER_UNIFORM_BYTES),
             ],
         });
 
@@ -1755,11 +1862,12 @@ ${SHARED_SLOT_UNIFORM_STRUCT_WGSL}
 
 @group(0) @binding(0) var<uniform> u: SlotUniforms;
 @group(0) @binding(1) var<storage, read> areaDispatch: array<u32>;
-@group(0) @binding(2) var<storage, read> areaCells: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> areaCells: array<f32>;
 @group(0) @binding(3) var<storage, read_write> accumBuf: array<atomic<u32>>;
 ${buildGlobalFilterUniformsAndLassoWGSL(4)}
 
 ${SHARED_SPLATTING_MEAN_WGSL}
+${SHARED_SPLATTING_LINEAR_FLUX_WGSL}
 
 @compute @workgroup_size(16, 16, 1)
 fn area_main(
@@ -1827,15 +1935,33 @@ fn area_main(
     let ty = gy - f32(y0);
 
     let cellBase = areaDispatch[rBase + 4u];
-    let c00 = areaCells[cellBase + y0 * C + x0];
-    let c10 = areaCells[cellBase + y0 * C + x1];
-    let c01 = areaCells[cellBase + y1 * C + x0];
-    let c11 = areaCells[cellBase + y1 * C + x1];
+    let i00 = cellBase + y0 * C + x0;
+    let i10 = cellBase + y0 * C + x1;
+    let i01 = cellBase + y1 * C + x0;
+    let i11 = cellBase + y1 * C + x1;
 
     let w00 = (1.0 - tx) * (1.0 - ty);
     let w10 = tx * (1.0 - ty);
     let w01 = (1.0 - tx) * ty;
     let w11 = tx * ty;
+
+    if (areaDispatch[3] == 1u) {
+        let b00 = i00 * 4u;
+        let b10 = i10 * 4u;
+        let b01 = i01 * 4u;
+        let b11 = i11 * 4u;
+        let rLin = w00 * areaCells[b00] + w10 * areaCells[b10] + w01 * areaCells[b01] + w11 * areaCells[b11];
+        let gLin = w00 * areaCells[b00 + 1u] + w10 * areaCells[b10 + 1u] + w01 * areaCells[b01 + 1u] + w11 * areaCells[b11 + 1u];
+        let bLin = w00 * areaCells[b00 + 2u] + w10 * areaCells[b10 + 2u] + w01 * areaCells[b01 + 2u] + w11 * areaCells[b11 + 2u];
+        let scaleOverArea = bitcast<f32>(areaDispatch[rBase + 9u]);
+        splat_linear_flux_pixel(i32(px), i32(py), vec3<f32>(rLin, gLin, bLin) * scaleOverArea);
+        return;
+    }
+
+    let c00 = vec2<f32>(areaCells[i00 * 2u], areaCells[i00 * 2u + 1u]);
+    let c10 = vec2<f32>(areaCells[i10 * 2u], areaCells[i10 * 2u + 1u]);
+    let c01 = vec2<f32>(areaCells[i01 * 2u], areaCells[i01 * 2u + 1u]);
+    let c11 = vec2<f32>(areaCells[i11 * 2u], areaCells[i11 * 2u + 1u]);
 
     let bilerpCount = w00 * c00.x + w10 * c10.x + w01 * c01.x + w11 * c11.x;
     if (bilerpCount <= 0.0) {
@@ -1886,10 +2012,12 @@ fn area_main(
         camTop: number,
         invCamSpanX: number,
         invCamSpanY: number,
-        kernelRadius: number
+        kernelRadius: number,
+        fluxToU32Scale = 0
     ): [number, number, number] | null {
         const data = this.activeAreaData;
         if (!data || !this.areaCellsBuffer || data.regions.length === 0) return null;
+        const isSplitMode0 = data.areaKind === 'mode0_split' || data.cellsStride === 4;
 
         const swapped = xAxis.field === 'y_u16';
         const xDomSpan = Math.abs(xAxis.domain[1] - xAxis.domain[0]) < 1e-12 ? 1.0 : xAxis.domain[1] - xAxis.domain[0];
@@ -1945,7 +2073,9 @@ fn area_main(
             f32[rBase + 6] = 1.0 / rtcX.step;
             f32[rBase + 7] = rtcY.base;
             f32[rBase + 8] = 1.0 / rtcY.step;
-            f32[rBase + 9] = wKernel / Math.max(1.0, cellWpx * cellHpx);
+            f32[rBase + 9] = isSplitMode0
+                ? fluxToU32Scale / Math.max(1e-6, cellWpx * cellHpx)
+                : wKernel / Math.max(1.0, cellWpx * cellHpx);
             const minCellX = Math.max(0, Math.min(cells - 1, Math.round(reg.qx0 * cells)));
             const maxCellX = Math.max(minCellX + 1, Math.min(cells, Math.round(reg.qx1 * cells)));
             const minCellY = Math.max(0, Math.min(cells - 1, Math.round(reg.qy0 * cells)));
@@ -1965,7 +2095,7 @@ fn area_main(
         u32[0] = visCount >>> 0;
         u32[1] = cells >>> 0;
         u32[2] = swapped ? 1 : 0;
-        u32[3] = 0;
+        u32[3] = isSplitMode0 ? 1 : 0;
 
         const byteLen = (4 + visCount * 12) * 4;
         const alignedBytes = Math.max(64, (byteLen + 15) & ~15);
@@ -1993,25 +2123,11 @@ fn area_main(
         this.areaBindGroup = this.device.createBindGroup({
             layout: this.areaBindGroupLayout!,
             entries: [
-                {
-                    binding: 0,
-                    resource: {
-                        buffer: this.uniformBuffer!,
-                        offset: 0,
-                        size: UNIFORM_BINDING_SIZE,
-                    },
-                },
-                { binding: 1, resource: { buffer: this.areaDispatchBuffer! } },
-                { binding: 2, resource: { buffer: this.areaCellsBuffer! } },
-                { binding: 3, resource: { buffer: this.accumBuffer! } },
-                {
-                    binding: 4,
-                    resource: {
-                        buffer: globalFilterBuf,
-                        offset: 0,
-                        size: GLOBAL_FILTER_UNIFORM_BYTES,
-                    },
-                },
+                bgEntry(0, this.uniformBuffer!, UNIFORM_BINDING_SIZE),
+                bgEntry(1, this.areaDispatchBuffer!),
+                bgEntry(2, this.areaCellsBuffer!),
+                bgEntry(3, this.accumBuffer!),
+                bgEntry(4, globalFilterBuf, GLOBAL_FILTER_UNIFORM_BYTES),
             ],
         });
         this.areaBindGroupFilterBuf = globalFilterBuf;
@@ -2069,47 +2185,19 @@ fn area_main(
         const bindGroup = this.device.createBindGroup({
             layout: this.computeBindGroupLayout,
             entries: [
-                {
-                    binding: 0,
-                    resource: {
-                        buffer: uniformBuf,
-                        offset: 0,
-                        size: UNIFORM_BINDING_SIZE,
-                    },
-                },
-                { binding: 1, resource: { buffer: xyBuf } },
-                { binding: 2, resource: { buffer: colorBuf } },
-                { binding: 3, resource: { buffer: sizeBuf } },
-                { binding: 4, resource: { buffer: xBuf } },
-                { binding: 5, resource: { buffer: yBuf } },
-                { binding: 6, resource: { buffer: this.paletteBuffer! } },
-                { binding: 7, resource: { buffer: this.accumBuffer! } },
-                { binding: 8, resource: { buffer: prevXBuf } },
-                { binding: 9, resource: { buffer: prevYBuf } },
-                {
-                    binding: 10,
-                    resource: {
-                        buffer: globalFilterBuf,
-                        offset: 0,
-                        size: GLOBAL_FILTER_UNIFORM_BYTES,
-                    },
-                },
-                {
-                    binding: 11,
-                    resource: {
-                        buffer: maskBuf,
-                        offset: 0,
-                        size: SLOT_MASK_SLICE_BYTES,
-                    },
-                },
-                {
-                    binding: 12,
-                    resource: {
-                        buffer: egoMaskBuf,
-                        offset: 0,
-                        size: SLOT_MASK_SLICE_BYTES,
-                    },
-                },
+                bgEntry(0, uniformBuf, UNIFORM_BINDING_SIZE),
+                bgEntry(1, xyBuf),
+                bgEntry(2, colorBuf),
+                bgEntry(3, sizeBuf),
+                bgEntry(4, xBuf),
+                bgEntry(5, yBuf),
+                bgEntry(6, this.paletteBuffer!),
+                bgEntry(7, this.accumBuffer!),
+                bgEntry(8, prevXBuf),
+                bgEntry(9, prevYBuf),
+                bgEntry(10, globalFilterBuf, GLOBAL_FILTER_UNIFORM_BYTES),
+                bgEntry(11, maskBuf, SLOT_MASK_SLICE_BYTES),
+                bgEntry(12, egoMaskBuf, SLOT_MASK_SLICE_BYTES),
             ],
         });
 
@@ -2138,7 +2226,12 @@ fn area_main(
         beforeForegroundPass?: (encoder: GPUCommandEncoder, targetView: GPUTextureView) => void
     ): boolean {
         if (!this.init()) return false;
-        this.ensureScreenBuffers();
+        const isLinearFluxMode0 = tileStore.isLinearFluxMode0;
+        const relZoom = camera.zoom / Math.max(1e-30, this.rendererWrapper.baseZoom);
+        const fluxParams = isLinearFluxMode0
+            ? tileStore.evaluateLinearFluxZoomParams(relZoom)
+            : null;
+        this.ensureScreenBuffers(fluxParams ? 3 : 2);
         if (
             !this.accumBuffer ||
             !this.resolveBindGroup ||
@@ -2153,8 +2246,22 @@ fn area_main(
             tileStore.lightBackground,
             tileStore.backgroundColorHex
         );
+        const sizeFieldForOrigin = tileStore.currentConfig.size.field;
+        const sizeOrigin = sizeFieldForOrigin ? (tileStore.colOrigins[sizeFieldForOrigin] ?? 0) : 0;
+        const manualExpGain =
+            fluxParams && tileStore.exposure !== 'auto'
+                ? Math.max(0.02, Number(tileStore.exposure))
+                : 1.0;
         const bgKey = `${bgR},${bgG},${bgB}`;
-        if ((tileStore.paletteDirty || bgKey !== this.lastUploadedBgKey) && this.paletteBuffer) {
+        const fluxKey = fluxParams
+            ? `${fluxParams.pow10},${fluxParams.cap.toFixed(5)},${sizeOrigin},${fluxParams.ex.toFixed(5)},${fluxParams.fluxToU32Scale},${fluxParams.g.toFixed(5)},${manualExpGain}`
+            : 'v01';
+        if (
+            (tileStore.paletteDirty ||
+                bgKey !== this.lastUploadedBgKey ||
+                fluxKey !== this.lastUploadedFluxKey) &&
+            this.paletteBuffer
+        ) {
             const pal = tileStore.categoricalPalette;
             const stops = tileStore.customColorStops;
             const palBuf = new ArrayBuffer(PALETTE_UNIFORM_BYTES);
@@ -2183,13 +2290,38 @@ fn area_main(
             palF32[94] = dh ? dh.slope : 0.0;
             palF32[95] = 0.0;
 
+            const s2l = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
             palF32[96] = bgR;
             palF32[97] = bgG;
             palF32[98] = bgB;
-            palF32[99] = 1.0;
+            palF32[99] = s2l(bgB);
+
+            if (fluxParams) {
+                const st = ot?.arcsinhStretch;
+                palF32[100] = fluxParams.pow10;
+                palF32[101] = fluxParams.cap - sizeOrigin;
+                palF32[102] = fluxParams.ex;
+                palF32[103] = fluxParams.fluxToU32Scale;
+
+                palF32[104] = fluxParams.baseSigma;
+                palF32[105] = fluxParams.deepSigmaAdd * fluxParams.g;
+                palF32[106] = fluxParams.brightGrow * fluxParams.g;
+                palF32[107] = fluxParams.maxSigma;
+
+                palF32[108] = st?.gamma ?? 2.1;
+                palF32[109] = st?.saturation ?? 2.7;
+                palF32[110] = st?.topScale ?? 0.68;
+                palF32[111] = st?.highlightKnee ?? 0.8;
+
+                palF32[112] = 1.0 / fluxParams.fluxToU32Scale;
+                palF32[113] = manualExpGain;
+                palF32[114] = s2l(bgR);
+                palF32[115] = s2l(bgG);
+            }
 
             this.device.queue.writeBuffer(this.paletteBuffer, 0, palBuf);
             this.lastUploadedBgKey = bgKey;
+            this.lastUploadedFluxKey = fluxKey;
             tileStore.paletteDirty = false;
         }
 
@@ -2250,6 +2382,7 @@ fn area_main(
                 (tileStore.invertColorScale ? 2 : 0) |
                 (tileStore.hasZoomReveal ? 4 : 0) |
                 (isDiscShape ? 8 : 0) |
+                (fluxParams ? 32 : 0) |
                 (isTransitioning ? 65536 : 0) |
                 (prevIsXSpatial ? 131072 : 0) |
                 (prevIsYSpatial ? 262144 : 0) |
@@ -2374,72 +2507,6 @@ fn area_main(
         const maxDiamCss = isDiscShape ? unscaledMaxDiamCss * discScale : unscaledMaxDiamCss;
         const maxPointDiameterPx = maxDiamCss * (isOptical ? opticalPxScale : dpr);
 
-        // Populate Slot 0 header uniforms so Resolve Pass always reads active global uniforms at offset 0
-        const writeCommonUniforms = (base: number) => {
-            this.uniformF32[base + 0] = camLeft;
-            this.uniformF32[base + 1] = camRight;
-            this.uniformF32[base + 2] = camBottom;
-            this.uniformF32[base + 3] = camTop;
-            this.uniformU32[base + 4] = this.width;
-            this.uniformU32[base + 5] = this.height;
-            this.uniformU32[base + 6] = 0;
-            this.uniformU32[base + 7] = computeMode;
-
-            this.uniformF32[base + 12] = globalTime;
-            this.uniformF32[base + 13] = zoomT;
-            this.uniformF32[base + 14] = bCutoff;
-            this.uniformF32[base + 15] = dpr;
-
-            this.uniformF32[base + 16] = xAxis.domain[0];
-            this.uniformF32[base + 17] = xAxis.domain[1];
-            this.uniformF32[base + 18] = xAxis.range[0];
-            this.uniformF32[base + 19] = xAxis.range[1];
-
-            this.uniformF32[base + 20] = yAxis.domain[0];
-            this.uniformF32[base + 21] = yAxis.domain[1];
-            this.uniformF32[base + 22] = yAxis.range[0];
-            this.uniformF32[base + 23] = yAxis.range[1];
-
-            this.uniformF32[base + 24] = cfg.color.domain[0];
-            this.uniformF32[base + 25] = cfg.color.domain[1];
-            this.uniformF32[base + 26] = cfg.size.domain[0];
-            this.uniformF32[base + 27] = cfg.size.domain[1];
-
-            this.uniformF32[base + 28] = cfg.size.range[0];
-            this.uniformF32[base + 29] = cfg.size.range[1];
-            this.uniformU32[base + 30] = flags;
-            this.uniformU32[base + 31] = dictLen;
-
-            this.uniformF32[base + 32] = isOptical ? overviewContrastT : tileStore.mode2EncMin;
-            this.uniformF32[base + 33] = isOptical ? deepHighlightT : tileStore.mode2EncSpan;
-            this.uniformF32[base + 34] = tileStore.kernelRadius;
-            this.uniformU32[base + 35] = extraFlags;
-
-            this.uniformF32[base + 40] = invCamSpanX;
-            this.uniformF32[base + 41] = invCamSpanY;
-            this.uniformF32[base + 42] = tileStore.transitionT;
-            this.uniformU32[base + 43] = this.maxAccumPixels;
-
-            this.uniformF32[base + 44] = prevCfg.x.domain[0];
-            this.uniformF32[base + 45] = prevCfg.x.domain[1];
-            this.uniformF32[base + 46] = prevCfg.x.range[0];
-            this.uniformF32[base + 47] = prevCfg.x.range[1];
-
-            this.uniformF32[base + 48] = prevCfg.y.domain[0];
-            this.uniformF32[base + 49] = prevCfg.y.domain[1];
-            this.uniformF32[base + 50] = prevCfg.y.range[0];
-            this.uniformF32[base + 51] = prevCfg.y.range[1];
-
-            this.uniformF32[base + 56] = logZoom;
-            this.uniformF32[base + 57] = pointSizeScale;
-            this.uniformF32[base + 58] = zoomBalance;
-            this.uniformF32[base + 59] = maxPointDiameterPx;
-
-            this.uniformF32[base + 60] = resolvedPointOpacity;
-            this.uniformF32[base + 61] = resolvedExposure;
-            this.uniformF32[base + 62] = mode1RefCount;
-            this.uniformU32[base + 63] = 0;
-        };
         const globalFilterBuf = this.filterResources.globalFilterBuffer!;
         const activeUserMaskBuf = this.filterResources.getActiveUserMaskBuffer()!;
         const activeEgoMaskBuf = this.filterResources.getActiveEgoMaskBuffer()!;
@@ -2458,7 +2525,61 @@ fn area_main(
             }
         }
 
-        writeCommonUniforms(0);
+        const uF32 = this.uniformF32;
+        const uU32 = this.uniformU32;
+        // Populate Slot 0 header uniforms so Resolve Pass always reads active global uniforms at offset 0
+        uF32[0] = camLeft;
+        uF32[1] = camRight;
+        uF32[2] = camBottom;
+        uF32[3] = camTop;
+        uU32[4] = this.width;
+        uU32[5] = this.height;
+        uU32[6] = 0;
+        uU32[7] = computeMode;
+        uF32[12] = globalTime;
+        uF32[13] = zoomT;
+        uF32[14] = bCutoff;
+        uF32[15] = dpr;
+        uF32[16] = xAxis.domain[0];
+        uF32[17] = xAxis.domain[1];
+        uF32[18] = xAxis.range[0];
+        uF32[19] = xAxis.range[1];
+        uF32[20] = yAxis.domain[0];
+        uF32[21] = yAxis.domain[1];
+        uF32[22] = yAxis.range[0];
+        uF32[23] = yAxis.range[1];
+        uF32[24] = cfg.color.domain[0];
+        uF32[25] = cfg.color.domain[1];
+        uF32[26] = cfg.size.domain[0];
+        uF32[27] = cfg.size.domain[1];
+        uF32[28] = cfg.size.range[0];
+        uF32[29] = cfg.size.range[1];
+        uU32[30] = flags;
+        uU32[31] = dictLen;
+        uF32[32] = isOptical ? overviewContrastT : tileStore.mode2EncMin;
+        uF32[33] = isOptical ? deepHighlightT : tileStore.mode2EncSpan;
+        uF32[34] = tileStore.kernelRadius;
+        uU32[35] = extraFlags;
+        uF32[40] = invCamSpanX;
+        uF32[41] = invCamSpanY;
+        uF32[42] = tileStore.transitionT;
+        uU32[43] = this.maxAccumPixels;
+        uF32[44] = prevCfg.x.domain[0];
+        uF32[45] = prevCfg.x.domain[1];
+        uF32[46] = prevCfg.x.range[0];
+        uF32[47] = prevCfg.x.range[1];
+        uF32[48] = prevCfg.y.domain[0];
+        uF32[49] = prevCfg.y.domain[1];
+        uF32[50] = prevCfg.y.range[0];
+        uF32[51] = prevCfg.y.range[1];
+        uF32[56] = logZoom;
+        uF32[57] = pointSizeScale;
+        uF32[58] = zoomBalance;
+        uF32[59] = maxPointDiameterPx;
+        uF32[60] = resolvedPointOpacity;
+        uF32[61] = resolvedExposure;
+        uF32[62] = mode1RefCount;
+        uU32[63] = 0;
 
         const activeSlots: {
             uniformSlot: number;
@@ -2565,26 +2686,26 @@ fn area_main(
                 if (chunkCount <= 0) continue;
 
                 const base = uniformSlot * (SLOT_UNIFORM_STRIDE / 4);
-                writeCommonUniforms(base);
-                this.uniformU32[base + 35] = (extraFlags | slotBufFlags) >>> 0;
-                this.uniformU32[base + 6] = chunkCount;
-                this.uniformU32[base + 63] = rowBaseOffset;
+                if (base > 0) uU32.copyWithin(base, 0, 64);
+                uU32[base + 35] = (extraFlags | slotBufFlags) >>> 0;
+                uU32[base + 6] = chunkCount;
+                uU32[base + 63] = rowBaseOffset;
 
-                this.uniformF32[base + 8] = slotObj.tileOffsetX;
-                this.uniformF32[base + 9] = slotObj.tileOffsetY;
-                this.uniformF32[base + 10] = slotObj.tileScale;
-                this.uniformF32[base + 11] = slotObj.spawnTime;
+                uF32[base + 8] = slotObj.tileOffsetX;
+                uF32[base + 9] = slotObj.tileOffsetY;
+                uF32[base + 10] = slotObj.tileScale;
+                uF32[base + 11] = slotObj.spawnTime;
 
-                this.uniformF32[base + 36] = rtcX.base;
-                this.uniformF32[base + 37] = rtcX.step;
-                this.uniformF32[base + 38] = rtcY.base;
-                this.uniformF32[base + 39] = rtcY.step;
+                uF32[base + 36] = rtcX.base;
+                uF32[base + 37] = rtcX.step;
+                uF32[base + 38] = rtcY.base;
+                uF32[base + 39] = rtcY.step;
 
                 if (prevRtcX && prevRtcY) {
-                    this.uniformF32[base + 52] = prevRtcX.base;
-                    this.uniformF32[base + 53] = prevRtcX.step;
-                    this.uniformF32[base + 54] = prevRtcY.base;
-                    this.uniformF32[base + 55] = prevRtcY.step;
+                    uF32[base + 52] = prevRtcX.base;
+                    uF32[base + 53] = prevRtcX.step;
+                    uF32[base + 54] = prevRtcY.base;
+                    uF32[base + 55] = prevRtcY.step;
                 }
 
                 activeSlots.push({
@@ -2619,9 +2740,7 @@ fn area_main(
         const isOrthoSpatialAxes =
             (xAxis.field === 'x_u16' && yAxis.field === 'y_u16') ||
             (xAxis.field === 'y_u16' && yAxis.field === 'x_u16');
-        const isAreaMode2Eligible =
-            computeMode === 2 &&
-            !isOptical &&
+        const baseAreaSpatialEligible =
             !isCategorical &&
             !useTwoPassDim &&
             isOrthoSpatialAxes &&
@@ -2630,111 +2749,76 @@ fn area_main(
             !tileStore.hasPendingLanesState &&
             !this.filterResources.hasSlotBitmask &&
             !hasNonGeoFilterClauses(this.filterResources.currentFilter);
+        const isAreaMode2Eligible = baseAreaSpatialEligible && computeMode === 2 && !isOptical;
+        const isAreaMode0SplitEligible = baseAreaSpatialEligible && fluxParams !== null;
 
-        if (!isAreaMode2Eligible) {
+        if (!isAreaMode2Eligible && !isAreaMode0SplitEligible) {
             if (this.areaCellsBuffer || this.areaDispatchBuffer || this.activeAreaData) {
                 this.clearAreaGridData();
             }
         }
 
-        if (useTwoPassDim) {
-            // Subpass 1: Splat !selected -> Resolve desaturated context cloud at `unselectedOpacity`
-            encoder.clearBuffer(this.accumBuffer);
-            if (activeSlots.length > 0) {
-                const bgCompute = encoder.beginComputePass({
-                    label: 'ComputeRasterizer_UnselectedPass',
-                });
-                bgCompute.setPipeline(this.getSplatPipeline('main_unselected'));
-                for (let i = 0; i < activeSlots.length; i++) {
-                    const item = activeSlots[i];
-                    bgCompute.setBindGroup(0, item.bindGroup, [
-                        item.uniformSlot * SLOT_UNIFORM_STRIDE,
-                        item.userMaskByteOffset,
-                        item.egoMaskByteOffset,
-                    ]);
-                    bgCompute.dispatchWorkgroups(item.workgroups);
-                }
-                bgCompute.end();
+        const runSplat = (ep: SplatEntry) => {
+            if (activeSlots.length === 0) return;
+            const p = encoder.beginComputePass();
+            p.setPipeline(this.getSplatPipeline(ep));
+            for (const item of activeSlots) {
+                p.setBindGroup(0, item.bindGroup, [
+                    item.uniformSlot * SLOT_UNIFORM_STRIDE,
+                    item.userMaskByteOffset,
+                    item.egoMaskByteOffset,
+                ]);
+                p.dispatchWorkgroups(item.workgroups);
             }
-
-            const bgResolve = encoder.beginRenderPass({
-                label: 'ComputeRasterizer_ResolveDimBgPass',
+            p.end();
+        };
+        const runResolve = (pipe: GPURenderPipeline | null, clear: boolean) => {
+            const p = encoder.beginRenderPass({
                 colorAttachments: [
-                    {
-                        view: currentTextureView,
-                        clearValue: clearVal,
-                        loadOp: 'clear',
-                        storeOp: 'store',
-                    },
+                    clear
+                        ? {
+                              view: currentTextureView,
+                              clearValue: clearVal,
+                              loadOp: 'clear',
+                              storeOp: 'store',
+                          }
+                        : { view: currentTextureView, loadOp: 'load', storeOp: 'store' },
                 ],
             });
-            bgResolve.setPipeline(this.resolveDimBgPipeline);
-            bgResolve.setBindGroup(0, this.resolveBindGroup);
-            bgResolve.draw(3, 1, 0, 0);
-            bgResolve.end();
+            if (pipe) {
+                p.setPipeline(pipe);
+                p.setBindGroup(0, this.resolveBindGroup!);
+                p.draw(3, 1, 0, 0);
+            }
+            p.end();
+        };
 
+        if (useTwoPassDim) {
+            encoder.clearBuffer(this.accumBuffer);
+            runSplat('main_unselected');
+            if (fluxParams) {
+                encodeAutoExposurePass(this, encoder, tileStore, fluxParams.fluxToU32Scale);
+            }
+            runResolve(this.resolveDimBgPipeline, true);
             if (beforeForegroundPass) {
                 beforeForegroundPass(encoder, currentTextureView);
             }
-
-            // Subpass 2: Clear accumBuffer -> Splat selected (full ticket budget!) -> Premultiplied overlay resolve
             encoder.clearBuffer(this.accumBuffer);
-            if (activeSlots.length > 0) {
-                const fgCompute = encoder.beginComputePass({
-                    label: 'ComputeRasterizer_SelectedPass',
-                });
-                fgCompute.setPipeline(this.getSplatPipeline('main_selected'));
-                for (let i = 0; i < activeSlots.length; i++) {
-                    const item = activeSlots[i];
-                    fgCompute.setBindGroup(0, item.bindGroup, [
-                        item.uniformSlot * SLOT_UNIFORM_STRIDE,
-                        item.userMaskByteOffset,
-                        item.egoMaskByteOffset,
-                    ]);
-                    fgCompute.dispatchWorkgroups(item.workgroups);
-                }
-                fgCompute.end();
-            }
-
-            const fgResolve = encoder.beginRenderPass({
-                label: 'ComputeRasterizer_ResolveFgOverlayPass',
-                colorAttachments: [
-                    {
-                        view: currentTextureView,
-                        loadOp: 'load',
-                        storeOp: 'store',
-                    },
-                ],
-            });
-            fgResolve.setPipeline(this.resolveFgOverlayPipeline);
-            fgResolve.setBindGroup(0, this.resolveBindGroup);
-            fgResolve.draw(3, 1, 0, 0);
-            fgResolve.end();
+            runSplat('main_selected');
+            runResolve(this.resolveFgOverlayPipeline, false);
         } else {
             encoder.clearBuffer(this.accumBuffer);
-
-            if (activeSlots.length > 0) {
-                const computePass = encoder.beginComputePass({
-                    label: 'ComputeRasterizer_SplatPass',
-                });
-                computePass.setPipeline(this.getSplatPipeline('main'));
-                for (let i = 0; i < activeSlots.length; i++) {
-                    const item = activeSlots[i];
-                    computePass.setBindGroup(0, item.bindGroup, [
-                        item.uniformSlot * SLOT_UNIFORM_STRIDE,
-                        item.userMaskByteOffset,
-                        item.egoMaskByteOffset,
-                    ]);
-                    computePass.dispatchWorkgroups(item.workgroups);
-                }
-                computePass.end();
-            }
+            runSplat('main');
 
             if (
-                isAreaMode2Eligible &&
                 this.activeAreaData &&
-                this.activeAreaData.column === colorField &&
-                this.areaCellsBuffer
+                this.areaCellsBuffer &&
+                ((isAreaMode2Eligible &&
+                    (this.activeAreaData.areaKind ?? 'mode2') === 'mode2' &&
+                    this.activeAreaData.column === colorField) ||
+                    (isAreaMode0SplitEligible &&
+                        this.activeAreaData.areaKind === 'mode0_split' &&
+                        this.activeAreaData.column === sizeField))
             ) {
                 const grid3D = this.prepareMode2AreaDispatch(
                     xAxis,
@@ -2743,12 +2827,11 @@ fn area_main(
                     camTop,
                     invCamSpanX,
                     invCamSpanY,
-                    tileStore.kernelRadius
+                    tileStore.kernelRadius,
+                    fluxParams?.fluxToU32Scale ?? 0
                 );
                 if (grid3D) {
-                    const areaPass = encoder.beginComputePass({
-                        label: 'ComputeRasterizer_AreaMeanPass',
-                    });
+                    const areaPass = encoder.beginComputePass();
                     areaPass.setPipeline(this.ensureAreaPipeline());
                     areaPass.setBindGroup(0, this.getOrCreateAreaBindGroup(globalFilterBuf));
                     areaPass.dispatchWorkgroups(grid3D[0], grid3D[1], grid3D[2]);
@@ -2756,51 +2839,16 @@ fn area_main(
                 }
             }
 
-            if (beforeForegroundPass) {
-                const preClearPass = encoder.beginRenderPass({
-                    label: 'ComputeRasterizer_PreClearPass',
-                    colorAttachments: [
-                        {
-                            view: currentTextureView,
-                            clearValue: clearVal,
-                            loadOp: 'clear',
-                            storeOp: 'store',
-                        },
-                    ],
-                });
-                preClearPass.end();
-                beforeForegroundPass(encoder, currentTextureView);
+            if (fluxParams) {
+                encodeAutoExposurePass(this, encoder, tileStore, fluxParams.fluxToU32Scale);
+            }
 
-                const fgOverlayPass = encoder.beginRenderPass({
-                    label: 'ComputeRasterizer_ResolveOverBelowEdgesPass',
-                    colorAttachments: [
-                        {
-                            view: currentTextureView,
-                            loadOp: 'load',
-                            storeOp: 'store',
-                        },
-                    ],
-                });
-                fgOverlayPass.setPipeline(this.resolveFgOverlayPipeline);
-                fgOverlayPass.setBindGroup(0, this.resolveBindGroup);
-                fgOverlayPass.draw(3, 1, 0, 0);
-                fgOverlayPass.end();
+            if (beforeForegroundPass) {
+                runResolve(null, true);
+                beforeForegroundPass(encoder, currentTextureView);
+                runResolve(this.resolveFgOverlayPipeline, false);
             } else {
-                const renderPass = encoder.beginRenderPass({
-                    label: 'ComputeRasterizer_ResolvePass',
-                    colorAttachments: [
-                        {
-                            view: currentTextureView,
-                            clearValue: clearVal,
-                            loadOp: 'clear',
-                            storeOp: 'store',
-                        },
-                    ],
-                });
-                renderPass.setPipeline(this.resolvePipeline);
-                renderPass.setBindGroup(0, this.resolveBindGroup);
-                renderPass.draw(3, 1, 0, 0);
-                renderPass.end();
+                runResolve(this.resolvePipeline, true);
             }
         }
 
@@ -2820,6 +2868,8 @@ fn area_main(
             (this.dummyStorageBuffer?.size ?? 0) +
             (this.areaCellsBuffer?.size ?? 0) +
             (this.areaDispatchBuffer?.size ?? 0) +
+            (this.autoExpBlurBuffer?.size ?? 0) +
+            (this.autoExpStateBuffer?.size ?? 0) +
             (this.ownsFilterResources ? (this.filterResources?.getLiveGpuBytes() ?? 0) : 0)
         );
     }
@@ -2830,6 +2880,18 @@ fn area_main(
         this.clearAreaGridData();
         this.areaPipeline = null;
         this.areaBindGroupLayout = null;
+        this.autoExpBindGroup = null;
+        this.autoExpPipelines = null;
+        this.autoExpBindGroupLayout = null;
+        this.autoExpSolved = false;
+        if (this.autoExpBlurBuffer) {
+            this.autoExpBlurBuffer.destroy();
+            this.autoExpBlurBuffer = null;
+        }
+        if (this.autoExpStateBuffer) {
+            this.autoExpStateBuffer.destroy();
+            this.autoExpStateBuffer = null;
+        }
         if (this.accumBuffer) {
             this.accumBuffer.destroy();
             this.accumBuffer = null;
@@ -2857,4 +2919,249 @@ fn area_main(
         this.areaBindGroup = null;
         this.initialized = false;
     }
+}
+
+function encodeAutoExposurePass(
+    r: ComputeRasterizer,
+    encoder: GPUCommandEncoder,
+    tileStore: TileGpuStore,
+    fluxToU32Scale: number
+): void {
+    if (tileStore.exposure !== 'auto' && r.autoExpSolved) return;
+    const dev = (r as any).device as GPUDevice | null;
+    const accum = (r as any).accumBuffer as GPUBuffer | null;
+    const blur = r.autoExpBlurBuffer;
+    const state = r.autoExpStateBuffer;
+    if (!dev || !accum || !blur || !state) return;
+
+    if (!r.autoExpPipelines) {
+        r.autoExpBindGroupLayout = dev.createBindGroupLayout({
+            entries: [compBglEntry(0), compBglEntry(1, 'storage'), compBglEntry(2, 'storage')],
+        });
+        const mod = dev.createShaderModule({
+            code: /* wgsl */ `
+@group(0) @binding(0) var<storage, read> accumBuf: array<u32>;
+@group(0) @binding(1) var<storage, read_write> blurBuf: array<f32>;
+@group(0) @binding(2) var<storage, read_write> stateBuf: array<atomic<u32>>;
+
+var<workgroup> wgSum: array<f32, 256>;
+var<workgroup> sharedFloorB: f32;
+
+fn ldU(i: u32) -> u32 { return atomicLoad(&stateBuf[i]); }
+fn ldF(i: u32) -> f32 { return bitcast<f32>(ldU(i)); }
+fn stF(i: u32, v: f32) { atomicStore(&stateBuf[i], bitcast<u32>(v)); }
+
+fn read_pixel_luma(px: u32, py: u32, w: u32, maxPx: u32, invScale: f32) -> f32 {
+    let idx = py * w + px;
+    if (idx >= maxPx) { return 0.0; }
+    let b3 = idx * 3u;
+    return (0.30 * f32(accumBuf[b3]) + 0.59 * f32(accumBuf[b3 + 1u]) + 0.11 * f32(accumBuf[b3 + 2u])) * invScale;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn ae_box4(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let bw = ldU(8u);
+    let bh = ldU(9u);
+    if (gid.x >= bw || gid.y >= bh) { return; }
+    let screenW = ldU(20u);
+    let screenH = ldU(21u);
+    let maxPx = ldU(22u);
+    let invScale = ldF(17u);
+    let x0 = gid.x * 4u;
+    let y0 = gid.y * 4u;
+    let x1 = min(screenW, x0 + 4u);
+    let y1 = min(screenH, y0 + 4u);
+    var sumL = 0.0;
+    var cnt = 0.0;
+    for (var py = y0; py < y1; py = py + 1u) {
+        for (var px = x0; px < x1; px = px + 1u) {
+            sumL = sumL + read_pixel_luma(px, py, screenW, maxPx, invScale);
+            cnt = cnt + 1.0;
+        }
+    }
+    blurBuf[gid.y * bw + gid.x] = sumL / max(1.0, cnt);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn ae_blur7(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>
+) {
+    let bw = ldU(8u);
+    let bh = ldU(9u);
+    let bCells = bw * bh;
+    let kw = array<f32, 4>(0.272478, 0.231671, 0.106997, 0.025093);
+    var bVal = 0.0;
+    if (gid.x < bw && gid.y < bh) {
+        let maxBx = i32(bw) - 1;
+        let maxBy = i32(bh) - 1;
+        for (var dy = -3; dy <= 3; dy = dy + 1) {
+            let rowOff = u32(clamp(i32(gid.y) + dy, 0, maxBy)) * bw;
+            let wy = kw[u32(abs(dy))];
+            for (var dx = -3; dx <= 3; dx = dx + 1) {
+                bVal = bVal + blurBuf[rowOff + u32(clamp(i32(gid.x) + dx, 0, maxBx))] * (wy * kw[u32(abs(dx))]);
+            }
+        }
+        blurBuf[bCells + gid.y * bw + gid.x] = bVal;
+    }
+    let flatLid = lid.y * 16u + lid.x;
+    wgSum[flatLid] = bVal;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+        if (flatLid < stride) { wgSum[flatLid] = wgSum[flatLid] + wgSum[flatLid + stride]; }
+        workgroupBarrier();
+    }
+    if (flatLid == 0u) {
+        blurBuf[2u * bCells + wid.y * ((bw + 15u) / 16u) + wid.x] = wgSum[0];
+    }
+}
+
+fn luma_to_hist_bin(val: f32) -> u32 {
+    return u32(clamp(floor((log2(max(val, 9.3132257e-10)) + 30.0) * (1024.0 / 48.0)), 0.0, 1023.0));
+}
+
+@compute @workgroup_size(256)
+fn ae_hist(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {
+    let bCells = ldU(8u) * ldU(9u);
+    let nWgTotal = ldU(10u);
+    var partSum = 0.0;
+    for (var k = lid.x; k < nWgTotal; k = k + 256u) {
+        partSum = partSum + blurBuf[2u * bCells + k];
+    }
+    wgSum[lid.x] = partSum;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+        if (lid.x < stride) { wgSum[lid.x] = wgSum[lid.x] + wgSum[lid.x + stride]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) {
+        sharedFloorB = 0.02 * max(wgSum[0] / max(1.0, f32(bCells)), 1e-12);
+    }
+    workgroupBarrier();
+    let floorB = sharedFloorB;
+    if (gid.x < bCells) {
+        let bVal = blurBuf[bCells + gid.x];
+        if (bVal > floorB) {
+            atomicAdd(&stateBuf[32u + luma_to_hist_bin(bVal)], 1u);
+            atomicAdd(&stateBuf[2080u], 1u);
+        }
+    }
+    let screenW = ldU(20u);
+    let screenH = ldU(21u);
+    let qw = (screenW + 2u) / 3u;
+    if (gid.x < qw * ((screenH + 2u) / 3u)) {
+        let qy = gid.x / qw;
+        let qVal = read_pixel_luma((gid.x - qy * qw) * 3u, qy * 3u, screenW, ldU(22u), ldF(17u));
+        if (qVal > max(1e-8, floorB * 0.12)) {
+            atomicAdd(&stateBuf[1056u + luma_to_hist_bin(qVal)], 1u);
+            atomicAdd(&stateBuf[2081u], 1u);
+        }
+    }
+}
+
+fn solve_hist_percentile(baseWord: u32, total: u32, pct: f32) -> f32 {
+    if (total == 0u) { return 1e-5; }
+    let target = clamp(pct * f32(total), 0.5, max(0.5, f32(total) - 0.5));
+    var cum = 0u;
+    var lastVal = 1e-5;
+    for (var b = 0u; b < 1024u; b = b + 1u) {
+        let c = ldU(baseWord + b);
+        if (c > 0u) {
+            lastVal = exp2(-30.0 + (f32(b + 1u) * (48.0 / 1024.0)));
+            if (f32(cum + c) >= target) {
+                return exp2(-30.0 + ((f32(b) + clamp((target - f32(cum)) / f32(c), 0.0, 1.0)) * (48.0 / 1024.0)));
+            }
+            cum = cum + c;
+        }
+    }
+    return lastVal;
+}
+
+@compute @workgroup_size(1)
+fn ae_solve() {
+    let countB = ldU(2080u);
+    let countQ = ldU(2081u);
+    var rawLo = 1e-6;
+    var rawMd = 1e-5;
+    var rawHi = 1e-4;
+    if (countB > 0u) {
+        rawLo = solve_hist_percentile(32u, countB, 0.04);
+        rawMd = solve_hist_percentile(32u, countB, 0.50);
+        rawHi = solve_hist_percentile(32u, countB, 0.997);
+    }
+    let pk = select(rawHi, solve_hist_percentile(1056u, countQ, 0.997), countQ > 0u);
+    let lo = rawLo * ldF(12u);
+    let md = max(rawMd - lo, 1e-9);
+    let w = max(rawHi - lo, max(ldF(13u) * md, ldF(14u) * pk));
+    let k = min(ldF(15u) / md, ldF(16u) / max(w, 1e-9));
+    let wk = w * k;
+    stF(0u, lo);
+    stF(1u, k);
+    stF(2u, w);
+    stF(3u, 1.0 / max(log(wk + sqrt(wk * wk + 1.0)), 1e-9));
+}
+`,
+        });
+        const layout = dev.createPipelineLayout({ bindGroupLayouts: [r.autoExpBindGroupLayout] });
+        r.autoExpPipelines = (['ae_box4', 'ae_blur7', 'ae_hist', 'ae_solve'] as const).map((ep) =>
+            dev.createComputePipeline({ layout, compute: { module: mod, entryPoint: ep } })
+        );
+    }
+    if (!r.autoExpBindGroup) {
+        r.autoExpBindGroup = dev.createBindGroup({
+            layout: r.autoExpBindGroupLayout!,
+            entries: [bgEntry(0, accum), bgEntry(1, blur), bgEntry(2, state)],
+        });
+    }
+
+    const screenW: number = (r as any).width;
+    const screenH: number = (r as any).height;
+    const maxPx: number = (r as any).maxAccumPixels;
+    const bw = Math.max(1, Math.ceil(screenW / 4));
+    const bh = Math.max(1, Math.ceil(screenH / 4));
+    const nWgX = Math.ceil(bw / 16);
+    const nWgY = Math.ceil(bh / 16);
+    const st = tileStore.opticalTone?.arcsinhStretch;
+
+    const u32 = r.autoExpParamsU32;
+    const f32 = r.autoExpParamsF32;
+    u32[0] = bw >>> 0;
+    u32[1] = bh >>> 0;
+    u32[2] = (nWgX * nWgY) >>> 0;
+    u32[3] = 1;
+    f32[4] = st?.blackPoint ?? 0.8;
+    f32[5] = st?.whiteRange ?? 4.0;
+    f32[6] = st?.peakWeight ?? 0.6;
+    f32[7] = st?.stretchK ?? 0.4;
+    f32[8] = st?.maxK ?? 60.0;
+    f32[9] = 1.0 / Math.max(1.0, fluxToU32Scale);
+    u32[12] = screenW >>> 0;
+    u32[13] = screenH >>> 0;
+    u32[14] = maxPx >>> 0;
+
+    dev.queue.writeBuffer(state, 8 * 4, r.autoExpParamsBuf, 0, 16 * 4);
+    encoder.clearBuffer(state, 32 * 4, (1024 + 1024 + 4) * 4);
+
+    const histWorkgroups = Math.max(
+        1,
+        Math.ceil(Math.max(bw * bh, Math.ceil(screenW / 3) * Math.ceil(screenH / 3)) / 256)
+    );
+    const pipes = r.autoExpPipelines;
+
+    const pass = encoder.beginComputePass();
+    pass.setBindGroup(0, r.autoExpBindGroup);
+    pass.setPipeline(pipes[0]);
+    pass.dispatchWorkgroups(nWgX, nWgY, 1);
+    pass.setPipeline(pipes[1]);
+    pass.dispatchWorkgroups(nWgX, nWgY, 1);
+    pass.setPipeline(pipes[2]);
+    pass.dispatchWorkgroups(histWorkgroups, 1, 1);
+    pass.setPipeline(pipes[3]);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+    r.autoExpSolved = true;
 }

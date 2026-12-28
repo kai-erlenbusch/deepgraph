@@ -24,12 +24,14 @@ import type {
     ArchiveInspectOptions,
     ExtractedAreaColumnBuffer,
     InspectedArchiveMetadata,
+    Mode0SplitAreaGridMatch,
     Mode2AreaGridMatch,
     V02LaneKind,
     WorkerSpatialQuerySpec,
 } from './workerCodec.ts';
 
 export interface Mode2AreaSyncSpec {
+    areaKind?: 'mode2';
     colorField: string;
     colOrigin: number;
     targetAreaZ: number;
@@ -37,9 +39,31 @@ export interface Mode2AreaSyncSpec {
     renderedPointKeys: ReadonlyArray<string>;
 }
 
+export interface Mode0AreaSyncSpec {
+    areaKind: 'mode0_split';
+    sizeField: string;
+    reqPow10: number;
+    colorField: string;
+    colorMin: number;
+    colorMax: number;
+    invertColorScale: boolean;
+    colorScale: string | ReadonlyArray<number>;
+    brightCompression: boolean;
+    cap: number;
+    g: number;
+    ex: number;
+    baseSigma: number;
+    deepSigmaAdd: number;
+    targetAreaZ: number;
+    normBounds: { minU: number; maxU: number; minV: number; maxV: number };
+    renderedPointKeys: ReadonlyArray<string>;
+}
+
 export interface ResolvedMode2AreaData {
+    areaKind?: 'mode2' | 'mode0_split';
     column: string;
     cells: number;
+    cellsStride?: 2 | 4;
     regions: AreaSubRegion[];
     cellsBuffer: Float32Array;
     subtractedTileKeys: ReadonlySet<string>;
@@ -497,6 +521,8 @@ export class PMTilesClient {
     private allColLanes: number[] = [];
     private catCols: string[] = [];
     private mode2AreaMatches: Record<string, Mode2AreaGridMatch> = {};
+    private mode0SplitAreaMatches: Record<string, Mode0SplitAreaGridMatch> = {};
+    private retainedAreaCols = new Set<string>();
     private pendingAppendAreaCols = new WeakMap<
         object,
         Record<string, ExtractedAreaColumnBuffer>
@@ -504,44 +530,47 @@ export class PMTilesClient {
     private tileAreaXyBytes = new Map<string, number>();
     private tileAreaColBytes = new Map<string, Map<string, number>>();
     private workerDecodedAreaGridBytes = 0;
-    private areaAbsentByPair = new Map<string, Set<string>>();
-    private areaBackoffByPair = new Map<
+    areaAbsentByPair = new Map<string, Set<string>>();
+    areaBackoffByPair = new Map<
         string,
         Map<string, { attempts: number; nextRetryAt: number }>
     >();
-    private areaFetchInflight = new Map<string, Promise<void>>();
-    private areaFetchCtrls = new Set<AbortController>();
-    private areaPendingPieces = new Map<
-        string,
-        Map<string, { gridBuffer: ArrayBuffer; sumBuffer: ArrayBuffer }>
-    >();
-    private areaWakeupTimer: ReturnType<typeof setTimeout> | null = null;
-    private areaCoalesceTimer: ReturnType<typeof setTimeout> | null = null;
-    private areaNewlySettledCount = 0;
-    private areaLastBoundsSig = '';
-    private areaResolveGeneration = 0;
-    private areaResolveInFlight = false;
-    private areaActivePairKey = '';
-    private areaLatestSpec: {
-        match: Mode2AreaGridMatch;
+    areaFetchInflight = new Map<string, Promise<void>>();
+    areaFetchCtrls = new Set<AbortController>();
+    areaPendingPieces = new Map<string, Map<string, ArrayBuffer[]>>();
+    areaWakeupTimer: ReturnType<typeof setTimeout> | null = null;
+    areaCoalesceTimer: ReturnType<typeof setTimeout> | null = null;
+    areaNewlySettledCount = 0;
+    areaLastBoundsSig = '';
+    areaResolveGeneration = 0;
+    areaResolveInFlight = false;
+    areaActivePairKey = '';
+    areaLatestSpec: {
+        areaKind: 'mode2' | 'mode0_split';
+        cells: number;
+        column: string;
+        laneIndices: number[];
         pairKey: string;
-        colOrigin: number;
+        rpcExtras: Record<string, any>;
         candZ: number;
         quantizedNormBounds: { minU: number; maxU: number; minV: number; maxV: number };
         renderedSorted: string[];
         baseSig: string;
     } | null = null;
-    private areaQueuedJob: {
-        match: Mode2AreaGridMatch;
+    areaQueuedJob: {
+        areaKind: 'mode2' | 'mode0_split';
+        cells: number;
+        column: string;
+        laneIndices: number[];
         pairKey: string;
-        colOrigin: number;
+        rpcExtras: Record<string, any>;
         candZ: number;
         quantizedNormBounds: { minU: number; maxU: number; minV: number; maxV: number };
         renderedSorted: string[];
         baseSig: string;
     } | null = null;
-    private areaLastResolvedSig = '';
-    private areaResolvedData: ResolvedMode2AreaData | null = null;
+    areaLastResolvedSig = '';
+    areaResolvedData: ResolvedMode2AreaData | null = null;
     public onAreaDataUpdated: ((data: ResolvedMode2AreaData | null) => void) | null = null;
     private nextReqId = 0;
     private destroyed = false;
@@ -713,7 +742,9 @@ export class PMTilesClient {
         this.rowIdLane = -1;
         this.allColLanes = [];
         this.mode2AreaMatches = {};
-        this.resetAllAreaState(false);
+        this.mode0SplitAreaMatches = {};
+        this.retainedAreaCols.clear();
+        resetAllAreaState(this, false);
         this.clearRawPickTileCache(false);
         if (schemaBuffer || isLegacyV00) {
             for (const worker of this.allWorkers) {
@@ -824,6 +855,7 @@ export class PMTilesClient {
         rowIdLaneIndex: number;
         groupsColumnToLane: Record<string, number>;
         mode2AreaMatches?: Record<string, Mode2AreaGridMatch>;
+        mode0SplitAreaMatches?: Record<string, Mode0SplitAreaGridMatch>;
         archiveMaxZoom: number;
         rootBounds: BoundingBox;
     }): void {
@@ -832,13 +864,26 @@ export class PMTilesClient {
         this.colToLane = new Map(Object.entries(params.columnToLane));
         this.groupsLanes = new Map(Object.entries(params.groupsColumnToLane));
         this.mode2AreaMatches = params.mode2AreaMatches ? { ...params.mode2AreaMatches } : {};
+        this.mode0SplitAreaMatches = params.mode0SplitAreaMatches
+            ? { ...params.mode0SplitAreaMatches }
+            : {};
+        this.retainedAreaCols.clear();
+        for (const col of Object.keys(this.mode2AreaMatches)) {
+            this.retainedAreaCols.add(col);
+        }
+        for (const m of Object.values(this.mode0SplitAreaMatches)) {
+            this.retainedAreaCols.add(m.splitColumn);
+            for (const cCol of Object.keys(m.colorSumLaneByColumn)) {
+                this.retainedAreaCols.add(cCol);
+            }
+        }
         this.placeLane = params.placeLaneIndex;
         this.rowIdLane = params.rowIdLaneIndex;
         this.allColLanes = params.lanes
             .filter((l) => l.kind === 'columns')
             .map((l) => l.index)
             .sort((a, b) => a - b);
-        const mode2AreaColumns = Object.keys(this.mode2AreaMatches);
+        const mode2AreaColumns = Array.from(this.retainedAreaCols);
 
         for (const worker of this.allWorkers) {
             const transfers: ArrayBuffer[] = [];
@@ -904,79 +949,11 @@ export class PMTilesClient {
         }
     }
 
-    private clearExhaustedAreaBackoff(pairKey?: string, clearAllAttempts = false): void {
-        const pruneMap = (bMap: Map<string, { attempts: number; nextRetryAt: number }>) => {
-            let changed = false;
-            if (clearAllAttempts) {
-                if (bMap.size > 0) {
-                    bMap.clear();
-                    changed = true;
-                }
-                return changed;
-            }
-            for (const [k, entry] of Array.from(bMap.entries())) {
-                if (entry.attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
-                    bMap.delete(k);
-                    changed = true;
-                }
-            }
-            return changed;
-        };
-
-        let anyChanged = false;
-        if (pairKey !== undefined) {
-            const bMap = this.areaBackoffByPair.get(pairKey);
-            if (bMap) {
-                if (pruneMap(bMap)) anyChanged = true;
-                if (bMap.size === 0) this.areaBackoffByPair.delete(pairKey);
-            }
-        } else {
-            for (const [pk, bMap] of Array.from(this.areaBackoffByPair.entries())) {
-                if (pruneMap(bMap)) anyChanged = true;
-                if (bMap.size === 0) this.areaBackoffByPair.delete(pk);
-            }
-        }
-        if (anyChanged) {
-            this.areaLastResolvedSig = '';
-            this.cacheChanged = true;
-        }
-    }
-
-    private getExhaustedAreaKeys(pairKey: string): string[] {
-        const bMap = this.areaBackoffByPair.get(pairKey);
-        if (!bMap || bMap.size === 0) return [];
-        const out: string[] = [];
-        for (const [k, entry] of bMap.entries()) {
-            if (entry.attempts >= MAX_TILE_FAILURE_ATTEMPTS) out.push(k);
-        }
-        return out;
-    }
-
-    private getAreaBackoffCounts(pairKey: string): {
-        exhaustedCount: number;
-        retryReadyCount: number;
-        waitingCount: number;
-    } {
-        const bMap = this.areaBackoffByPair.get(pairKey);
-        if (!bMap || bMap.size === 0) {
-            return { exhaustedCount: 0, retryReadyCount: 0, waitingCount: 0 };
-        }
-        let exhaustedCount = 0;
-        let retryReadyCount = 0;
-        let waitingCount = 0;
-        for (const entry of bMap.values()) {
-            if (entry.attempts >= MAX_TILE_FAILURE_ATTEMPTS) exhaustedCount++;
-            else if (entry.nextRetryAt <= 0) retryReadyCount++;
-            else waitingCount++;
-        }
-        return { exhaustedCount, retryReadyCount, waitingCount };
-    }
-
     public resetFailedColumns(cols?: ReadonlyArray<string>): void {
         if (!cols) {
             this.colBackoff.clear();
             this.clearDeadTiles();
-            this.clearExhaustedAreaBackoff(undefined, true);
+            clearExhaustedAreaBackoff(this, undefined, true);
             return;
         }
         if (cols.length > 0) {
@@ -991,8 +968,27 @@ export class PMTilesClient {
         }
         for (const col of target) {
             const m = this.getMode2AreaMatch(col);
-            if (m) {
-                this.clearExhaustedAreaBackoff(`${m.gridLane}:${m.sumLane}`, true);
+            if (m) clearExhaustedAreaBackoff(this, `${m.gridLane}:${m.sumLane}`, true);
+            const s = this.getMode0SplitAreaMatch(col);
+            if (s) {
+                clearExhaustedAreaBackoff(this, `s0:${s.gridLane}:${s.fluxSumLane}:-1`, true);
+                for (const cLane of Object.values(s.colorSumLaneByColumn)) {
+                    clearExhaustedAreaBackoff(
+                        this,
+                        `s0:${s.gridLane}:${s.fluxSumLane}:${cLane}`,
+                        true
+                    );
+                }
+            }
+            for (const sm of Object.values(this.mode0SplitAreaMatches)) {
+                const cLane = sm.colorSumLaneByColumn[col];
+                if (cLane !== undefined) {
+                    clearExhaustedAreaBackoff(
+                        this,
+                        `s0:${sm.gridLane}:${sm.fluxSumLane}:${cLane}`,
+                        true
+                    );
+                }
             }
         }
     }
@@ -1047,10 +1043,8 @@ export class PMTilesClient {
             return true;
         }
         if (this.areaActivePairKey) {
-            const counts = this.getAreaBackoffCounts(this.areaActivePairKey);
-            if (counts.retryReadyCount > 0 || counts.waitingCount > 0) {
-                return true;
-            }
+            const counts = getAreaBackoffCounts(this, this.areaActivePairKey);
+            if (counts.retryReadyCount > 0 || counts.waitingCount > 0) return true;
         }
         return false;
     }
@@ -1062,71 +1056,14 @@ export class PMTilesClient {
             : null;
     }
 
-    private commitAreaTileColumns(
-        key: string,
-        numRows: number,
-        xyBuffer: ArrayBuffer | undefined,
-        colBuffers: Record<string, ExtractedAreaColumnBuffer> | undefined
-    ): void {
-        if (
-            this.destroyed ||
-            this.allWorkers.length === 0 ||
-            Object.keys(this.mode2AreaMatches).length === 0
-        ) {
-            return;
-        }
-        const transfers: ArrayBuffer[] = [];
-        if (xyBuffer && xyBuffer.byteLength > 0) {
-            this.tileAreaXyBytes.set(key, xyBuffer.byteLength);
-            transfers.push(xyBuffer);
-        }
-        let filteredCols: Record<string, ExtractedAreaColumnBuffer> | undefined;
-        if (colBuffers) {
-            let colMap = this.tileAreaColBytes.get(key);
-            for (const [col, spec] of Object.entries(colBuffers)) {
-                if (!spec?.buffer || spec.buffer.byteLength <= 0) continue;
-                if (!Object.prototype.hasOwnProperty.call(this.mode2AreaMatches, col)) continue;
-                if (!colMap) {
-                    colMap = new Map();
-                    this.tileAreaColBytes.set(key, colMap);
-                }
-                colMap.set(col, spec.buffer.byteLength);
-                if (!filteredCols) filteredCols = {};
-                filteredCols[col] = spec;
-                transfers.push(spec.buffer);
-            }
-        }
-        if (transfers.length > 0) {
-            this.allWorkers[0].postMessage(
-                {
-                    action: 'store_area_tile_cols',
-                    key,
-                    numRows,
-                    ...(xyBuffer ? { xyBuffer } : {}),
-                    ...(filteredCols ? { colBuffers: filteredCols } : {}),
-                },
-                transfers
-            );
-        }
-    }
-
-    private clearAreaTimers(): void {
-        if (this.areaWakeupTimer !== null) {
-            clearTimeout(this.areaWakeupTimer);
-            this.areaWakeupTimer = null;
-        }
-        if (this.areaCoalesceTimer !== null) {
-            clearTimeout(this.areaCoalesceTimer);
-            this.areaCoalesceTimer = null;
-        }
-        this.areaNewlySettledCount = 0;
-    }
-
-    private abortAreaPieceFetches(): void {
-        this.clearAreaTimers();
-        for (const ctrl of this.areaFetchCtrls) ctrl.abort();
-        this.areaFetchCtrls.clear();
-        this.areaFetchInflight.clear();
+    public getMode0SplitAreaMatch(sizeField: string, reqPow10?: number): Mode0SplitAreaGridMatch | null {
+        if (!sizeField || !this.v02Lanes) return null;
+        const m = Object.prototype.hasOwnProperty.call(this.mode0SplitAreaMatches, sizeField)
+            ? this.mode0SplitAreaMatches[sizeField]
+            : null;
+        if (!m) return null;
+        if (reqPow10 !== undefined && Math.abs(m.pow10 - reqPow10) > 1e-6) return null;
+        return m;
     }
 
     public clearMode2AreaActiveResult(): void {
@@ -1136,7 +1073,7 @@ export class PMTilesClient {
         this.areaQueuedJob = null;
         this.areaLastResolvedSig = '';
         this.areaLastBoundsSig = '';
-        this.abortAreaPieceFetches();
+        abortAreaPieceFetches(this);
         this.areaPendingPieces.clear();
         if (this.areaResolvedData !== null) {
             this.areaResolvedData = null;
@@ -1144,577 +1081,8 @@ export class PMTilesClient {
         }
     }
 
-    private resetAllAreaState(notifyWorker: boolean): void {
-        this.clearMode2AreaActiveResult();
-        this.tileAreaXyBytes.clear();
-        this.tileAreaColBytes.clear();
-        this.workerDecodedAreaGridBytes = 0;
-        this.areaAbsentByPair.clear();
-        this.areaBackoffByPair.clear();
-        this.areaPendingPieces.clear();
-        if (notifyWorker && this.allWorkers.length > 0) {
-            this.allWorkers[0].postMessage({
-                action: 'clear_row_cache',
-                clearArea: true,
-                clearAreaRows: true,
-            });
-        }
-    }
-
-    private flushAreaResolveNow(): void {
-        this.clearAreaTimers();
-        if (this.destroyed || !this.areaLatestSpec) return;
-        if (this.areaLatestSpec.pairKey !== this.areaActivePairKey) return;
-        this.areaQueuedJob = this.areaLatestSpec;
-        if (!this.areaResolveInFlight) {
-            void this.pumpAreaResolveLoop();
-        }
-    }
-
-    private scheduleAreaPieceWakeup(pairKey: string, gen: number): void {
-        if (this.destroyed || gen !== this.areaResolveGeneration || pairKey !== this.areaActivePairKey) {
-            return;
-        }
-        this.areaNewlySettledCount++;
-        if (
-            this.areaFetchInflight.size === 0 ||
-            this.areaNewlySettledCount >= AREA_PROGRESSIVE_BATCH_SIZE
-        ) {
-            this.flushAreaResolveNow();
-            return;
-        }
-        if (this.areaWakeupTimer === null) {
-            this.areaWakeupTimer = setTimeout(() => {
-                this.areaWakeupTimer = null;
-                if (
-                    !this.destroyed &&
-                    gen === this.areaResolveGeneration &&
-                    pairKey === this.areaActivePairKey
-                ) {
-                    this.flushAreaResolveNow();
-                }
-            }, AREA_PROGRESSIVE_WAKEUP_MS);
-        }
-    }
-
-    private recordAreaPieceFailure(
-        pairKey: string,
-        tileKey: string,
-        gridLane: number,
-        sumLane: number,
-        rawErr: unknown,
-        gen: number
-    ): boolean {
-        if (this.destroyed || gen !== this.areaResolveGeneration) return false;
-        let bMap = this.areaBackoffByPair.get(pairKey);
-        if (!bMap) {
-            bMap = new Map();
-            this.areaBackoffByPair.set(pairKey, bMap);
-        }
-        const prev = bMap.get(tileKey);
-        const attempts = (prev?.attempts ?? 0) + 1;
-        if (attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
-            bMap.set(tileKey, { attempts, nextRetryAt: Infinity });
-            console.warn(
-                `[ArrowTiles] v0.2 area piece ${tileKey} (lanes ${gridLane}/${sumLane}) failed ${attempts} times; falling back to coarse parent:`,
-                rawErr
-            );
-            this.areaLastResolvedSig = '';
-            return true;
-        }
-
-        const delayMs = Math.min(16_000, BASE_RETRY_DELAY_MS * Math.pow(2, attempts - 1));
-        const entry = { attempts, nextRetryAt: performance.now() + delayMs };
-        bMap.set(tileKey, entry);
-        console.warn(
-            `[ArrowTiles] Transient failure on v0.2 area piece ${tileKey} (lanes ${gridLane}/${sumLane}, attempt ${attempts}/${MAX_TILE_FAILURE_ATTEMPTS}, retry in ${delayMs}ms):`,
-            rawErr
-        );
-        const timer = setTimeout(() => {
-            this.retryTimers.delete(timer);
-            if (
-                !this.destroyed &&
-                this.areaBackoffByPair.get(pairKey)?.get(tileKey) === entry &&
-                entry.attempts < MAX_TILE_FAILURE_ATTEMPTS &&
-                entry.nextRetryAt !== Infinity
-            ) {
-                entry.nextRetryAt = 0;
-                this.areaLastResolvedSig = '';
-                this.cacheChanged = true;
-                if (this.areaActivePairKey === pairKey && this.areaLatestSpec) {
-                    this.flushAreaResolveNow();
-                }
-            }
-        }, delayMs);
-        this.retryTimers.add(timer);
-        return false;
-    }
-
-    public syncMode2AreaGrids(spec: Mode2AreaSyncSpec | null): void {
-        if (!spec || this.destroyed || !this.v02Lanes || this.allWorkers.length === 0) {
-            this.clearMode2AreaActiveResult();
-            return;
-        }
-        const match = this.getMode2AreaMatch(spec.colorField);
-        if (!match || this.archiveMaxZoom <= 0) {
-            this.clearMode2AreaActiveResult();
-            return;
-        }
-
-        const minU = Math.max(0.0, spec.normBounds.minU);
-        const maxU = Math.min(1.0, spec.normBounds.maxU);
-        const minV = Math.max(0.0, spec.normBounds.minV);
-        const maxV = Math.min(1.0, spec.normBounds.maxV);
-        if (minU >= maxU || minV >= maxV) {
-            this.clearMode2AreaActiveResult();
-            return;
-        }
-
-        const perGridEst = Math.max(12_288, match.cells * match.cells * 12);
-        const maxScreenTiles = Math.min(
-            160,
-            Math.max(8, Math.floor((8 * 1024 * 1024) / perGridEst))
-        );
-        let candZ = Math.max(
-            0,
-            Math.min(this.archiveMaxZoom - 1, Math.trunc(spec.targetAreaZ))
-        );
-        let tx0 = 0;
-        let tx1 = 0;
-        let ty0 = 0;
-        let ty1 = 0;
-        while (true) {
-            const nSide = 2 ** candZ;
-            tx0 = Math.max(0, Math.floor(minU * nSide));
-            tx1 = Math.min(nSide - 1, Math.floor(Math.min(0.999999999999, maxU) * nSide));
-            ty0 = Math.max(0, Math.floor(minV * nSide));
-            ty1 = Math.min(nSide - 1, Math.floor(Math.min(0.999999999999, maxV) * nSide));
-            const est = Math.max(1, tx1 - tx0 + 1) * Math.max(1, ty1 - ty0 + 1);
-            if (candZ <= 0 || est <= maxScreenTiles) break;
-            candZ--;
-        }
-        const invSide = 1.0 / 2 ** candZ;
-        const quantizedNormBounds = {
-            minU: tx0 * invSide,
-            maxU: (tx1 + 1) * invSide,
-            minV: ty0 * invSide,
-            maxV: (ty1 + 1) * invSide,
-        };
-
-        const renderedSorted = [...spec.renderedPointKeys].sort();
-        const pairKey = `${match.gridLane}:${match.sumLane}`;
-        if (pairKey !== this.areaActivePairKey) {
-            this.areaResolveGeneration++;
-            this.areaActivePairKey = pairKey;
-            this.areaLatestSpec = null;
-            this.areaQueuedJob = null;
-            this.areaLastResolvedSig = '';
-            this.areaLastBoundsSig = '';
-            this.abortAreaPieceFetches();
-            this.areaPendingPieces.clear();
-            this.clearExhaustedAreaBackoff(pairKey, false);
-            if (this.areaResolvedData !== null && this.areaResolvedData.column !== match.column) {
-                this.areaResolvedData = null;
-                this.onAreaDataUpdated?.(null);
-            }
-        }
-        const absentCount = this.areaAbsentByPair.get(pairKey)?.size ?? 0;
-        const { exhaustedCount, retryReadyCount } = this.getAreaBackoffCounts(pairKey);
-        const pendingCount = this.areaPendingPieces.get(pairKey)?.size ?? 0;
-        const boundsSig = `${pairKey}:${match.column}:${spec.colOrigin}|${candZ}:${tx0},${tx1},${ty0},${ty1}`;
-        const baseSig = `${boundsSig}|${renderedSorted.join(',')}|${this.knownEmptyTiles.size}`;
-        const fullSig = `${baseSig}|${absentCount}|${exhaustedCount}|${pendingCount}|${retryReadyCount}`;
-
-        if (fullSig === this.areaLastResolvedSig && pendingCount === 0 && retryReadyCount === 0) {
-            return;
-        }
-
-        const nextJob = {
-            match,
-            pairKey,
-            colOrigin: spec.colOrigin,
-            candZ,
-            quantizedNormBounds,
-            renderedSorted,
-            baseSig,
-        };
-        this.areaLatestSpec = nextJob;
-
-        const boundsChanged = boundsSig !== this.areaLastBoundsSig;
-        this.areaLastBoundsSig = boundsSig;
-
-        let droppedSubtractedTile = false;
-        const prevSubtracted = this.areaResolvedData?.subtractedTileKeys;
-        if (prevSubtracted && prevSubtracted.size > 0) {
-            const nextSet = new Set(renderedSorted);
-            for (const k of prevSubtracted) {
-                if (!nextSet.has(k)) {
-                    droppedSubtractedTile = true;
-                    break;
-                }
-            }
-        }
-
-        const allDownloadsIdle =
-            this.loadingTiles.size === 0 &&
-            this.areaFetchInflight.size === 0 &&
-            !this.hasPendingColumnAppends;
-
-        if (
-            boundsChanged ||
-            this.areaResolvedData === null ||
-            droppedSubtractedTile ||
-            retryReadyCount > 0 ||
-            allDownloadsIdle
-        ) {
-            this.flushAreaResolveNow();
-        } else if (this.areaCoalesceTimer === null) {
-            this.areaCoalesceTimer = setTimeout(() => {
-                this.areaCoalesceTimer = null;
-                if (!this.destroyed && this.areaLatestSpec?.pairKey === this.areaActivePairKey) {
-                    this.flushAreaResolveNow();
-                }
-            }, AREA_POINT_COALESCE_MS);
-        }
-    }
-
-    private ensureAreaPieceFetched(
-        pairKey: string,
-        gridLane: number,
-        sumLane: number,
-        coord: AreaTileCoord,
-        gen: number
-    ): Promise<void> {
-        if (
-            this.areaAbsentByPair.get(pairKey)?.has(coord.key) ||
-            this.areaPendingPieces.get(pairKey)?.has(coord.key)
-        ) {
-            return Promise.resolve();
-        }
-        const bo = this.areaBackoffByPair.get(pairKey)?.get(coord.key);
-        if (
-            bo &&
-            (bo.attempts >= MAX_TILE_FAILURE_ATTEMPTS || performance.now() < bo.nextRetryAt)
-        ) {
-            return Promise.resolve();
-        }
-
-        const fetchKey = `${pairKey}:${coord.key}`;
-        const existing = this.areaFetchInflight.get(fetchKey);
-        if (existing) return existing;
-
-        if (bo) {
-            // Mark in-flight so concurrent calls don't re-trigger retryReadyCount === 0 check
-            bo.nextRetryAt = performance.now() + 60_000;
-        }
-
-        const ctrl = new AbortController();
-        this.areaFetchCtrls.add(ctrl);
-        const tileId = zxyToTileId(coord.z, coord.tx, coord.ty);
-        // Outrank leaf point tiles (`budget <= maxCacheSize - 10`) and fetch shallower Z first!
-        const areaBasePrio = Math.max(260, this.maxCacheSize + 20);
-        const prio =
-            coord.z <= 2
-                ? areaBasePrio + 190
-                : Math.max(areaBasePrio, areaBasePrio + 120 - coord.z * 12);
-
-        const markSet = (map: Map<string, Set<string>>) => {
-            let set = map.get(pairKey);
-            if (!set) {
-                set = new Set();
-                map.set(pairKey, set);
-            }
-            set.add(coord.key);
-        };
-
-        let settledMeaningfully = false;
-        const p = Promise.all([
-            this.fetchSingleV02Piece(
-                coord.z,
-                tileId,
-                gridLane,
-                null,
-                prio,
-                ctrl.signal,
-                false,
-                false
-            ),
-            this.fetchSingleV02Piece(
-                coord.z,
-                tileId,
-                sumLane,
-                null,
-                prio,
-                ctrl.signal,
-                false,
-                false
-            ),
-        ])
-            .then(([gridBuf, sumBuf]) => {
-                if (this.destroyed || ctrl.signal.aborted || gen !== this.areaResolveGeneration) {
-                    return;
-                }
-                if (!gridBuf && !sumBuf) {
-                    this.areaBackoffByPair.get(pairKey)?.delete(coord.key);
-                    markSet(this.areaAbsentByPair);
-                    settledMeaningfully = true;
-                    return;
-                }
-                if (!gridBuf || !sumBuf) {
-                    settledMeaningfully = this.recordAreaPieceFailure(
-                        pairKey,
-                        coord.key,
-                        gridLane,
-                        sumLane,
-                        new Error(
-                            `Incomplete v0.2 area piece pair ${coord.key} (lanes ${gridLane}/${sumLane})`
-                        ),
-                        gen
-                    );
-                    return;
-                }
-                let pMap = this.areaPendingPieces.get(pairKey);
-                if (!pMap) {
-                    pMap = new Map();
-                    this.areaPendingPieces.set(pairKey, pMap);
-                }
-                pMap.set(coord.key, {
-                    gridBuffer: gridBuf.slice(0),
-                    sumBuffer: sumBuf.slice(0),
-                });
-                settledMeaningfully = true;
-            })
-            .catch((err: any) => {
-                if (
-                    this.destroyed ||
-                    ctrl.signal.aborted ||
-                    err?.name === 'AbortError' ||
-                    gen !== this.areaResolveGeneration
-                ) {
-                    return;
-                }
-                settledMeaningfully = this.recordAreaPieceFailure(
-                    pairKey,
-                    coord.key,
-                    gridLane,
-                    sumLane,
-                    err,
-                    gen
-                );
-            })
-            .finally(() => {
-                this.areaFetchCtrls.delete(ctrl);
-                if (this.areaFetchInflight.get(fetchKey) === p) {
-                    this.areaFetchInflight.delete(fetchKey);
-                }
-                if (settledMeaningfully) {
-                    this.scheduleAreaPieceWakeup(pairKey, gen);
-                }
-            });
-
-        this.areaFetchInflight.set(fetchKey, p);
-        return p;
-    }
-
-    private async pumpAreaResolveLoop(): Promise<void> {
-        if (this.areaResolveInFlight) return;
-        this.areaResolveInFlight = true;
-        try {
-            while (!this.destroyed && this.areaQueuedJob && this.allWorkers.length > 0) {
-                const job = this.areaQueuedJob;
-                this.areaQueuedJob = null;
-                const myGen = this.areaResolveGeneration;
-                if (job.pairKey !== this.areaActivePairKey) continue;
-
-                const newPieces: {
-                    key: string;
-                    gridBuffer: ArrayBuffer;
-                    sumBuffer: ArrayBuffer;
-                }[] = [];
-                const transfers: ArrayBuffer[] = [];
-                const pendingMap = this.areaPendingPieces.get(job.pairKey);
-                if (pendingMap && pendingMap.size > 0) {
-                    for (const [k, pair] of pendingMap.entries()) {
-                        newPieces.push({
-                            key: k,
-                            gridBuffer: pair.gridBuffer,
-                            sumBuffer: pair.sumBuffer,
-                        });
-                        transfers.push(pair.gridBuffer, pair.sumBuffer);
-                    }
-                    pendingMap.clear();
-                }
-
-                const absentArr = Array.from(this.areaAbsentByPair.get(job.pairKey) ?? []);
-                const failedArr = this.getExhaustedAreaKeys(job.pairKey);
-                let res: any;
-                try {
-                    res = await this.sendRpc(
-                        {
-                            action: 'resolve_area_grids',
-                            cells: job.match.cells,
-                            gridLane: job.match.gridLane,
-                            sumLane: job.match.sumLane,
-                            colName: job.match.column,
-                            colOrigin: job.colOrigin,
-                            newPieces,
-                            normBounds: job.quantizedNormBounds,
-                            targetAreaZ: job.candZ,
-                            archiveMaxZoom: this.archiveMaxZoom,
-                            absentAreaKeys: absentArr,
-                            failedAreaKeys: failedArr,
-                            renderedPointKeys: job.renderedSorted,
-                            knownEmptyPointKeys: Array.from(this.knownEmptyTiles),
-                        },
-                        transfers,
-                        this.allWorkers[0]
-                    );
-                } catch (err: any) {
-                    if (this.destroyed || myGen !== this.areaResolveGeneration) break;
-                    console.warn('[ArrowTiles] Area grid worker resolution failed:', err);
-                    let anyExhausted = false;
-                    for (const np of newPieces) {
-                        if (
-                            this.recordAreaPieceFailure(
-                                job.pairKey,
-                                np.key,
-                                job.match.gridLane,
-                                job.match.sumLane,
-                                err,
-                                myGen
-                            )
-                        ) {
-                            anyExhausted = true;
-                        }
-                    }
-                    if (
-                        anyExhausted &&
-                        !this.areaQueuedJob &&
-                        this.areaActivePairKey === job.pairKey
-                    ) {
-                        this.areaQueuedJob = this.areaLatestSpec ?? job;
-                    }
-                    continue;
-                }
-
-                if (
-                    this.destroyed ||
-                    myGen !== this.areaResolveGeneration ||
-                    job.pairKey !== this.areaActivePairKey
-                ) {
-                    break;
-                }
-                if (typeof res.decodedGridBytes === 'number') {
-                    this.workerDecodedAreaGridBytes = res.decodedGridBytes;
-                }
-                if (Array.isArray(res.acceptedPieceKeys) && res.acceptedPieceKeys.length > 0) {
-                    const bMap = this.areaBackoffByPair.get(job.pairKey);
-                    if (bMap) {
-                        for (const k of res.acceptedPieceKeys) bMap.delete(k);
-                        if (bMap.size === 0) this.areaBackoffByPair.delete(job.pairKey);
-                    }
-                }
-                let anyCorruptExhausted = false;
-                if (Array.isArray(res.corruptPieces) && res.corruptPieces.length > 0) {
-                    for (const cp of res.corruptPieces) {
-                        if (
-                            cp &&
-                            typeof cp.key === 'string' &&
-                            this.recordAreaPieceFailure(
-                                job.pairKey,
-                                cp.key,
-                                job.match.gridLane,
-                                job.match.sumLane,
-                                new Error(String(cp.error ?? 'Corrupt area piece')),
-                                myGen
-                            )
-                        ) {
-                            anyCorruptExhausted = true;
-                        }
-                    }
-                }
-
-                const postAbsent = this.areaAbsentByPair.get(job.pairKey)?.size ?? 0;
-                const postCounts = this.getAreaBackoffCounts(job.pairKey);
-                const postPending = this.areaPendingPieces.get(job.pairKey)?.size ?? 0;
-                this.areaLastResolvedSig = `${job.baseSig}|${postAbsent}|${postCounts.exhaustedCount}|${postPending}|${postCounts.retryReadyCount}`;
-
-                // Always publish resolved regions for the active pair (including during continuous wheel zoom!)
-                const cellsBuf =
-                    res.cellsBuffer instanceof ArrayBuffer
-                        ? new Float32Array(res.cellsBuffer)
-                        : new Float32Array(0);
-                this.areaResolvedData = {
-                    column: job.match.column,
-                    cells: job.match.cells,
-                    regions: Array.isArray(res.regions) ? res.regions : [],
-                    cellsBuffer: cellsBuf,
-                    subtractedTileKeys: new Set(job.renderedSorted),
-                };
-                this.onAreaDataUpdated?.(this.areaResolvedData);
-
-                const neededTiles: AreaTileCoord[] = Array.isArray(res.neededTiles)
-                    ? res.neededTiles
-                    : [];
-                if (neededTiles.length > 0) {
-                    const tier0 = neededTiles.filter((t) => t.z <= 2);
-                    const tier1 = neededTiles.filter((t) => t.z > 2);
-                    if (tier0.length > 0) {
-                        await Promise.all(
-                            tier0.map((nt) =>
-                                this.ensureAreaPieceFetched(
-                                    job.pairKey,
-                                    job.match.gridLane,
-                                    job.match.sumLane,
-                                    nt,
-                                    myGen
-                                )
-                            )
-                        );
-                        if (
-                            !this.destroyed &&
-                            myGen === this.areaResolveGeneration &&
-                            this.areaActivePairKey === job.pairKey &&
-                            !this.areaQueuedJob
-                        ) {
-                            this.areaQueuedJob = this.areaLatestSpec ?? job;
-                        }
-                    }
-                    if (
-                        tier1.length > 0 &&
-                        !this.destroyed &&
-                        myGen === this.areaResolveGeneration &&
-                        this.areaActivePairKey === job.pairKey
-                    ) {
-                        // Fire tier1 fetches without a Promise.all barrier; `ensureAreaPieceFetched`
-                        // wakes `pumpAreaResolveLoop` progressively in coalesced batches!
-                        for (const nt of tier1) {
-                            void this.ensureAreaPieceFetched(
-                                job.pairKey,
-                                job.match.gridLane,
-                                job.match.sumLane,
-                                nt,
-                                myGen
-                            );
-                        }
-                    }
-                }
-                if (
-                    anyCorruptExhausted &&
-                    !this.destroyed &&
-                    myGen === this.areaResolveGeneration &&
-                    this.areaActivePairKey === job.pairKey &&
-                    !this.areaQueuedJob
-                ) {
-                    this.areaQueuedJob = this.areaLatestSpec ?? job;
-                }
-            }
-        } finally {
-            this.areaResolveInFlight = false;
-            if (!this.destroyed && this.areaQueuedJob) {
-                void this.pumpAreaResolveLoop();
-            }
-        }
+    public syncMode2AreaGrids(spec: Mode2AreaSyncSpec | Mode0AreaSyncSpec | null): void {
+        syncAreaGridsImpl(this, spec);
     }
 
     public async queryCategoryCounts(
@@ -2752,7 +2120,22 @@ export class PMTilesClient {
         }
         for (const [col, match] of Object.entries(this.mode2AreaMatches)) {
             if (!nextSet.has(col) || resetAll || resetSet?.has(col)) {
-                this.clearExhaustedAreaBackoff(`${match.gridLane}:${match.sumLane}`, false);
+                clearExhaustedAreaBackoff(this, `${match.gridLane}:${match.sumLane}`, false);
+            }
+        }
+        for (const [sCol, sm] of Object.entries(this.mode0SplitAreaMatches)) {
+            const sDroppedOrReset = !nextSet.has(sCol) || resetAll || resetSet?.has(sCol);
+            if (sDroppedOrReset) {
+                clearExhaustedAreaBackoff(this, `s0:${sm.gridLane}:${sm.fluxSumLane}:-1`, false);
+            }
+            for (const [cCol, cLane] of Object.entries(sm.colorSumLaneByColumn)) {
+                if (sDroppedOrReset || !nextSet.has(cCol) || resetSet?.has(cCol)) {
+                    clearExhaustedAreaBackoff(
+                        this,
+                        `s0:${sm.gridLane}:${sm.fluxSumLane}:${cLane}`,
+                        false
+                    );
+                }
             }
         }
     }
@@ -2842,12 +2225,10 @@ export class PMTilesClient {
         const err = rawErr instanceof Error ? rawErr : new Error(String(rawErr));
         const now = performance.now();
         const exhaustedCols: string[] = [];
-        let maxExhaustedAttempts = 0;
         const retryByDelay = new Map<
             number,
             {
                 cols: string[];
-                maxAttempts: number;
                 entries: Array<{
                     bKey: string;
                     entry: { attempts: number; nextRetryAt: number; lastError: Error };
@@ -2859,7 +2240,6 @@ export class PMTilesClient {
             const prev = this.colBackoff.get(bKey);
             const attempts = (prev?.attempts ?? 0) + 1;
             if (attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
-                if (attempts > maxExhaustedAttempts) maxExhaustedAttempts = attempts;
                 exhaustedCols.push(col);
                 this.colBackoff.set(bKey, {
                     attempts,
@@ -2879,24 +2259,20 @@ export class PMTilesClient {
                 this.colBackoff.set(bKey, entry);
                 let bucket = retryByDelay.get(delayMs);
                 if (!bucket) {
-                    bucket = { cols: [], maxAttempts: 0, entries: [] };
+                    bucket = { cols: [], entries: [] };
                     retryByDelay.set(delayMs, bucket);
                 }
                 bucket.cols.push(col);
-                if (attempts > bucket.maxAttempts) bucket.maxAttempts = attempts;
                 bucket.entries.push({ bKey, entry });
             }
         }
         if (exhaustedCols.length > 0) {
-            console.warn(
-                `[ArrowTiles] Column '${exhaustedCols.join(', ')}' on tile ${key} failed ${maxExhaustedAttempts} times; skipping column on this tile:`,
-                err
-            );
+            console.warn(`[ArrowTiles] Column ${exhaustedCols.join(',')} on ${key} failed:`, err);
             this.cacheChanged = true;
         }
         for (const [delayMs, bucket] of retryByDelay.entries()) {
             console.warn(
-                `[ArrowTiles] Transient failure loading column '${bucket.cols.join(', ')}' on tile ${key} (attempt ${bucket.maxAttempts}/${MAX_TILE_FAILURE_ATTEMPTS}, retry in ${delayMs}ms):`,
+                `[ArrowTiles] Retry column ${bucket.cols.join(',')} on ${key} in ${delayMs}ms:`,
                 err
             );
             const timer = setTimeout(() => {
@@ -2943,7 +2319,7 @@ export class PMTilesClient {
         const areaCols = this.pendingAppendAreaCols.get(newCols);
         if (areaCols) {
             this.pendingAppendAreaCols.delete(newCols);
-            this.commitAreaTileColumns(key, tile.numRows, undefined, areaCols);
+            commitAreaTileColumns(this, key, tile.numRows, undefined, areaCols);
         }
         if (!tile.uploadedToGpu && tile.needsUpdate) {
             tile.columns = { ...tile.columns, ...newCols };
@@ -3301,7 +2677,7 @@ export class PMTilesClient {
     public destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
-        this.resetAllAreaState(false);
+        resetAllAreaState(this, false);
         this.fastFetch?.abortPrefetch();
         this.clearRawPickTileCache(false, true);
         this.abortPendingWork();
@@ -3817,7 +3193,7 @@ export class PMTilesClient {
         delete tileData._areaXyBuffer;
         delete tileData._areaColBuffers;
         if (areaXy || areaCols) {
-            this.commitAreaTileColumns(key, tileData.numRows, areaXy, areaCols);
+            commitAreaTileColumns(this, key, tileData.numRows, areaXy, areaCols);
         }
         this.activeTiles.set(key, tileData);
         if (this.v02Lanes) {
@@ -4135,10 +3511,7 @@ export class PMTilesClient {
                 this.backoff.delete(key);
                 this.deadTiles.add(key);
                 this.deadTileTimestamps.set(key, performance.now());
-                console.warn(
-                    `[ArrowTiles] Tile ${key} failed ${attempts} times; added to negative cache:`,
-                    e
-                );
+                console.warn(`[ArrowTiles] Tile ${key} failed ${attempts}x:`, e);
             } else {
                 const delayMs = Math.min(16_000, BASE_RETRY_DELAY_MS * Math.pow(2, attempts - 1));
                 const entry = {
@@ -4146,10 +3519,7 @@ export class PMTilesClient {
                     nextRetryAt: performance.now() + delayMs,
                 };
                 this.backoff.set(key, entry);
-                console.warn(
-                    `[ArrowTiles] Transient failure loading tile ${key} (attempt ${attempts}/${MAX_TILE_FAILURE_ATTEMPTS}, retry in ${delayMs}ms):`,
-                    e
-                );
+                console.warn(`[ArrowTiles] Retry tile ${key} in ${delayMs}ms:`, e);
                 const timer = setTimeout(() => {
                     this.retryTimers.delete(timer);
                     if (
@@ -4351,5 +3721,656 @@ async function execPieceTier(
         for (const it of live) {
             it.reject(it.signal.aborted ? abortErr() : err);
         }
+    }
+}
+
+function clearExhaustedAreaBackoff(c: any, pairKey?: string, clearAllAttempts = false): void {
+    const pruneMap = (bMap: Map<string, { attempts: number; nextRetryAt: number }>) => {
+        let changed = false;
+        if (clearAllAttempts) {
+            if (bMap.size > 0) {
+                bMap.clear();
+                changed = true;
+            }
+            return changed;
+        }
+        for (const [k, entry] of Array.from(bMap.entries())) {
+            if (entry.attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
+                bMap.delete(k);
+                changed = true;
+            }
+        }
+        return changed;
+    };
+    let anyChanged = false;
+    const byPair: Map<string, Map<string, { attempts: number; nextRetryAt: number }>> =
+        c.areaBackoffByPair;
+    if (pairKey !== undefined) {
+        const bMap = byPair.get(pairKey);
+        if (bMap) {
+            if (pruneMap(bMap)) anyChanged = true;
+            if (bMap.size === 0) byPair.delete(pairKey);
+        }
+    } else {
+        for (const [pk, bMap] of Array.from(byPair.entries())) {
+            if (pruneMap(bMap)) anyChanged = true;
+            if (bMap.size === 0) byPair.delete(pk);
+        }
+    }
+    if (anyChanged) {
+        c.areaLastResolvedSig = '';
+        c.cacheChanged = true;
+    }
+}
+
+function getExhaustedAreaKeys(c: any, pairKey: string): string[] {
+    const bMap = c.areaBackoffByPair.get(pairKey);
+    if (!bMap || bMap.size === 0) return [];
+    const out: string[] = [];
+    for (const [k, entry] of bMap.entries()) {
+        if (entry.attempts >= MAX_TILE_FAILURE_ATTEMPTS) out.push(k);
+    }
+    return out;
+}
+
+function getAreaBackoffCounts(
+    c: any,
+    pairKey: string
+): { exhaustedCount: number; retryReadyCount: number; waitingCount: number } {
+    const bMap = c.areaBackoffByPair.get(pairKey);
+    if (!bMap || bMap.size === 0) {
+        return { exhaustedCount: 0, retryReadyCount: 0, waitingCount: 0 };
+    }
+    let exhaustedCount = 0;
+    let retryReadyCount = 0;
+    let waitingCount = 0;
+    for (const entry of bMap.values()) {
+        if (entry.attempts >= MAX_TILE_FAILURE_ATTEMPTS) exhaustedCount++;
+        else if (entry.nextRetryAt <= 0) retryReadyCount++;
+        else waitingCount++;
+    }
+    return { exhaustedCount, retryReadyCount, waitingCount };
+}
+
+function commitAreaTileColumns(
+    c: any,
+    key: string,
+    numRows: number,
+    xyBuffer: ArrayBuffer | undefined,
+    colBuffers: Record<string, ExtractedAreaColumnBuffer> | undefined
+): void {
+    if (c.destroyed || c.allWorkers.length === 0 || c.retainedAreaCols.size === 0) return;
+    const transfers: ArrayBuffer[] = [];
+    if (xyBuffer && xyBuffer.byteLength > 0) {
+        c.tileAreaXyBytes.set(key, xyBuffer.byteLength);
+        transfers.push(xyBuffer);
+    }
+    let filteredCols: Record<string, ExtractedAreaColumnBuffer> | undefined;
+    if (colBuffers) {
+        let colMap = c.tileAreaColBytes.get(key);
+        for (const [col, spec] of Object.entries(colBuffers)) {
+            if (!spec?.buffer || spec.buffer.byteLength <= 0 || !c.retainedAreaCols.has(col)) {
+                continue;
+            }
+            if (!colMap) {
+                colMap = new Map();
+                c.tileAreaColBytes.set(key, colMap);
+            }
+            colMap.set(col, spec.buffer.byteLength);
+            if (!filteredCols) filteredCols = {};
+            filteredCols[col] = spec;
+            transfers.push(spec.buffer);
+        }
+    }
+    if (transfers.length > 0) {
+        c.allWorkers[0].postMessage(
+            {
+                action: 'store_area_tile_cols',
+                key,
+                numRows,
+                ...(xyBuffer ? { xyBuffer } : {}),
+                ...(filteredCols ? { colBuffers: filteredCols } : {}),
+            },
+            transfers
+        );
+    }
+}
+
+function clearAreaTimers(c: any): void {
+    if (c.areaWakeupTimer !== null) {
+        clearTimeout(c.areaWakeupTimer);
+        c.areaWakeupTimer = null;
+    }
+    if (c.areaCoalesceTimer !== null) {
+        clearTimeout(c.areaCoalesceTimer);
+        c.areaCoalesceTimer = null;
+    }
+    c.areaNewlySettledCount = 0;
+}
+
+function abortAreaPieceFetches(c: any): void {
+    clearAreaTimers(c);
+    for (const ctrl of c.areaFetchCtrls) ctrl.abort();
+    c.areaFetchCtrls.clear();
+    c.areaFetchInflight.clear();
+}
+
+function resetAllAreaState(c: any, notifyWorker: boolean): void {
+    c.clearMode2AreaActiveResult();
+    c.tileAreaXyBytes.clear();
+    c.tileAreaColBytes.clear();
+    c.workerDecodedAreaGridBytes = 0;
+    c.areaAbsentByPair.clear();
+    c.areaBackoffByPair.clear();
+    c.areaPendingPieces.clear();
+    if (notifyWorker && c.allWorkers.length > 0) {
+        c.allWorkers[0].postMessage({
+            action: 'clear_row_cache',
+            clearArea: true,
+            clearAreaRows: true,
+        });
+    }
+}
+
+function flushAreaResolveNow(c: any): void {
+    clearAreaTimers(c);
+    if (c.destroyed || !c.areaLatestSpec || c.areaLatestSpec.pairKey !== c.areaActivePairKey) {
+        return;
+    }
+    c.areaQueuedJob = c.areaLatestSpec;
+    if (!c.areaResolveInFlight) void pumpAreaResolveLoop(c);
+}
+
+function scheduleAreaPieceWakeup(c: any, pairKey: string, gen: number): void {
+    if (c.destroyed || gen !== c.areaResolveGeneration || pairKey !== c.areaActivePairKey) return;
+    c.areaNewlySettledCount++;
+    if (c.areaFetchInflight.size === 0 || c.areaNewlySettledCount >= AREA_PROGRESSIVE_BATCH_SIZE) {
+        flushAreaResolveNow(c);
+        return;
+    }
+    if (c.areaWakeupTimer === null) {
+        c.areaWakeupTimer = setTimeout(() => {
+            c.areaWakeupTimer = null;
+            if (!c.destroyed && gen === c.areaResolveGeneration && pairKey === c.areaActivePairKey) {
+                flushAreaResolveNow(c);
+            }
+        }, AREA_PROGRESSIVE_WAKEUP_MS);
+    }
+}
+
+function recordAreaPieceFailure(
+    c: any,
+    pairKey: string,
+    tileKey: string,
+    rawErr: unknown,
+    gen: number
+): boolean {
+    if (c.destroyed || gen !== c.areaResolveGeneration) return false;
+    let bMap = c.areaBackoffByPair.get(pairKey);
+    if (!bMap) {
+        bMap = new Map();
+        c.areaBackoffByPair.set(pairKey, bMap);
+    }
+    const prev = bMap.get(tileKey);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    if (attempts >= MAX_TILE_FAILURE_ATTEMPTS) {
+        bMap.set(tileKey, { attempts, nextRetryAt: Infinity });
+        console.warn(`[ArrowTiles] Area piece ${tileKey} failed:`, rawErr);
+        c.areaLastResolvedSig = '';
+        return true;
+    }
+    const delayMs = Math.min(16_000, BASE_RETRY_DELAY_MS * Math.pow(2, attempts - 1));
+    const entry = { attempts, nextRetryAt: performance.now() + delayMs };
+    bMap.set(tileKey, entry);
+    const timer = setTimeout(() => {
+        c.retryTimers.delete(timer);
+        if (
+            !c.destroyed &&
+            c.areaBackoffByPair.get(pairKey)?.get(tileKey) === entry &&
+            entry.attempts < MAX_TILE_FAILURE_ATTEMPTS &&
+            entry.nextRetryAt !== Infinity
+        ) {
+            entry.nextRetryAt = 0;
+            c.areaLastResolvedSig = '';
+            c.cacheChanged = true;
+            if (c.areaActivePairKey === pairKey && c.areaLatestSpec) flushAreaResolveNow(c);
+        }
+    }, delayMs);
+    c.retryTimers.add(timer);
+    return false;
+}
+
+function syncAreaGridsImpl(c: any, spec: Mode2AreaSyncSpec | Mode0AreaSyncSpec | null): void {
+    if (!spec || c.destroyed || !c.v02Lanes || c.allWorkers.length === 0 || c.archiveMaxZoom <= 0) {
+        c.clearMode2AreaActiveResult();
+        return;
+    }
+
+    let areaKind: 'mode2' | 'mode0_split' = 'mode2';
+    let cells = 32;
+    let column = '';
+    let laneIndices: number[] = [];
+    let pairKey = '';
+    let rpcExtras: Record<string, any> = {};
+    let evalSig = '';
+
+    if (spec.areaKind === 'mode0_split') {
+        const sMatch = c.getMode0SplitAreaMatch(spec.sizeField, spec.reqPow10);
+        if (!sMatch) {
+            c.clearMode2AreaActiveResult();
+            return;
+        }
+        areaKind = 'mode0_split';
+        cells = sMatch.cells;
+        column = sMatch.splitColumn;
+        const cLane =
+            spec.colorField &&
+            Object.prototype.hasOwnProperty.call(sMatch.colorSumLaneByColumn, spec.colorField)
+                ? sMatch.colorSumLaneByColumn[spec.colorField]
+                : -1;
+        laneIndices =
+            cLane >= 0
+                ? [sMatch.gridLane, sMatch.fluxSumLane, cLane]
+                : [sMatch.gridLane, sMatch.fluxSumLane];
+        pairKey = `s0:${sMatch.gridLane}:${sMatch.fluxSumLane}:${cLane}`;
+        rpcExtras = {
+            areaKind,
+            gridLane: sMatch.gridLane,
+            sumLane: sMatch.fluxSumLane,
+            colorFluxSumLane: cLane,
+            colName: column,
+            splitStep: sMatch.splitStep,
+            pow10: sMatch.pow10,
+            colorColumn: cLane >= 0 ? spec.colorField : '',
+            colorMin: spec.colorMin,
+            colorMax: spec.colorMax,
+            invertColorScale: spec.invertColorScale,
+            colorScale: spec.colorScale,
+            brightCompression: spec.brightCompression,
+            cap: spec.cap,
+            g: spec.g,
+            ex: spec.ex,
+            baseSigma: spec.baseSigma,
+            deepSigmaAdd: spec.deepSigmaAdd,
+        };
+        const scaleSig = Array.isArray(spec.colorScale)
+            ? spec.colorScale.join(',')
+            : spec.colorScale;
+        evalSig = `${column}:${spec.colorField}:${spec.colorMin}:${spec.colorMax}:${spec.invertColorScale ? 1 : 0}:${scaleSig}:${spec.brightCompression ? 1 : 0}:${spec.cap.toFixed(4)}:${spec.g.toFixed(4)}:${spec.ex.toFixed(4)}:${spec.baseSigma}:${spec.deepSigmaAdd}`;
+    } else {
+        const match = c.getMode2AreaMatch(spec.colorField);
+        if (!match) {
+            c.clearMode2AreaActiveResult();
+            return;
+        }
+        cells = match.cells;
+        column = match.column;
+        laneIndices = [match.gridLane, match.sumLane];
+        pairKey = `${match.gridLane}:${match.sumLane}`;
+        rpcExtras = {
+            areaKind,
+            gridLane: match.gridLane,
+            sumLane: match.sumLane,
+            colName: column,
+            colOrigin: spec.colOrigin,
+        };
+        evalSig = `${column}:${spec.colOrigin}`;
+    }
+
+    const minU = Math.max(0.0, spec.normBounds.minU);
+    const maxU = Math.min(1.0, spec.normBounds.maxU);
+    const minV = Math.max(0.0, spec.normBounds.minV);
+    const maxV = Math.min(1.0, spec.normBounds.maxV);
+    if (minU >= maxU || minV >= maxV) {
+        c.clearMode2AreaActiveResult();
+        return;
+    }
+
+    const maxScreenTiles = Math.min(
+        160,
+        Math.max(8, Math.floor((8 * 1024 * 1024) / Math.max(12_288, cells * cells * 12)))
+    );
+    let candZ = Math.max(0, Math.min(c.archiveMaxZoom - 1, Math.trunc(spec.targetAreaZ)));
+    let tx0 = 0;
+    let tx1 = 0;
+    let ty0 = 0;
+    let ty1 = 0;
+    while (true) {
+        const nSide = 2 ** candZ;
+        tx0 = Math.max(0, Math.floor(minU * nSide));
+        tx1 = Math.min(nSide - 1, Math.floor(Math.min(0.999999999999, maxU) * nSide));
+        ty0 = Math.max(0, Math.floor(minV * nSide));
+        ty1 = Math.min(nSide - 1, Math.floor(Math.min(0.999999999999, maxV) * nSide));
+        if (candZ <= 0 || Math.max(1, tx1 - tx0 + 1) * Math.max(1, ty1 - ty0 + 1) <= maxScreenTiles) {
+            break;
+        }
+        candZ--;
+    }
+    const invSide = 1.0 / 2 ** candZ;
+    const quantizedNormBounds = {
+        minU: tx0 * invSide,
+        maxU: (tx1 + 1) * invSide,
+        minV: ty0 * invSide,
+        maxV: (ty1 + 1) * invSide,
+    };
+
+    const renderedSorted = [...spec.renderedPointKeys].sort();
+    if (pairKey !== c.areaActivePairKey) {
+        c.areaResolveGeneration++;
+        c.areaActivePairKey = pairKey;
+        c.areaLatestSpec = null;
+        c.areaQueuedJob = null;
+        c.areaLastResolvedSig = '';
+        c.areaLastBoundsSig = '';
+        abortAreaPieceFetches(c);
+        c.areaPendingPieces.clear();
+        clearExhaustedAreaBackoff(c, pairKey, false);
+        if (
+            c.areaResolvedData !== null &&
+            (c.areaResolvedData.column !== column ||
+                (c.areaResolvedData.areaKind ?? 'mode2') !== areaKind)
+        ) {
+            c.areaResolvedData = null;
+            c.onAreaDataUpdated?.(null);
+        }
+    }
+    const absentCount = c.areaAbsentByPair.get(pairKey)?.size ?? 0;
+    const { exhaustedCount, retryReadyCount } = getAreaBackoffCounts(c, pairKey);
+    const pendingCount = c.areaPendingPieces.get(pairKey)?.size ?? 0;
+    const boundsSig = `${pairKey}:${evalSig}|${candZ}:${tx0},${tx1},${ty0},${ty1}`;
+    const baseSig = `${boundsSig}|${renderedSorted.join(',')}|${c.knownEmptyTiles.size}`;
+    const fullSig = `${baseSig}|${absentCount}|${exhaustedCount}|${pendingCount}|${retryReadyCount}`;
+    if (fullSig === c.areaLastResolvedSig && pendingCount === 0 && retryReadyCount === 0) return;
+
+    c.areaLatestSpec = {
+        areaKind,
+        cells,
+        column,
+        laneIndices,
+        pairKey,
+        rpcExtras,
+        candZ,
+        quantizedNormBounds,
+        renderedSorted,
+        baseSig,
+    };
+
+    const boundsChanged = boundsSig !== c.areaLastBoundsSig;
+    c.areaLastBoundsSig = boundsSig;
+
+    let droppedSubtractedTile = false;
+    const prevSubtracted = c.areaResolvedData?.subtractedTileKeys;
+    if (prevSubtracted && prevSubtracted.size > 0) {
+        const nextSet = new Set(renderedSorted);
+        for (const k of prevSubtracted) {
+            if (!nextSet.has(k)) {
+                droppedSubtractedTile = true;
+                break;
+            }
+        }
+    }
+
+    const allDownloadsIdle =
+        c.loadingTiles.size === 0 && c.areaFetchInflight.size === 0 && !c.hasPendingColumnAppends;
+    if (
+        boundsChanged ||
+        c.areaResolvedData === null ||
+        droppedSubtractedTile ||
+        retryReadyCount > 0 ||
+        allDownloadsIdle
+    ) {
+        flushAreaResolveNow(c);
+    } else if (c.areaCoalesceTimer === null) {
+        c.areaCoalesceTimer = setTimeout(() => {
+            c.areaCoalesceTimer = null;
+            if (!c.destroyed && c.areaLatestSpec?.pairKey === c.areaActivePairKey) {
+                flushAreaResolveNow(c);
+            }
+        }, AREA_POINT_COALESCE_MS);
+    }
+}
+
+function ensureAreaPieceFetched(
+    c: any,
+    pairKey: string,
+    laneIndices: ReadonlyArray<number>,
+    coord: AreaTileCoord,
+    gen: number
+): Promise<void> {
+    if (
+        c.areaAbsentByPair.get(pairKey)?.has(coord.key) ||
+        c.areaPendingPieces.get(pairKey)?.has(coord.key)
+    ) {
+        return Promise.resolve();
+    }
+    const bo = c.areaBackoffByPair.get(pairKey)?.get(coord.key);
+    if (bo && (bo.attempts >= MAX_TILE_FAILURE_ATTEMPTS || performance.now() < bo.nextRetryAt)) {
+        return Promise.resolve();
+    }
+
+    const fetchKey = `${pairKey}:${coord.key}`;
+    const existing = c.areaFetchInflight.get(fetchKey);
+    if (existing) return existing;
+
+    if (bo) bo.nextRetryAt = performance.now() + 60_000;
+
+    const ctrl = new AbortController();
+    c.areaFetchCtrls.add(ctrl);
+    const tileId = zxyToTileId(coord.z, coord.tx, coord.ty);
+    const areaBasePrio = Math.max(260, c.maxCacheSize + 20);
+    const prio =
+        coord.z <= 2 ? areaBasePrio + 190 : Math.max(areaBasePrio, areaBasePrio + 120 - coord.z * 12);
+
+    let settledMeaningfully = false;
+    const p = Promise.all(
+        laneIndices.map((lIdx) =>
+            c.fetchSingleV02Piece(coord.z, tileId, lIdx, null, prio, ctrl.signal, false, false)
+        )
+    )
+        .then((bufs: (ArrayBuffer | null)[]) => {
+            if (c.destroyed || ctrl.signal.aborted || gen !== c.areaResolveGeneration) return;
+            if (bufs.every((b) => !b)) {
+                c.areaBackoffByPair.get(pairKey)?.delete(coord.key);
+                let set = c.areaAbsentByPair.get(pairKey);
+                if (!set) {
+                    set = new Set();
+                    c.areaAbsentByPair.set(pairKey, set);
+                }
+                set.add(coord.key);
+                settledMeaningfully = true;
+                return;
+            }
+            if (bufs.some((b) => !b)) {
+                settledMeaningfully = recordAreaPieceFailure(
+                    c,
+                    pairKey,
+                    coord.key,
+                    new Error(`Incomplete area piece ${coord.key}`),
+                    gen
+                );
+                return;
+            }
+            let pMap = c.areaPendingPieces.get(pairKey);
+            if (!pMap) {
+                pMap = new Map();
+                c.areaPendingPieces.set(pairKey, pMap);
+            }
+            pMap.set(
+                coord.key,
+                bufs.map((b) => b!.slice(0))
+            );
+            settledMeaningfully = true;
+        })
+        .catch((err: any) => {
+            if (
+                c.destroyed ||
+                ctrl.signal.aborted ||
+                err?.name === 'AbortError' ||
+                gen !== c.areaResolveGeneration
+            ) {
+                return;
+            }
+            settledMeaningfully = recordAreaPieceFailure(c, pairKey, coord.key, err, gen);
+        })
+        .finally(() => {
+            c.areaFetchCtrls.delete(ctrl);
+            if (c.areaFetchInflight.get(fetchKey) === p) c.areaFetchInflight.delete(fetchKey);
+            if (settledMeaningfully) scheduleAreaPieceWakeup(c, pairKey, gen);
+        });
+
+    c.areaFetchInflight.set(fetchKey, p);
+    return p;
+}
+
+async function pumpAreaResolveLoop(c: any): Promise<void> {
+    if (c.areaResolveInFlight) return;
+    c.areaResolveInFlight = true;
+    try {
+        while (!c.destroyed && c.areaQueuedJob && c.allWorkers.length > 0) {
+            const job = c.areaQueuedJob;
+            c.areaQueuedJob = null;
+            const myGen = c.areaResolveGeneration;
+            if (job.pairKey !== c.areaActivePairKey) continue;
+
+            const newPieces: { key: string; buffers: ArrayBuffer[] }[] = [];
+            const transfers: ArrayBuffer[] = [];
+            const pendingMap = c.areaPendingPieces.get(job.pairKey);
+            if (pendingMap && pendingMap.size > 0) {
+                for (const [k, bufs] of pendingMap.entries()) {
+                    newPieces.push({ key: k, buffers: bufs });
+                    transfers.push(...bufs);
+                }
+                pendingMap.clear();
+            }
+
+            let res: any;
+            try {
+                res = await c.sendRpc(
+                    {
+                        action: 'resolve_area_grids',
+                        cells: job.cells,
+                        ...job.rpcExtras,
+                        newPieces,
+                        normBounds: job.quantizedNormBounds,
+                        targetAreaZ: job.candZ,
+                        archiveMaxZoom: c.archiveMaxZoom,
+                        absentAreaKeys: Array.from(c.areaAbsentByPair.get(job.pairKey) ?? []),
+                        failedAreaKeys: getExhaustedAreaKeys(c, job.pairKey),
+                        renderedPointKeys: job.renderedSorted,
+                        knownEmptyPointKeys: Array.from(c.knownEmptyTiles),
+                    },
+                    transfers,
+                    c.allWorkers[0]
+                );
+            } catch (err: any) {
+                if (c.destroyed || myGen !== c.areaResolveGeneration) break;
+                let anyExhausted = false;
+                for (const np of newPieces) {
+                    if (recordAreaPieceFailure(c, job.pairKey, np.key, err, myGen)) {
+                        anyExhausted = true;
+                    }
+                }
+                if (anyExhausted && !c.areaQueuedJob && c.areaActivePairKey === job.pairKey) {
+                    c.areaQueuedJob = c.areaLatestSpec ?? job;
+                }
+                continue;
+            }
+
+            if (c.destroyed || myGen !== c.areaResolveGeneration || job.pairKey !== c.areaActivePairKey) {
+                break;
+            }
+            if (typeof res.decodedGridBytes === 'number') {
+                c.workerDecodedAreaGridBytes = res.decodedGridBytes;
+            }
+            if (Array.isArray(res.acceptedPieceKeys) && res.acceptedPieceKeys.length > 0) {
+                const bMap = c.areaBackoffByPair.get(job.pairKey);
+                if (bMap) {
+                    for (const k of res.acceptedPieceKeys) bMap.delete(k);
+                    if (bMap.size === 0) c.areaBackoffByPair.delete(job.pairKey);
+                }
+            }
+            let anyCorruptExhausted = false;
+            if (Array.isArray(res.corruptPieces) && res.corruptPieces.length > 0) {
+                for (const cp of res.corruptPieces) {
+                    if (
+                        cp &&
+                        typeof cp.key === 'string' &&
+                        recordAreaPieceFailure(
+                            c,
+                            job.pairKey,
+                            cp.key,
+                            new Error(String(cp.error ?? 'Corrupt area piece')),
+                            myGen
+                        )
+                    ) {
+                        anyCorruptExhausted = true;
+                    }
+                }
+            }
+
+            const postAbsent = c.areaAbsentByPair.get(job.pairKey)?.size ?? 0;
+            const postCounts = getAreaBackoffCounts(c, job.pairKey);
+            const postPending = c.areaPendingPieces.get(job.pairKey)?.size ?? 0;
+            c.areaLastResolvedSig = `${job.baseSig}|${postAbsent}|${postCounts.exhaustedCount}|${postPending}|${postCounts.retryReadyCount}`;
+
+            c.areaResolvedData = {
+                areaKind: job.areaKind,
+                column: job.column,
+                cells: job.cells,
+                cellsStride: job.areaKind === 'mode0_split' ? 4 : 2,
+                regions: Array.isArray(res.regions) ? res.regions : [],
+                cellsBuffer:
+                    res.cellsBuffer instanceof ArrayBuffer
+                        ? new Float32Array(res.cellsBuffer)
+                        : new Float32Array(0),
+                subtractedTileKeys: new Set(job.renderedSorted),
+            };
+            c.onAreaDataUpdated?.(c.areaResolvedData);
+
+            const neededTiles: AreaTileCoord[] = Array.isArray(res.neededTiles)
+                ? res.neededTiles
+                : [];
+            if (neededTiles.length > 0) {
+                const tier0 = neededTiles.filter((t) => t.z <= 2);
+                const tier1 = neededTiles.filter((t) => t.z > 2);
+                if (tier0.length > 0) {
+                    await Promise.all(
+                        tier0.map((nt) =>
+                            ensureAreaPieceFetched(c, job.pairKey, job.laneIndices, nt, myGen)
+                        )
+                    );
+                    if (
+                        !c.destroyed &&
+                        myGen === c.areaResolveGeneration &&
+                        c.areaActivePairKey === job.pairKey &&
+                        !c.areaQueuedJob
+                    ) {
+                        c.areaQueuedJob = c.areaLatestSpec ?? job;
+                    }
+                }
+                if (
+                    tier1.length > 0 &&
+                    !c.destroyed &&
+                    myGen === c.areaResolveGeneration &&
+                    c.areaActivePairKey === job.pairKey
+                ) {
+                    for (const nt of tier1) {
+                        void ensureAreaPieceFetched(c, job.pairKey, job.laneIndices, nt, myGen);
+                    }
+                }
+            }
+            if (
+                anyCorruptExhausted &&
+                !c.destroyed &&
+                myGen === c.areaResolveGeneration &&
+                c.areaActivePairKey === job.pairKey &&
+                !c.areaQueuedJob
+            ) {
+                c.areaQueuedJob = c.areaLatestSpec ?? job;
+            }
+        }
+    } finally {
+        c.areaResolveInFlight = false;
+        if (!c.destroyed && c.areaQueuedJob) void pumpAreaResolveLoop(c);
     }
 }

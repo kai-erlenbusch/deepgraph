@@ -4,6 +4,7 @@ import {
     compileSlotBitmaskSlices,
     compileTileCategoryBitsets,
     computeAreaResidualCells,
+    computeMode0SplitAreaCells,
     decodeRowFromTables,
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
@@ -14,6 +15,7 @@ import {
     parseArrowSchemaFields,
     parseGroupsLaneTable,
     parseLaneTablesFromPayloads,
+    parseMode0SplitAreaTables,
     parseRowIdIterableInWorker,
     parseTileTablesFromPayloads,
     queryTileSpatialSelection,
@@ -22,6 +24,7 @@ import {
     testProbeRowIdsInFilter,
     type DecodedAreaGrid,
     type DecodedGroupsTable,
+    type DecodedSplitAreaGrid,
     type ExtractedAreaColumnBuffer,
     type LanePackingMode,
     type V02LaneKind,
@@ -63,7 +66,7 @@ const MAX_CACHED_DECODED_AREA_GRIDS = 256;
 const MAX_CACHED_DECODED_AREA_BYTES = 16 * 1024 * 1024; // 16 MiB hard byte cap across decoded area grids
 let workerMode2AreaCols = new Set<string>();
 const cachedTileAreaRows = new Map<string, WorkerTileAreaRows>();
-const cachedDecodedAreaGrids = new Map<string, DecodedAreaGrid>();
+const cachedDecodedAreaGrids = new Map<string, DecodedAreaGrid | DecodedSplitAreaGrid>();
 let decodedAreaGridBytes = 0;
 
 function clearWorkerAreaCaches(clearTileRows = true): void {
@@ -74,7 +77,10 @@ function clearWorkerAreaCaches(clearTileRows = true): void {
     decodedAreaGridBytes = 0;
 }
 
-function cacheDecodedAreaGridLru(cacheKey: string, grid: DecodedAreaGrid): void {
+function cacheDecodedAreaGridLru(
+    cacheKey: string,
+    grid: DecodedAreaGrid | DecodedSplitAreaGrid
+): void {
     const prev = cachedDecodedAreaGrids.get(cacheKey);
     if (prev) {
         cachedDecodedAreaGrids.delete(cacheKey);
@@ -792,41 +798,58 @@ if (isWorkerScope) {
 
         if (data.action === 'resolve_area_grids') {
             try {
+                const isSplitMode0 = data.areaKind === 'mode0_split';
                 const cells = Number(data.cells ?? 32);
                 const gridLane = Number(data.gridLane);
                 const sumLane = Number(data.sumLane);
+                const colorFluxSumLane = isSplitMode0 ? Number(data.colorFluxSumLane ?? -1) : -1;
                 const colName = String(data.colName ?? '');
                 const colOrigin = Number(data.colOrigin ?? 0);
-                const pairPrefix = `${gridLane}:${sumLane}:`;
+                const pairPrefix = isSplitMode0
+                    ? `s0:${gridLane}:${sumLane}:${colorFluxSumLane}:`
+                    : `${gridLane}:${sumLane}:`;
 
                 const corruptPieces: { key: string; error: string }[] = [];
                 const acceptedPieceKeys: string[] = [];
                 if (Array.isArray(data.newPieces)) {
                     for (const item of data.newPieces) {
-                        if (
-                            item &&
-                            typeof item.key === 'string' &&
-                            item.gridBuffer instanceof ArrayBuffer &&
-                            item.sumBuffer instanceof ArrayBuffer
-                        ) {
-                            try {
-                                const decoded = parseAreaGridAndSumTables(
-                                    item.gridBuffer,
-                                    item.sumBuffer,
-                                    gridLane,
-                                    sumLane,
-                                    cells,
-                                    laneConfigs,
-                                    rawZstdDecompress
-                                );
-                                cacheDecodedAreaGridLru(`${pairPrefix}${item.key}`, decoded);
-                                acceptedPieceKeys.push(item.key);
-                            } catch (pieceErr: any) {
-                                corruptPieces.push({
-                                    key: item.key,
-                                    error: pieceErr?.message || String(pieceErr),
-                                });
-                            }
+                        if (!item || typeof item.key !== 'string') continue;
+                        const bufs: ArrayBuffer[] | null = Array.isArray(item.buffers)
+                            ? item.buffers
+                            : item.gridBuffer instanceof ArrayBuffer &&
+                                item.sumBuffer instanceof ArrayBuffer
+                              ? [item.gridBuffer, item.sumBuffer]
+                              : null;
+                        if (!bufs || bufs.length < 2) continue;
+                        try {
+                            const decoded = isSplitMode0
+                                ? parseMode0SplitAreaTables(
+                                      bufs[0],
+                                      bufs[1],
+                                      bufs.length >= 3 ? bufs[2] : null,
+                                      gridLane,
+                                      sumLane,
+                                      colorFluxSumLane,
+                                      cells,
+                                      laneConfigs,
+                                      rawZstdDecompress
+                                  )
+                                : parseAreaGridAndSumTables(
+                                      bufs[0],
+                                      bufs[1],
+                                      gridLane,
+                                      sumLane,
+                                      cells,
+                                      laneConfigs,
+                                      rawZstdDecompress
+                                  );
+                            cacheDecodedAreaGridLru(`${pairPrefix}${item.key}`, decoded);
+                            acceptedPieceKeys.push(item.key);
+                        } catch (pieceErr: any) {
+                            corruptPieces.push({
+                                key: item.key,
+                                error: pieceErr?.message || String(pieceErr),
+                            });
                         }
                     }
                 }
@@ -858,29 +881,68 @@ if (isWorkerScope) {
                     ),
                 });
 
-                const activeGrids = new Map<string, DecodedAreaGrid>();
-                for (const dt of plan.distinctAreaTiles) {
-                    const fullKey = `${pairPrefix}${dt.key}`;
-                    const g = cachedDecodedAreaGrids.get(fullKey);
-                    if (g) {
-                        // Touch active grid in LRU order
-                        cachedDecodedAreaGrids.delete(fullKey);
-                        cachedDecodedAreaGrids.set(fullKey, g);
-                        activeGrids.set(dt.key, g);
-                    }
-                }
+                const renderedKeys = Array.isArray(data.renderedPointKeys)
+                    ? data.renderedPointKeys
+                    : [];
 
-                const cellsF32 = computeAreaResidualCells({
-                    cells,
-                    colName,
-                    colOrigin,
-                    distinctAreaTiles: plan.distinctAreaTiles,
-                    decodedGrids: activeGrids,
-                    renderedTileKeys: Array.isArray(data.renderedPointKeys)
-                        ? data.renderedPointKeys
-                        : [],
-                    tileRowsMap: cachedTileAreaRows,
-                });
+                let cellsF32: Float32Array;
+                if (isSplitMode0) {
+                    const activeSplitGrids = new Map<string, DecodedSplitAreaGrid>();
+                    for (const dt of plan.distinctAreaTiles) {
+                        const fullKey = `${pairPrefix}${dt.key}`;
+                        const g = cachedDecodedAreaGrids.get(fullKey) as
+                            | DecodedSplitAreaGrid
+                            | undefined;
+                        if (g && 'cellOffsets' in g) {
+                            cachedDecodedAreaGrids.delete(fullKey);
+                            cachedDecodedAreaGrids.set(fullKey, g);
+                            activeSplitGrids.set(dt.key, g);
+                        }
+                    }
+                    cellsF32 = computeMode0SplitAreaCells({
+                        cells,
+                        splitColumn: colName,
+                        splitStep: Number(data.splitStep ?? 1.0),
+                        pow10: Number(data.pow10 ?? 1.0),
+                        colorColumn: String(data.colorColumn ?? ''),
+                        colorMin: Number(data.colorMin ?? 0.0),
+                        colorMax: Number(data.colorMax ?? 1.0),
+                        invertColorScale: Boolean(data.invertColorScale),
+                        colorScale: data.colorScale ?? 'viridis',
+                        brightCompression: data.brightCompression !== false,
+                        cap: Number(data.cap ?? 0.0),
+                        g: Number(data.g ?? 0.0),
+                        ex: Number(data.ex ?? 1.0),
+                        baseSigma: Number(data.baseSigma ?? 0.42),
+                        deepSigmaAdd: Number(data.deepSigmaAdd ?? 0.25),
+                        distinctAreaTiles: plan.distinctAreaTiles,
+                        decodedGrids: activeSplitGrids,
+                        renderedTileKeys: renderedKeys,
+                        tileRowsMap: cachedTileAreaRows,
+                    });
+                } else {
+                    const activeGrids = new Map<string, DecodedAreaGrid>();
+                    for (const dt of plan.distinctAreaTiles) {
+                        const fullKey = `${pairPrefix}${dt.key}`;
+                        const g = cachedDecodedAreaGrids.get(fullKey) as
+                            | DecodedAreaGrid
+                            | undefined;
+                        if (g && 'sum' in g) {
+                            cachedDecodedAreaGrids.delete(fullKey);
+                            cachedDecodedAreaGrids.set(fullKey, g);
+                            activeGrids.set(dt.key, g);
+                        }
+                    }
+                    cellsF32 = computeAreaResidualCells({
+                        cells,
+                        colName,
+                        colOrigin,
+                        distinctAreaTiles: plan.distinctAreaTiles,
+                        decodedGrids: activeGrids,
+                        renderedTileKeys: renderedKeys,
+                        tileRowsMap: cachedTileAreaRows,
+                    });
+                }
 
                 const cellsSq = cells * cells;
                 for (const reg of plan.regions) {
@@ -892,7 +954,9 @@ if (isWorkerScope) {
                     {
                         id: data.id,
                         action: 'resolve_area_grids',
+                        areaKind: isSplitMode0 ? 'mode0_split' : 'mode2',
                         cells,
+                        cellsStride: isSplitMode0 ? 4 : 2,
                         colName,
                         effectiveAreaZ: plan.effectiveAreaZ,
                         regions: plan.regions,

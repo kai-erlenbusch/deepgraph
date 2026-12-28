@@ -2,12 +2,17 @@ import { PMTilesClient } from '../PMTilesClient.ts';
 import type {
     BoundingBox,
     DecodedTileRow,
+    Mode0AreaSyncSpec,
     Mode2AreaSyncSpec,
     ResolvedMode2AreaData,
     TileData,
 } from '../PMTilesClient.ts';
 import type { AnyColorScaleName } from '../core/TileGpuStore.ts';
-import type { Mode2AreaGridMatch, ValidatedV02Catalog } from '../workerCodec.ts';
+import type {
+    Mode0SplitAreaGridMatch,
+    Mode2AreaGridMatch,
+    ValidatedV02Catalog,
+} from '../workerCodec.ts';
 import type {
     CategoryCountsSummary,
     DatasetMetadataSummary,
@@ -154,9 +159,7 @@ export class DatasetSession {
 
             const { isLegacyV00, v02Catalog, sessionData: sd } = inspected;
             if (isLegacyV00) {
-                console.warn(
-                    '[ArrowTiles] Legacy v0.0 archive detected (missing format/version metadata); opening in compatibility mode.'
-                );
+                console.warn('[ArrowTiles] Legacy v0.0 archive compatibility mode.');
             }
 
             const schemaBuffer = inspected.schemaBuffer
@@ -167,8 +170,8 @@ export class DatasetSession {
             if (v02Catalog) {
                 if (v02Catalog.skippedLanes.length > 0) {
                     console.warn(
-                        `[ArrowTiles] Skipping ${v02Catalog.skippedLanes.length} unknown v0.2 lane(s): ${v02Catalog.skippedLanes
-                            .map((l) => `#${l.index} '${l.name}' (kind='${l.kind}')`)
+                        `[ArrowTiles] Skipping unknown v0.2 lanes: ${v02Catalog.skippedLanes
+                            .map((l) => `${l.name}(${l.kind})`)
                             .join(', ')}`
                     );
                 }
@@ -179,6 +182,7 @@ export class DatasetSession {
                     rowIdLaneIndex: v02Catalog.rowIdLaneIndex,
                     groupsColumnToLane: v02Catalog.groupsColumnToLane,
                     mode2AreaMatches: v02Catalog.mode2AreaMatches,
+                    mode0SplitAreaMatches: v02Catalog.mode0SplitAreaMatches,
                     archiveMaxZoom: sd.archiveMaxZoom,
                     rootBounds: sd.rootBounds,
                 });
@@ -409,13 +413,17 @@ export class DatasetSession {
         return this.tileClient.getMode2AreaMatch(colorField);
     }
 
+    public getMode0SplitAreaMatch(sizeField: string, reqPow10?: number): Mode0SplitAreaGridMatch | null {
+        return this.tileClient.getMode0SplitAreaMatch(sizeField, reqPow10);
+    }
+
     public setAreaDataListener(
         cb: ((data: ResolvedMode2AreaData | null) => void) | null
     ): void {
         this.tileClient.onAreaDataUpdated = cb;
     }
 
-    public syncMode2AreaGrids(spec: Mode2AreaSyncSpec | null): void {
+    public syncMode2AreaGrids(spec: Mode2AreaSyncSpec | Mode0AreaSyncSpec | null): void {
         this.tileClient.syncMode2AreaGrids(spec);
     }
 

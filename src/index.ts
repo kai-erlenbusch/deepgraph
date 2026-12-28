@@ -41,6 +41,8 @@ export type {
     LoadedTileCategoryCounts,
     LoadDatasetOptions,
     NumericColumnStat,
+    OpticalArcsinhStretch,
+    OpticalFluxModel,
     OpticalToneMapping,
     PointHitEvent,
     PointSelectEvent,

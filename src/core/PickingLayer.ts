@@ -1,7 +1,10 @@
 import {
+    bgEntry,
     buildSharedFilterWGSL,
+    compBglEntry,
     FilterGpuResources,
     GLOBAL_FILTER_UNIFORM_BYTES,
+    SHARED_PCG_RTC_WGSL,
     SLOT_MASK_ROWS_PER_SLICE,
     SLOT_MASK_SLICE_BYTES,
     type AxisProjectionContext,
@@ -241,38 +244,13 @@ struct PickSlotUniforms {
 @group(0) @binding(7) var<storage, read> prevYBuf: array<f32>;
 @group(0) @binding(8) var<storage, read_write> slotBestHit: array<atomic<u32>>;
 ${buildSharedFilterWGSL(9, 10, 11)}
-
-fn pcg_hash(v_in: u32) -> f32 {
-    let state = v_in * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    let res = (word >> 22u) ^ word;
-    return f32(res) / 4294967295.0;
-}
+${SHARED_PCG_RTC_WGSL}
 
 fn map_linear(val: f32, domMin: f32, domMax: f32, rangeMin: f32, rangeMax: f32) -> f32 {
     let span = domMax - domMin;
     let safeSpan = select(span, 1.0, abs(span) < 1e-12);
     let t = clamp((val - domMin) / safeSpan, 0.0, 1.0);
     return mix(rangeMin, rangeMax, t);
-}
-
-fn project_non_spatial_rtc(
-    val: f32,
-    domMin: f32,
-    domMax: f32,
-    rtcAnchor: f32,
-    rtcScale: f32,
-    isLiteral: bool
-) -> f32 {
-    let effVal = select(
-        clamp(val, min(domMin, domMax), max(domMin, domMax)),
-        val,
-        isLiteral
-    );
-    if (rtcScale == 0.0) {
-        return rtcAnchor;
-    }
-    return (effVal - rtcAnchor) * rtcScale;
 }
 
 @compute @workgroup_size(256)
@@ -565,46 +543,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         this.bindGroupLayout = this.device.createBindGroupLayout({
             label: 'PickingLayer_ComputeBGL',
             entries: [
-                {
-                    binding: 0,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: {
-                        type: 'uniform',
-                        hasDynamicOffset: true,
-                        minBindingSize: UNIFORM_BINDING_SIZE,
-                    },
-                },
-                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-                {
-                    binding: 9,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: { type: 'uniform', minBindingSize: GLOBAL_FILTER_UNIFORM_BYTES },
-                },
-                {
-                    binding: 10,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: {
-                        type: 'uniform',
-                        hasDynamicOffset: true,
-                        minBindingSize: SLOT_MASK_SLICE_BYTES,
-                    },
-                },
-                {
-                    binding: 11,
-                    visibility: GPUShaderStage.COMPUTE,
-                    buffer: {
-                        type: 'uniform',
-                        hasDynamicOffset: true,
-                        minBindingSize: SLOT_MASK_SLICE_BYTES,
-                    },
-                },
+                compBglEntry(0, 'uniform', UNIFORM_BINDING_SIZE, true),
+                compBglEntry(1),
+                compBglEntry(2),
+                compBglEntry(3),
+                compBglEntry(4),
+                compBglEntry(5),
+                compBglEntry(6),
+                compBglEntry(7),
+                compBglEntry(8, 'storage'),
+                compBglEntry(9, 'uniform', GLOBAL_FILTER_UNIFORM_BYTES),
+                compBglEntry(10, 'uniform', SLOT_MASK_SLICE_BYTES, true),
+                compBglEntry(11, 'uniform', SLOT_MASK_SLICE_BYTES, true),
             ],
         });
 
@@ -658,46 +608,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const bindGroup = this.device.createBindGroup({
             layout: this.bindGroupLayout,
             entries: [
-                {
-                    binding: 0,
-                    resource: {
-                        buffer: this.uniformBuffer!,
-                        offset: 0,
-                        size: UNIFORM_BINDING_SIZE,
-                    },
-                },
-                { binding: 1, resource: { buffer: xyBuf } },
-                { binding: 2, resource: { buffer: colorBuf } },
-                { binding: 3, resource: { buffer: sizeBuf } },
-                { binding: 4, resource: { buffer: xBuf } },
-                { binding: 5, resource: { buffer: yBuf } },
-                { binding: 6, resource: { buffer: prevXBuf } },
-                { binding: 7, resource: { buffer: prevYBuf } },
-                { binding: 8, resource: { buffer: this.slotBestHitBuffer! } },
-                {
-                    binding: 9,
-                    resource: {
-                        buffer: globalFilterBuf,
-                        offset: 0,
-                        size: GLOBAL_FILTER_UNIFORM_BYTES,
-                    },
-                },
-                {
-                    binding: 10,
-                    resource: {
-                        buffer: maskBuf,
-                        offset: 0,
-                        size: SLOT_MASK_SLICE_BYTES,
-                    },
-                },
-                {
-                    binding: 11,
-                    resource: {
-                        buffer: egoMaskBuf,
-                        offset: 0,
-                        size: SLOT_MASK_SLICE_BYTES,
-                    },
-                },
+                bgEntry(0, this.uniformBuffer!, UNIFORM_BINDING_SIZE),
+                bgEntry(1, xyBuf),
+                bgEntry(2, colorBuf),
+                bgEntry(3, sizeBuf),
+                bgEntry(4, xBuf),
+                bgEntry(5, yBuf),
+                bgEntry(6, prevXBuf),
+                bgEntry(7, prevYBuf),
+                bgEntry(8, this.slotBestHitBuffer!),
+                bgEntry(9, globalFilterBuf, GLOBAL_FILTER_UNIFORM_BYTES),
+                bgEntry(10, maskBuf, SLOT_MASK_SLICE_BYTES),
+                bgEntry(11, egoMaskBuf, SLOT_MASK_SLICE_BYTES),
             ],
         });
 
@@ -1023,45 +945,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         ? slotObj.buffers.get(prevCfg.y.field)
                         : undefined) || dummy;
 
+                const uF32 = this.uniformF32;
+                const uU32 = this.uniformU32;
                 const base = slotIdx * (SLOT_UNIFORM_STRIDE / 4);
-                this.uniformF32[base + 0] = camLeft;
-                this.uniformF32[base + 1] = camRight;
-                this.uniformF32[base + 2] = camBottom;
-                this.uniformF32[base + 3] = camTop;
-                this.uniformU32[base + 4] = screenWidth;
-                this.uniformU32[base + 5] = screenHeight;
-                this.uniformU32[base + 6] = chunkRows;
-                this.uniformU32[base + 7] = computeMode;
+                uF32[base + 0] = camLeft;
+                uF32[base + 1] = camRight;
+                uF32[base + 2] = camBottom;
+                uF32[base + 3] = camTop;
+                uU32[base + 4] = screenWidth;
+                uU32[base + 5] = screenHeight;
+                uU32[base + 6] = chunkRows;
+                uU32[base + 7] = computeMode;
 
-                this.uniformF32[base + 8] = slotObj.tileOffsetX;
-                this.uniformF32[base + 9] = slotObj.tileOffsetY;
-                this.uniformF32[base + 10] = slotObj.tileScale;
-                this.uniformU32[base + 11] = rowBaseOffset;
+                uF32[base + 8] = slotObj.tileOffsetX;
+                uF32[base + 9] = slotObj.tileOffsetY;
+                uF32[base + 10] = slotObj.tileScale;
+                uU32[base + 11] = rowBaseOffset;
 
-                this.uniformF32[base + 12] = cursorBackingX;
-                this.uniformF32[base + 13] = cursorBackingY;
-                this.uniformF32[base + 14] = bCutoff;
-                this.uniformF32[base + 15] = dpr;
+                uF32[base + 12] = cursorBackingX;
+                uF32[base + 13] = cursorBackingY;
+                uF32[base + 14] = bCutoff;
+                uF32[base + 15] = dpr;
 
-                this.uniformF32[base + 16] = xAxis.domain[0];
-                this.uniformF32[base + 17] = xAxis.domain[1];
-                this.uniformF32[base + 18] = xAxis.range[0];
-                this.uniformF32[base + 19] = xAxis.range[1];
+                uF32[base + 16] = xAxis.domain[0];
+                uF32[base + 17] = xAxis.domain[1];
+                uF32[base + 18] = xAxis.range[0];
+                uF32[base + 19] = xAxis.range[1];
 
-                this.uniformF32[base + 20] = yAxis.domain[0];
-                this.uniformF32[base + 21] = yAxis.domain[1];
-                this.uniformF32[base + 22] = yAxis.range[0];
-                this.uniformF32[base + 23] = yAxis.range[1];
+                uF32[base + 20] = yAxis.domain[0];
+                uF32[base + 21] = yAxis.domain[1];
+                uF32[base + 22] = yAxis.range[0];
+                uF32[base + 23] = yAxis.range[1];
 
-                this.uniformF32[base + 24] = cfg.color.domain[0];
-                this.uniformF32[base + 25] = cfg.color.domain[1];
-                this.uniformF32[base + 26] = cfg.size.domain[0];
-                this.uniformF32[base + 27] = cfg.size.domain[1];
+                uF32[base + 24] = cfg.color.domain[0];
+                uF32[base + 25] = cfg.color.domain[1];
+                uF32[base + 26] = cfg.size.domain[0];
+                uF32[base + 27] = cfg.size.domain[1];
 
-                this.uniformF32[base + 28] = cfg.size.range[0];
-                this.uniformF32[base + 29] = cfg.size.range[1];
-                this.uniformU32[base + 30] = flags;
-                this.uniformU32[base + 31] = slotIdx;
+                uF32[base + 28] = cfg.size.range[0];
+                uF32[base + 29] = cfg.size.range[1];
+                uU32[base + 30] = flags;
+                uU32[base + 31] = slotIdx;
 
                 const slotBufFlags =
                     (colorBuf !== dummy ? 1 << 25 : 0) |
@@ -1071,30 +995,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     (prevXBuf !== dummy ? 1 << 29 : 0) |
                     (prevYBuf !== dummy ? 1 << 30 : 0);
 
-                this.uniformF32[base + 32] = zoomT;
-                this.uniformF32[base + 33] = baseHalfWindowCssPx;
-                this.uniformF32[base + 34] = tileStore.transitionT;
-                this.uniformU32[base + 35] = (extraFlags | slotBufFlags) >>> 0;
+                uF32[base + 32] = zoomT;
+                uF32[base + 33] = baseHalfWindowCssPx;
+                uF32[base + 34] = tileStore.transitionT;
+                uU32[base + 35] = (extraFlags | slotBufFlags) >>> 0;
 
-                this.uniformF32[base + 36] = rtcX.base;
-                this.uniformF32[base + 37] = rtcX.step;
-                this.uniformF32[base + 38] = rtcY.base;
-                this.uniformF32[base + 39] = rtcY.step;
+                uF32[base + 36] = rtcX.base;
+                uF32[base + 37] = rtcX.step;
+                uF32[base + 38] = rtcY.base;
+                uF32[base + 39] = rtcY.step;
 
-                this.uniformF32[base + 40] = invCamSpanX;
-                this.uniformF32[base + 41] = invCamSpanY;
-                this.uniformF32[base + 42] = sizeScaleCss;
-                this.uniformF32[base + 43] = maxDiamCss;
+                uF32[base + 40] = invCamSpanX;
+                uF32[base + 41] = invCamSpanY;
+                uF32[base + 42] = sizeScaleCss;
+                uF32[base + 43] = maxDiamCss;
 
-                this.uniformF32[base + 44] = prevCfg.x.domain[0];
-                this.uniformF32[base + 45] = prevCfg.x.domain[1];
-                this.uniformF32[base + 46] = prevCfg.x.range[0];
-                this.uniformF32[base + 47] = prevCfg.x.range[1];
+                uF32[base + 44] = prevCfg.x.domain[0];
+                uF32[base + 45] = prevCfg.x.domain[1];
+                uF32[base + 46] = prevCfg.x.range[0];
+                uF32[base + 47] = prevCfg.x.range[1];
 
-                this.uniformF32[base + 48] = prevCfg.y.domain[0];
-                this.uniformF32[base + 49] = prevCfg.y.domain[1];
-                this.uniformF32[base + 50] = prevCfg.y.range[0];
-                this.uniformF32[base + 51] = prevCfg.y.range[1];
+                uF32[base + 48] = prevCfg.y.domain[0];
+                uF32[base + 49] = prevCfg.y.domain[1];
+                uF32[base + 50] = prevCfg.y.range[0];
+                uF32[base + 51] = prevCfg.y.range[1];
 
                 if (isTransitioning) {
                     const prevRtcX = computeRtcAxis(
@@ -1113,10 +1037,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         true,
                         camTop
                     );
-                    this.uniformF32[base + 52] = prevRtcX.base;
-                    this.uniformF32[base + 53] = prevRtcX.step;
-                    this.uniformF32[base + 54] = prevRtcY.base;
-                    this.uniformF32[base + 55] = prevRtcY.step;
+                    uF32[base + 52] = prevRtcX.base;
+                    uF32[base + 53] = prevRtcX.step;
+                    uF32[base + 54] = prevRtcY.base;
+                    uF32[base + 55] = prevRtcY.step;
                 }
 
                 const bindGroup = this.getOrCreateSlotBindGroup(

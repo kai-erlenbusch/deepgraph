@@ -132,23 +132,38 @@ export class RenderLoop {
         const xf = cfg?.x?.field ?? '';
         const yf = cfg?.y?.field ?? '';
         const cf = cfg?.color?.field ?? '';
+        const sf = cfg?.size?.field ?? '';
         const isOrthoSpatial =
             (xf === 'x_u16' && yf === 'y_u16') || (xf === 'y_u16' && yf === 'x_u16');
         const isCategorical = Boolean(cf && store.categoricalDictionaries?.[cf]?.length);
 
-        const eligible =
-            store.computeMode === 2 &&
-            !store.isOpticalPipeline &&
-            !isCategorical &&
+        const baseSpatialEligible =
             isOrthoSpatial &&
             !store.isTransitioning &&
             !store.queuedAxes &&
             !store.hasPendingLanesState &&
             !(this.getHasActiveSlotBitmask?.() ?? false) &&
-            !hasNonGeoFilterClauses(activeFilter) &&
+            !hasNonGeoFilterClauses(activeFilter);
+
+        const relZoom = cam.zoom / Math.max(1e-30, this.rendererWrapper.baseZoom);
+        const fluxParams = store.evaluateLinearFluxZoomParams
+            ? store.evaluateLinearFluxZoomParams(relZoom)
+            : null;
+
+        const eligibleMode2 =
+            baseSpatialEligible &&
+            store.computeMode === 2 &&
+            !store.isOpticalPipeline &&
+            !isCategorical &&
             Boolean(session.getMode2AreaMatch?.(cf));
 
-        if (!eligible) {
+        const eligibleMode0Split =
+            baseSpatialEligible &&
+            fluxParams !== null &&
+            !isCategorical &&
+            Boolean(session.getMode0SplitAreaMatch?.(sf, fluxParams.pow10));
+
+        if (!eligibleMode2 && !eligibleMode0Split) {
             session.clearMode2AreaActiveResult?.();
             this.computeRasterizer.clearAreaGridData?.();
             store.applyAreaHandoverVisibility?.(null, false);
@@ -178,28 +193,51 @@ export class RenderLoop {
             ? { minU: yN0, maxU: yN1, minV: xN0, maxV: xN1 }
             : { minU: xN0, maxU: xN1, minV: yN0, maxV: yN1 };
 
-        const readyInViewKeys = store.getReadyInViewTileKeys
-            ? store.getReadyInViewTileKeys()
-            : (() => {
-                  const keys: string[] = [];
-                  for (let i = 0; i < store.maxSlots; i++) {
-                      const s = store.slots[i];
-                      if (s && s.visible && s.activeRows > 0) keys.push(s.key);
-                  }
-                  return keys;
-              })();
+        const readyInViewKeys = store.getReadyInViewTileKeys();
+        const targetAreaZ = Math.max(currentZ + 1, Math.max(0, Math.floor(currentZoom)) + 1);
+        const cOrigin = store.colOrigins?.[cf] ?? 0;
+        const expKind = eligibleMode0Split && fluxParams ? 'mode0_split' : 'mode2';
+        const expCol = expKind === 'mode0_split' ? sf : cf;
 
-        session.syncMode2AreaGrids?.({
-            colorField: cf,
-            colOrigin: store.colOrigins?.[cf] ?? 0,
-            targetAreaZ: Math.max(currentZ + 1, Math.max(0, Math.floor(currentZoom)) + 1),
-            normBounds,
-            renderedPointKeys: readyInViewKeys,
-        });
-
+        if (expKind === 'mode0_split' && fluxParams) {
+            session.syncMode2AreaGrids?.({
+                areaKind: 'mode0_split',
+                sizeField: sf,
+                reqPow10: fluxParams.pow10,
+                colorField: cf,
+                colorMin: cfg.color.domain[0] + cOrigin,
+                colorMax: cfg.color.domain[1] + cOrigin,
+                invertColorScale: Boolean(store.invertColorScale),
+                colorScale: Array.isArray(cfg.color.range)
+                    ? [...cfg.color.range]
+                    : cfg.color.range,
+                brightCompression: fluxParams.brightCompression,
+                cap: fluxParams.cap,
+                g: fluxParams.g,
+                ex: fluxParams.ex,
+                baseSigma: fluxParams.baseSigma,
+                deepSigmaAdd: fluxParams.deepSigmaAdd,
+                targetAreaZ,
+                normBounds,
+                renderedPointKeys: readyInViewKeys,
+            });
+        } else {
+            session.syncMode2AreaGrids?.({
+                areaKind: 'mode2',
+                colorField: cf,
+                colOrigin: cOrigin,
+                targetAreaZ,
+                normBounds,
+                renderedPointKeys: readyInViewKeys,
+            });
+        }
         const activeArea = this.computeRasterizer.getActiveAreaData?.() ?? null;
         store.applyAreaHandoverVisibility?.(
-            activeArea && activeArea.column === cf ? activeArea : null,
+            activeArea &&
+                (activeArea.areaKind ?? 'mode2') === expKind &&
+                activeArea.column === expCol
+                ? activeArea
+                : null,
             true
         );
     }

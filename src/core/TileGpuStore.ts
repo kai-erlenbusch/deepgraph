@@ -190,62 +190,26 @@ export function cloneZoomReveal(zr: ZoomRevealSpec | null | undefined): ZoomReve
     };
 }
 
+function clonePlainConfigValue(val: any): any {
+    if (val === null || val === undefined) return val;
+    if (typeof val === 'number') return Number(val);
+    if (typeof val === 'boolean') return Boolean(val);
+    if (Array.isArray(val)) return val.map(clonePlainConfigValue);
+    if (typeof val === 'object') {
+        const out: Record<string, any> = {};
+        for (const [k, v] of Object.entries(val)) {
+            if (v !== undefined) out[k] = clonePlainConfigValue(v);
+        }
+        return out;
+    }
+    return val;
+}
+
 export function cloneOpticalTone(
     ot: OpticalToneMapping | null | undefined
 ): OpticalToneMapping | null {
     if (!ot) return null;
-    const overviewContrast = ot.overviewContrast;
-    const deepHighlightBoost = ot.deepHighlightBoost;
-    const autoExposure = ot.autoExposure;
-    return {
-        ...(overviewContrast
-            ? {
-                  overviewContrast: {
-                      logZoomFade: cloneNumberPair(overviewContrast.logZoomFade),
-                      sizeRamp: cloneNumberPair(overviewContrast.sizeRamp),
-                      sizeGain: cloneNumberPair(overviewContrast.sizeGain),
-                      opacityRamp: cloneNumberPair(overviewContrast.opacityRamp),
-                      opacityGain: cloneNumberPair(overviewContrast.opacityGain),
-                  },
-              }
-            : {}),
-        ...(deepHighlightBoost
-            ? {
-                  deepHighlightBoost: {
-                      logZoomRange: cloneNumberPair(deepHighlightBoost.logZoomRange),
-                      minT: Number(deepHighlightBoost.minT),
-                      slope: Number(deepHighlightBoost.slope),
-                  },
-              }
-            : {}),
-        ...(autoExposure
-            ? {
-                  autoExposure: {
-                      ...(autoExposure.midZoomDip
-                          ? {
-                                midZoomDip: {
-                                    logZoomRange: cloneNumberPair(
-                                        autoExposure.midZoomDip.logZoomRange
-                                    ),
-                                    minExposure: Number(autoExposure.midZoomDip.minExposure),
-                                },
-                            }
-                          : {}),
-                      ...(autoExposure.deepLifts
-                          ? {
-                                deepLifts: autoExposure.deepLifts.map((lift) => ({
-                                    logZoomRange: cloneNumberPair(lift.logZoomRange),
-                                    gain: Number(lift.gain),
-                                    ...(lift.power !== undefined
-                                        ? { power: Number(lift.power) }
-                                        : {}),
-                                })),
-                            }
-                          : {}),
-                  },
-              }
-            : {}),
-    };
+    return clonePlainConfigValue(ot) as OpticalToneMapping;
 }
 
 export interface InternalAxisConfig {
@@ -279,9 +243,9 @@ function sanitizeCustomColorStops(input: AnyColorScaleName): number[] {
     return out.length >= 2 ? out : [];
 }
 
-type Rgb3 = readonly [number, number, number];
+export type Rgb3 = readonly [number, number, number];
 
-const RAMP5_STOPS: Record<string, readonly [Rgb3, Rgb3, Rgb3, Rgb3, Rgb3]> = {
+export const RAMP5_STOPS: Record<string, readonly [Rgb3, Rgb3, Rgb3, Rgb3, Rgb3]> = {
     plasma: [[0.05, 0.03, 0.528], [0.494, 0.012, 0.658], [0.798, 0.28, 0.47], [0.973, 0.58, 0.254], [0.94, 0.975, 0.131]],
     magma: [[0.001, 0.0, 0.014], [0.316, 0.071, 0.485], [0.716, 0.215, 0.475], [0.987, 0.535, 0.382], [0.987, 0.991, 0.75]],
     inferno: [[0.001, 0.0, 0.014], [0.341, 0.062, 0.429], [0.735, 0.216, 0.33], [0.978, 0.557, 0.035], [0.988, 0.998, 0.645]],
@@ -290,6 +254,12 @@ const RAMP5_STOPS: Record<string, readonly [Rgb3, Rgb3, Rgb3, Rgb3, Rgb3]> = {
     jet: [[0.05, 0.05, 0.65], [0.0, 0.65, 0.95], [0.35, 0.9, 0.35], [0.98, 0.75, 0.05], [0.8, 0.05, 0.05]],
     viridis: [[0.267, 0.005, 0.329], [0.23, 0.322, 0.546], [0.128, 0.567, 0.551], [0.369, 0.789, 0.383], [0.993, 0.906, 0.144]],
 };
+
+export const TURBO_POLY = [
+    [0.13572138, 4.6153926, -42.66032258, 132.13108234, -152.94239396, 59.28637943],
+    [0.09140261, 2.19418839, 4.84296658, -14.18503333, 4.27729857, 2.82956604],
+    [0.1066733, 12.64194608, -60.58204836, 110.36276771, -89.90310912, 27.34824973],
+] as const;
 
 function ramp5Cpu(t: number, [c1, c2, c3, c4, c5]: readonly [Rgb3, Rgb3, Rgb3, Rgb3, Rgb3]): [number, number, number] {
     const s1 = smoothstep01(0.0, 0.25, t);
@@ -336,16 +306,9 @@ export function evaluateColorRampHex24(
             b0 + ((h1 & 255) / 255.0 - b0) * localT,
         ];
     } else if (scale === 'turbo') {
-        const x = t;
-        const x2 = x * x;
-        const x3 = x2 * x;
-        const x4 = x2 * x2;
-        const x5 = x3 * x2;
-        rgb = [
-            Math.max(0.0, Math.min(1.0, 0.13572138 + 4.6153926 * x - 42.66032258 * x2 + 132.13108234 * x3 - 152.94239396 * x4 + 59.28637943 * x5)),
-            Math.max(0.0, Math.min(1.0, 0.09140261 + 2.19418839 * x + 4.84296658 * x2 - 14.18503333 * x3 + 4.27729857 * x4 + 2.82956604 * x5)),
-            Math.max(0.0, Math.min(1.0, 0.1066733 + 12.64194608 * x - 60.58204836 * x2 + 110.36276771 * x3 - 89.90310912 * x4 + 27.34824973 * x5)),
-        ];
+        rgb = TURBO_POLY.map(([c0, c1, c2, c3, c4, c5]) =>
+            Math.max(0.0, Math.min(1.0, c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * c5))))))
+        ) as [number, number, number];
     } else {
         rgb = ramp5Cpu(t, RAMP5_STOPS[scale as string] ?? RAMP5_STOPS.viridis);
     }
@@ -516,6 +479,60 @@ export class TileGpuStore {
     public opticalInvFeather = 20.0;
     public opticalTone: OpticalToneMapping | null = null;
     public rootBounds: BoundingBox;
+
+    public get isLinearFluxMode0(): boolean {
+        return this.computeMode === 0 && Boolean(this.opticalTone?.fluxModel);
+    }
+
+    public evaluateLinearFluxZoomParams(relZoom: number): {
+        pow10: number;
+        brightCompression: boolean;
+        cap: number;
+        g: number;
+        ex: number;
+        fluxToU32Scale: number;
+        baseSigma: number;
+        deepSigmaAdd: number;
+        brightGrow: number;
+        maxSigma: number;
+    } | null {
+        const fm = this.opticalTone?.fluxModel;
+        if (this.computeMode !== 0 || !fm) return null;
+        const pow10 = Number.isFinite(fm.pow10) && fm.pow10 !== 0 ? fm.pow10 : 1.0;
+        const brightCompression = fm.brightCompression !== false;
+        const lz = Math.log10(Math.max(1.0, relZoom));
+        const bk = fm.brightKnee;
+        let cap = bk ? bk.base + (bk.log10ZoomSlope ?? 0.0) * lz : 0.0;
+        if (bk?.limit !== undefined && Number.isFinite(bk.limit)) {
+            cap = pow10 < 0 ? Math.min(cap, bk.limit) : Math.max(cap, bk.limit);
+        }
+        const [dz0, dz1] = bk?.deepZoomLog10Range ?? [1.6, 2.5];
+        const g = smoothstep01(dz0, dz1, lz);
+        const baseExp = bk?.exponent ?? 0.4;
+        const minGate = bk?.minGate ?? 0.4;
+        const ex = brightCompression ? baseExp * Math.max(g, minGate) : 1.0;
+        const absLogKnee = Math.abs(pow10 * cap);
+        const fluxToU32Scale = brightCompression
+            ? absLogKnee <= 5.0
+                ? 8_388_608.0
+                : absLogKnee <= 6.8
+                  ? 4_194_304.0
+                  : 2_097_152.0
+            : 65_536.0;
+        const psf = fm.psf;
+        return {
+            pow10,
+            brightCompression,
+            cap,
+            g,
+            ex,
+            fluxToU32Scale,
+            baseSigma: Math.max(0.2, psf?.baseSigma ?? 0.42),
+            deepSigmaAdd: Math.max(0.0, psf?.deepSigmaAdd ?? 0.25),
+            brightGrow: Math.max(0.0, psf?.brightGrow ?? 0.12),
+            maxSigma: Math.max(0.42, psf?.maxSigma ?? 4.0),
+        };
+    }
 
     public categoricalDictionaries: Record<string, string[]> = {};
     public colOrigins: Record<string, number> = {};
@@ -1067,7 +1084,12 @@ export class TileGpuStore {
 
         const zr = this.currentConfig.size.zoomReveal;
         const thresholds = Array.isArray(zr) ? zr : zr?.thresholds;
-        if (thresholds && Number.isFinite(thresholds[0]) && Number.isFinite(thresholds[1])) {
+        if (
+            !this.isLinearFluxMode0 &&
+            thresholds &&
+            Number.isFinite(thresholds[0]) &&
+            Number.isFinite(thresholds[1])
+        ) {
             const relZoom = (cameraZoom || 1.0) / Math.max(1e-30, baseZoom);
             const currentZoom = Math.log2(Math.max(0.1, relZoom));
             const stops = !Array.isArray(zr) && zr?.logZoomStops ? zr.logZoomStops : [1.0, 5.0];
