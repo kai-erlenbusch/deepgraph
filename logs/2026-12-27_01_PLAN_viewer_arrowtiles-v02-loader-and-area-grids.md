@@ -106,18 +106,110 @@ flowchart LR
 
 ---
 
-## Step 2 (After Step-1 Live Check-In) — `32 × 32` `"area"` Hidden-Row Grids, `Mode 2` Mean-Field & Sign-Off-Gated `Mode 0` True-Light Resolve
+## Step 2 (Post Step-1 Approval @ `63fc79b`) — Explicit Step 2A (`Mode 2` Mean-Field `"area"` Grids) & Step 2B (Read-Only `Mode 0` 9-Target Visual Sign-Off Stills) Plan
 
-> [!WARNING]
-> **Mandatory Step-2 Execution Gates & Pre-Recorded Physics Constraints**
-> 1. **Step 1 Live Check-In Gate:** Stop completely after Step 1 so the user can test Step 1 live before any Step 2 code is written.
-> 2. **`Mode 2` Temperature Mean-Field:** Cleared to build after Step 1 check-in (`Commit 2.1` disjoint `"area"` quadtree walker + off-main-thread pre-`colOrigins` `Float64` subtraction of all currently rendered overlapping tiles + intra-tile clamped `[0.5, C - 0.5]` `Mode 2` `(valSum, wSum)` stitching).
-> 3. **`Mode 0` Sky View Hold & Visual Sign-Off Gate:** Hold all `Mode 0` sky view engine changes until visual sign-off:
->    - First read `D:\exploratory\duckdb-extension\duckdb-arrowtiles\logs\2026-12-23_08_RESEARCH_all_gaia-true-light.md`.
->    - Generate 9 comparison stills — **full sky, Andromeda, Triangulum, LMC, SMC, Omega Centauri, 47 Tucanae, Baade's Window, and Carina** — comparing against November's pictures and a `100%`-stars ground-truth reference.
->    - Report **P99 (worst 1%) error** as well as median error, and check **all Gaia views** for regressions before landing `Mode 0` engine changes.
-> 4. **Four Mandatory `Mode 0` Physics Invariants (When Prototyping):**
->    - **(a) `3 × atomic<u32>` (`12 B/px`) 32-bit Linear RGB Accumulation:** Do **not** accumulate linear physical Pogson flux into 16-bit `R16 | (G16 << 16)` (`0..61,440` underflows faint stars to `0` across a `400,000:1` magnitude span). Use 32-bit `u32` per RGB channel (`3 × atomic<u32>`, `12 B/px`) whenever linear-flux mode is active.
->    - **(b) Zoom-Dependent Magnitude Knee + Adaptive Screen Exposure:** Include the zoom-dependent magnitude knee and adaptive screen exposure from `2026-12-23_08_RESEARCH_all_gaia-true-light.md` so faint extended structures (Andromeda, Triangulum) remain clearly visible at deep zoom without blowing out bright cores.
->    - **(c) Zero Dropping/Hiding of Subtracted Faint Loaded Stars:** Never Russian-roulette-drop or `zoomReveal`-hide faint loaded stars whose flux has already been subtracted from the `"area"` residual grid (which would create a negative-flux dark hole).
->    - **(d) Lockstep `0.3 s` `fadeAlpha` Cross-Fade on `"area"` Subtraction:** Weight each newly loaded tile's `"area"` subtraction by `TileGpuStore`'s exact `0.3 s` `fadeAlpha` ramp in lockstep with its rendered star fade-in so newly arriving tiles never flash dark during streaming.
+> [!IMPORTANT]
+> **Step 1 Gate Cleared (`63fc79b` — `0` Blockers, `0` Majors):**
+> - **Step 2A (`Mode 2` Mean-Field `"area"` Grids):** Cleared for production implementation on `feat/arrowtiles-v02` (`0` `Mode 0` engine changes in `src/`).
+> - **Step 2B (`Mode 0` True-Light 9-Target Visual Sign-Off Stills):** Strictly read-only offline comparison stills + median & P99 (worst 1%) light/colour error metrics + live WebGPU Step 2A `Mode 2` & 4-lens regression check. **Hold all `Mode 0` production shader/engine changes until owner visual sign-off on Step 2B.**
+
+### Mandatory Step-2 Invariants (1–6)
+
+1. **Invariant 1 — Post-Upload `tile.columns` Retention & Off-Main-Thread Subtraction (`0 B` in `dist/index.js`):**
+   - `TileGpuStore` continues releasing main-thread `tile.columns` immediately after GPU upload (`0 MB` main-thread duplicate).
+   - For `v0.2` archives declaring `Mode 2`-eligible `"area"` grids, workers extract compact pre-`colOrigins` stored buffers (`xy_u16: Uint32Array`, `areaCol: Float32Array | Float64Array` preserving exact `SPEC.md §7.3` stored values and `NaN` nulls) during `decode` / `decode_append`, and `PMTilesClient` transfers them zero-copy on commit (`commitLoadedTile` / `attachDecodedAppendColumns`) to **`Worker 0`** (`cachedTileAreaRows`), avoiding aborted-request leaks and preserving full multi-worker decode concurrency.
+   - Every retained byte in `Worker 0` (`cachedTileAreaRows` + bounded `cachedDecodedAreaGrids` LRU) is tracked deterministically in `PMTilesClient.getCpuMemoryStats().totalRetainedCpuBytes` (`cpuPoolMB`) and evicted immediately on `dropTile` (`drop_tile`), `dropEvictedTileColumn` (`drop_tile_column`), `clearRawPickTileCache`, and `destroy()`. Archives without `Mode 2` `"area"` grids allocate `0 B`.
+2. **Invariant 2 — WebGPU `<= 8` Storage-Buffer Limit, Separate `"area"` Compute Pipeline (`<= 3` Storage Buffers) & `wSum` Ceiling `2,097,152u`:**
+   - `ComputeRasterizer`'s point splat bind group stays at `8 / 8` storage buffers. `"area"` regions dispatch in a separate compute pipeline (`area_main`, `@workgroup_size(16, 16, 1)`) binding **`3` storage buffers + `2` uniform buffers**:
+     - `@binding(0) var<uniform> u: SlotUniforms` (offset `0` global view/color/kernel state)
+     - `@binding(1) var<storage, read> areaDispatch: array<u32>` (16 B header + 48 B per disjoint region + 8 B per `16 × 16` active screen worktile; 2D `(wid.x + wid.y * 4096u)` indexing so `dispatchWorkgroups` never exceeds `65,535` up to 8K displays)
+     - `@binding(2) var<storage, read> areaCells: array<vec2<f32>>` (`C × C` `(remCount, remShiftedSum)` pairs per distinct active `"area"` tile, where `remShiftedSum = (remSum64 / remN - colOrigin) * remN` is shifted in `Float64` on `Worker 0` to preserve `1D RTO` narrow-span precision)
+     - `@binding(3) var<storage, read_write> accumBuf: array<atomic<u32>>` (shared `2 × u32` `Mode 2` accumulation buffer)
+     - `@binding(4) var<uniform> filterU: GlobalFilterUniforms` (`1 KiB` shared spatial filter uniform buffer)
+   - Scale per-pixel cell weight by `(bilerpCount / max(1.0, cellAreaPx)) * W_kernel` where `W_kernel ∈ {3, 7, 11, 15}` matches `u.kernelRadius` (`< 0.5 -> 3`, `< 1.5 -> 7`, `< 2.5 -> 11`, `>= 2.5 -> 15`).
+   - Perform intra-tile `[0.5, C - 0.5]` clamped bilinear interpolation strictly over `(remCount, remShiftedSum)` (dividing `bilerpShiftedSum / bilerpCount` when `bilerpCount > 0`, **never** interpolating `cellMean` with `0` across `n_rem == 0` cells and **never** interpolating across tile borders), using exact CPU `Float64` half-open pixel bounds `edgePx(norm) = Math.ceil(screenCoord64(norm) - 0.5)` so adjacent tiles and quadrants partition screen pixels with `0` 1-px gaps and `0` double-counted seam pixels.
+   - Raise `splat_mean_pixel`'s `wSum` ceiling from `65,536u` to **`2,097,152u`** (`2,097,152 * 1,023 = 2,145,386,496 < 2^31 < 2^32`) and dispatch loaded `Mode 2` points **before** `area_main` so dense Galactic Bulge cells never saturate `wSum` or lock out loaded stars.
+3. **Invariant 3 — Exact `SPEC.md §7.5` Rules, Mixed Child Quadrants & Zero `fadeAlpha` in `Mode 2`:**
+   - Project every rendered (`slot.visible`) overlapping tile's valid (`Number.isFinite(v)`) rows into target `"area"` level `a` (`C = 2^q`, `e = a + q - z`) in exact `Float64` safe integers (`65535 * 2^28 < 2^44 < Number.MAX_SAFE_INTEGER`, verified against exact `BigInt` across `0..65535`):
+     - `e >= 0`: `gx = tx * 2^e + Math.min(2^e - 1, Math.floor((u * 2^e) / 65535))` (`cell = (gy % C) * C + (gx % C)` in tile `(Math.floor(gx / C), Math.floor(gy / C))`).
+     - `e < 0` (finer loaded descendants `z > a + q`): `gx = Math.floor(tx / 2^(-e))`, `gy = Math.floor(ty / 2^(-e))`.
+   - Subtract **all currently rendered (`slot.visible`) overlapping tiles** (ancestors, self, and finer descendants) at **100% weight without `0.3 s` `fadeAlpha`** (`Mode 2` point splatting does not multiply by `fadeAlpha`).
+   - Honor optional sum-lane `n: UInt32` (`sumTable.n ?? gridTable.n`), exclude `NaN`/null loaded rows from both `subN` and `subSum`, and clamp `remCount = 0, remShiftedSum = 0` whenever `remN <= 0` (while keeping signed `remShiftedSum` when `remN > 0` for negative-valued columns).
+   - **Mixed Child Quadrant 3-State Refinement (`'nothing_hidden' | 'covered_by_deeper' | 'needs_ancestor_fallback'`):** Step into child quadrant `Q = (z+1, 2*tx+qx, 2*ty+qy)` only when `Q` has a ready `"area"` piece (`'covered_by_deeper'`), or mark `Q` `'nothing_hidden'` when all ancestors `0..z` and `Q` itself are point-complete (`slot.visible` or `knownEmptyTiles`) AND `Q` has no `"area"` piece (`z+1 >= archiveMaxZoom` or absent in PMTiles directory). Otherwise (`Q`'s `"area"` piece is still in flight, or `Q` is an unloaded leaf tile without an `"area"` grid), `Q` returns `'needs_ancestor_fallback'` so parent `P` keeps covering strictly `Q`'s `[0..0.5]` / `[0.5..1.0]` quadrant (`0` double-counted quadrants, `0` empty zoom flashes).
+4. **Invariant 4 — 100% Data-Agnostic Matching, Clean Synchronous Auto-Disable & 2D Spatial Filter Masking:**
+   - Match `Mode 2` `"area"` grids declaratively in `workerCodec.ts`: `!grid.split && sum.column === activeColorField && !sum.weight` (`0` hardcoded Gaia column names in `src/`).
+   - Auto-disable `"area"` dispatch synchronously (`0`-frame lag, destroying GPU `"area"` buffers) whenever:
+     1. `computeMode !== 2` (`Mode 0` optical or `Mode 1` categorical / points),
+     2. `colorField` has no matching unsplit unweighted `"area"` sum (e.g. Gaia `radial_velocity`),
+     3. axes are not orthogonal 2D spatial (`!((x === 'x_u16' && y === 'y_u16') || (x === 'y_u16' && y === 'x_u16'))`, e.g. `HR Diagram`),
+     4. a 2-second axis transition or pending lane hold is active (`isTransitioning || queuedAxes || hasPendingLanesState`), or
+     5. any non-geometric filter is active (`filter.ranges` with finite bounds, `filter.categories`, `hasUserSlotBitmask`, or `hasEgoSlotBitmask`).
+   - When only 2D geometric `filter.rect` and/or `filter.lasso` is active, keep `"area"` enabled and cull `"area"` pixels via `@binding(4) filterU` (`rectRelBounds` + 64-vertex `eval_lasso_contains`) identically to `Mode 2` points.
+5. **Invariant 5 — Step 2B Read-Only `Mode 0` 9-Target Visual Sign-Off Stills (Hold All `Mode 0` Production Changes):**
+   - Keep `Mode 0` in `src/` 100% untouched (`0` pixel diff on `v0.1` Gaia & LMSys `Mode 0` / `Mode 1`).
+   - Using isolated CPU-only scratch scripts in `C:/Users/erlen/.gemini/antigravity/brain/08f564f2-95c1-4b5f-b446-5fb13d4d48ab/scratch/` (`PYTHONDONTWRITEBYTECODE=1`, `0` files modified in `duckdb-arrowtiles`, `0` large files staged/committed in `deepgraph`, `0 MiB` on RTX 5090), read `public/gaia_full.arrowtiles` (`1,348,176,623` stars across the entire sky — noting empirically that `gaia_30m_part_of_sky.arrowtiles` was built from `batch_000.parquet` and covers only a southern-sky slice rather than all 8 zoomed-in landmarks, whereas `public/gaia_full.arrowtiles` covers `Full sky` + all 8 landmarks at 100% star completeness, while cross-checking `SPEC.md §7.5` `Float32` 2-mag split `area` sums against `ArrowTilesReader.read_area(..., grid=1)` on `gaia_30m_part_of_sky.arrowtiles`).
+   - Render labeled 4-column comparison sheets (**November Reference** | **Current `v0.1` Loaded-Only** | **`v0.2` Loaded + `area` Sums Prototype** | **`100%`-Stars Ground Truth**) across all **9 targets** (`Full sky`, `Andromeda`, `Triangulum`, `LMC`, `SMC`, `Omega Centauri`, `47 Tucanae`, `Baade's Window`, `Carina`) honoring all 4 pre-recorded `Mode 0` physics rules (`32-bit` linear RGB flux before tone curve, zoom-dependent magnitude knee + adaptive screen exposure from `2026-12-23_08_RESEARCH` / `rule4.py`, zero dropping/hiding of subtracted faint loaded stars, and intra-tile `[0.5, C - 0.5]` clamped bilinear `"area"` addition).
+   - Report an exact 9-target table of **Median AND P99 (worst 1%) light error (%) & colour error (mag)** (`skycheck.py` methodology, plus `level - 2` rows for sparse targets where `0..level` already loads 100% of stars), capture live WebGPU Step 2A `Mode 2` Effective Temperature before/after stills (`gaia_30m_part_of_sky.arrowtiles` & `gaia_sample.arrowtiles`) + all 4 Gaia lenses (`Sky in Colour`, `Effective Temperature`, `Radial Velocities`, `HR Diagram`), save comparison PNGs to top-level brain artifacts, and stop for owner sign-off before touching `Mode 0` in `src/`.
+6. **Invariant 6 — Bundle Budget, GPU Coexistence & Full Verification Matrix:**
+   - Keep `dist/index.js <= 408 KiB` raw / `<= 98 KiB` gzipped (`0 B` worker codec leakage).
+   - Maintain `0 MiB` on NVIDIA RTX 5090 (Intel `xe-lpg` iGPU only via `powerPreference: 'low-power'`).
+   - Pass `npm run typecheck`, `npm run build:lib`, `npm run build:widget`, `npm run verify:types`, `npm run build:demo`, `npm run test:unit`, `pytest python/tests -v -W error`, `marimo check` (all 3 notebooks), `npm run test:e2e`, `npm run test:e2e:heavy`, and `git diff --check main`.
+
+---
+
+### Step 2A Explicit Commit & File Breakdown (`feat/arrowtiles-v02`)
+
+#### Commit 2A.1 — Expand Step 2 Implementation & Visual Sign-Off Plan
+- **Files:**
+  - `logs/2026-12-27_01_PLAN_viewer_arrowtiles-v02-loader-and-area-grids.md`
+  - Brain artifact `arrowtiles_v02_loader_and_area_grids_plan.md`
+
+#### Commit 2A.2 — Worker `"area"` Codec, Pre-`colOrigins` Worker-0 Retention & `SPEC.md §7.5` `Float64` Quadtree Subtraction
+- **Files:**
+  - `src/workerCodec.ts` (`0 B` in `dist/index.js`)
+  - `src/pmtiles.worker.ts` (`0 B` in `dist/index.js`)
+  - `src/PMTilesClient.ts`
+  - `src/lib/DatasetSession.ts`
+  - `tests/unit/workerCodec.test.ts`
+- **Changes:**
+  1. **`workerCodec.ts`:**
+     - Add `Mode2AreaGridMatch` (`{ cells: number; gridLane: number; sumLane: number; column: string }`), `listMode2AreaColumns(areaMeta)`, and `matchMode2AreaGrid(areaMeta, colorField)` (`!grid.split && sum.column === colorField && !sum.weight`).
+     - Extend `extractTileColumnsFromTables` with optional `areaColumns?: ReadonlySet<string>` and `retainAreaXY?: boolean` so `decode` / `decode_append` emit compact pre-`colOrigins` stored typed arrays (`areaXyBuffer`, `areaColBuffers`) with `NaN` for nulls/non-finites in a single pass over the unpacked Arrow `Table`.
+     - Implement `parseAreaGridAndSumTables(gridPayload, sumPayload, gridLane, sumLane, cells, laneConfigs, decompressFn)` honoring `sumTable.n ?? gridTable.n` (`UInt32`) and `Float32`/`Float64` `sum`.
+     - Implement `selectDisjointAreaRegions(...)` (3-state `'nothing_hidden' | 'covered_by_deeper' | 'needs_ancestor_fallback'` quadtree walker emitting disjoint `(z, tx, ty, qx0, qx1, qy0, qy1)` regions) and `computeAreaResidualCells(...)` (`SPEC.md §7.5.3` `Float64` integer cell projection for `e >= 0` & `e < 0`, `NaN` exclusion, `remN <= 0` zero-clamp, `colOrigin`-shifted `(remCount, remShiftedSum)` `Float32Array` output).
+  2. **`pmtiles.worker.ts` & `PMTilesClient.ts` & `DatasetSession.ts`:**
+     - Maintain `cachedTileAreaRows` and bounded `cachedDecodedAreaGrids` (`<= 512` grids) on `Worker 0`, wired to `store_area_tile_cols`, `drop_tile`, `drop_tile_column`, `clear_row_cache`, `init_lanes`, and `init_schema`, with exact byte accounting in `PMTilesClient.getCpuMemoryStats()` (`cpuPoolMB`).
+     - Add `PMTilesClient.syncMode2AreaGrids(...)` / `clearMode2AreaState()` using `fetchSingleV02Piece(..., usePickCache=false, seedPickCache=false)` (preserving Tier-0 `Z <= 2` vs Tier-1 `Z >= 3` Range batch isolation) and single-flight `resolve_area_grids` RPCs (`0` stationary worker jobs/s once settled).
+  3. **`tests/unit/workerCodec.test.ts`:**
+     - Unit-test `Float64` vs exact `BigInt` cell projection across `u ∈ [0, 65535]` at `e = 28` (`a = 20, C = 256, z = 0`), `u = 0` & `u = 65535` edge clamping, `e < 0` finer-descendant subtraction, nullable `sum.n` with `NaN` rows, negative-valued columns (`remN > 0` signed sum vs `remN <= 0` zero-clamp), `1D RTO` high-offset `colOrigin` accuracy, and mixed 4-child quadrant refinement (2 children with `"area"` pieces + 1 rendered leaf without `"area"` + 1 unloaded leaf falling back to parent quadrant).
+
+#### Commit 2A.3 — `ComputeRasterizer` `2,097,152u` `wSum` Ceiling, 3-Storage-Buffer `area_main` WGSL Pipeline, `RenderLoop` Sync & Playwright WebGPU E2E Suite
+- **Files:**
+  - `src/core/ComputeRasterizer.ts`
+  - `src/lib/RenderLoop.ts`
+  - `src/lib/ViewerLayer.ts`
+  - `tests/arrowtiles-v02.spec.ts`
+- **Changes:**
+  1. **`ComputeRasterizer.ts`:**
+     - Raise `splat_mean_pixel`'s `wSum` saturation ceiling from `65536u` to `2097152u` (clamping per-call `weight` to `<= 2097152u`).
+     - Add lazily-created `areaPipeline` (`area_main`, `@workgroup_size(16, 16, 1)`, `3` storage buffers + `2` uniform buffers), `setAreaGridData(data | null)`, and `clearAreaGridData()` (destroying `areaCellsBuffer` & `areaDispatchBuffer` on disable/reload/dispose and reporting exact sizes in `getLiveGpuBytes()`).
+     - In `render(...)`, when `Mode 2` `"area"` is eligible, dispatch `Mode 2` loaded point slots first, then pack exact `Float64` `edgePx` watertight `[pxStart, pxEnd) × [pyStart, pyEnd)` regions + `16 × 16` worktiles + `rtcX`/`rtcY` + `W_kernel / max(1.0, cellAreaPx)` into `areaDispatchBuffer` and dispatch `area_main` before the `Mode 2` resolve pass. Keep `Mode 0` and `Mode 1` 100% untouched.
+  2. **`RenderLoop.ts` & `ViewerLayer.ts`:**
+     - Evaluate synchronous `"area"` eligibility each frame (`Mode 2`, orthogonal 2D spatial axes, `!isTransitioning && !queuedAxes && !hasPendingLanesState`, `!hasUserSlotBitmask && !hasEgoSlotBitmask`, no non-geometric `ranges`/`categories` filter, matching `v02Catalog.area` sum column). Immediately clear GPU `"area"` buffers on auto-disable or `load()` / `destroy()`, and synchronize `RenderedPointTiles` (`slot.visible` slot keys) with `session.syncMode2AreaGrids(...)`, calling `markDirty()` when async worker residuals resolve.
+  3. **`tests/arrowtiles-v02.spec.ts`:**
+     - Add comprehensive Step 2A live Intel `xe-lpg` WebGPU E2E tests covering:
+       - Seamless `Mode 2` `"area"` stitching vs loaded-only seams & convergence toward `100%`-loaded ground truth on real `gaia_sample.arrowtiles`, `gaia_30m_part_of_sky.arrowtiles`, and deterministic synthetic `v0.2` fixtures (including `e > 5` `Z = 0` subtraction from deep `Z = a` grids and nullable `teff_gspphot` `sum.n`).
+       - Mixed child quadrant refinement (parent quadrant hold while child is in flight; partial leaf child without `"area"` piece).
+       - 2D spatial `rect` and freehand `lasso` filter masking on `"area"` pixels matching loaded points.
+       - Clean synchronous auto-disable on unsummarized columns (`radial_velocity`), non-spatial chart axes (`HR Diagram`), mid-flight `2s` axis transitions, attribute `ranges`/`categories` filters, and `setFilteredRowIds` masks.
+       - `0.0000%` stationary pixel shimmer, `0` stationary worker jobs/s at rest, `cpuPoolMB` accounting + eviction on `dropTile`, and `liveDevices === 0, liveBuffers === 0, liveBytes === 0` after `plot.destroy()`.
+
+#### Step 2B & Commit 2A.4 — Read-Only `Mode 0` 9-Target Sign-Off Stills, Live `Mode 2` / 4-Lens Visual Proofs & Institutional Walkthrough
+- **Artifacts & Log Files:**
+  - Isolated scratch scripts (not in Git): `C:/Users/erlen/.gemini/antigravity/brain/08f564f2-95c1-4b5f-b446-5fb13d4d48ab/scratch/`
+  - Top-level user-facing visual sign-off PNGs:
+    - `step2b_mode0_9targets_grid_1.png` & `step2b_mode0_9targets_grid_2.png` (all 9 targets × 4 columns)
+    - `step2a_mode2_teff_before_after.png` (live WebGPU Step 2A `Mode 2` Effective Temperature loaded-only vs `v0.2` `"area"` seamless stitching)
+    - `step2a_gaia_4lenses_regression_check.png` (live WebGPU 4 Gaia lenses regression check)
+  - Institutional walkthrough log: `logs/2026-12-27_03_WALKTHROUGH_viewer_step2a-mode2-area-grids-and-step2b-true-light-stills.md` + `logs/README.md` index row.
+- **Stop Gate:** Pause after Step 2A + Step 2B verification for owner visual sign-off on the 9-target `Mode 0` stills before writing any `Mode 0` engine changes in `src/`.
