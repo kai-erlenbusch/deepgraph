@@ -534,9 +534,43 @@ export interface ValidatedV02Catalog {
     rowIdLaneIndex: number;
     groupsColumnToLane: Record<string, number>;
     area: Record<string, any> | null;
+    count1AreaMatch: { cells: number; gridLane: number } | null;
     mode2AreaMatches: Record<string, Mode2AreaGridMatch>;
     mode0SplitAreaMatches: Record<string, Mode0SplitAreaGridMatch>;
     mode0PlainAreaMatches: Record<string, Mode0SplitAreaGridMatch>;
+}
+
+export function matchCount1AreaGrid(
+    areaMeta: Record<string, any> | null | undefined
+): { cells: number; gridLane: number } | null {
+    if (!areaMeta || typeof areaMeta !== 'object' || Array.isArray(areaMeta)) {
+        return null;
+    }
+    const cells = areaMeta.cells;
+    if (
+        typeof cells !== 'number' ||
+        !Number.isInteger(cells) ||
+        cells < 2 ||
+        cells > 256 ||
+        (cells & (cells - 1)) !== 0
+    ) {
+        return null;
+    }
+    const grids = areaMeta.grids;
+    if (!Array.isArray(grids)) return null;
+    let splitFallback: { cells: number; gridLane: number } | null = null;
+    for (const grid of grids) {
+        if (!grid || typeof grid !== 'object' || Array.isArray(grid)) continue;
+        const gridLane = grid.lane;
+        if (typeof gridLane !== 'number' || !Number.isInteger(gridLane) || gridLane < 0) continue;
+        if (grid.split === undefined || grid.split === null) {
+            return { cells, gridLane };
+        }
+        if (!splitFallback) {
+            splitFallback = { cells, gridLane };
+        }
+    }
+    return splitFallback;
 }
 
 export function listMode2AreaMatches(
@@ -1345,6 +1379,7 @@ export function validateV02LaneCatalog(
         rowIdLaneIndex,
         groupsColumnToLane,
         area: validatedArea,
+        count1AreaMatch: matchCount1AreaGrid(validatedArea),
         mode2AreaMatches: listMode2AreaMatches(validatedArea),
         mode0SplitAreaMatches: listMode0SplitAreaMatches(validatedArea),
         mode0PlainAreaMatches: listMode0PlainAreaMatches(validatedArea),
@@ -4480,7 +4515,7 @@ export interface Mode0SplitFluxEvalParams {
  * Subtracts all rendered (`slot.visible`) overlapping tiles from `distinctAreaTiles`'s CSR split-flux
  * bins in IEEE-754 `Float64` (`SPEC.md §7.5.3–7.5.4`), clamps residual sums to `0` whenever `remN <= 0`,
  * evaluates per-bin linear RGB flux with the active `OpticalFluxModel` & color ramp, and outputs
- * `M * C * C * 4` `Float32Array` (`[linR, linG, linB, remCount]`) cells.
+ * `M * C * C * 4` `Float32Array` (`[linR, linG, linB, cellFlux | remCount]`) cells.
  */
 export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Float32Array {
     const {
@@ -4824,6 +4859,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
             let cellR = 0.0;
             let cellG = 0.0;
             let cellB = 0.0;
+            let cellFlux = 0.0;
             let cellCount = 0;
             for (let k = k0; k < k1; k++) {
                 const remN = grid.n[k] - subN[k];
@@ -4857,6 +4893,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                 cellR += binFlux * cr;
                 cellG += binFlux * cg;
                 cellB += binFlux * cb;
+                cellFlux += binFlux;
                 cellCount += remN;
             }
             if (cellCount > 0) {
@@ -4864,7 +4901,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                 outCells[o] = cellR;
                 outCells[o + 1] = cellG;
                 outCells[o + 2] = cellB;
-                outCells[o + 3] = cellCount;
+                outCells[o + 3] = useLinPal ? cellFlux : cellCount;
             }
         }
     }

@@ -1,0 +1,809 @@
+import zlib from 'node:zlib';
+import {
+  columnFromArray,
+  float32,
+  float64,
+  int16,
+  tableFromColumns,
+  tableToIPC,
+  uint16,
+  uint32,
+  uint64,
+  uint8,
+} from '@uwdata/flechette';
+import { zxyToTileId } from 'pmtiles';
+import { V02_LANE_STEP } from '../../src/PMTilesClient.ts';
+
+const zlibAny = zlib as any;
+
+function writeVarint(out: number[], val: number): void {
+  let v = BigInt(Math.trunc(val));
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  out.push(Number(v));
+}
+
+function splitArrowIpcStream(full: Uint8Array): {
+  schemaBase64: string;
+  zstdBody: Uint8Array;
+} {
+  const dv = new DataView(full.buffer, full.byteOffset, full.byteLength);
+  const metaLen = dv.getInt32(4, true);
+  const schemaEnd = (8 + metaLen + 7) & ~7;
+  const schemaBytes = full.subarray(0, schemaEnd);
+  const bodyBytes = full.subarray(schemaEnd);
+  const zstdBody: Buffer = zlibAny.zstdCompressSync(bodyBytes, {
+    params: {
+      [zlibAny.constants.ZSTD_c_compressionLevel]: 1,
+      [zlibAny.constants.ZSTD_c_checksumFlag]: 1,
+    },
+  });
+  return {
+    schemaBase64: Buffer.from(schemaBytes).toString('base64'),
+    zstdBody: new Uint8Array(zstdBody.buffer, zstdBody.byteOffset, zstdBody.byteLength),
+  };
+}
+
+function encodeIpcPiece(
+  cols: Record<string, any>,
+  nonNull = true
+): { schemaBase64: string; zstdBody: Uint8Array } {
+  const tbl: any = tableFromColumns(cols);
+  if (nonNull) {
+    for (const f of tbl.schema.fields) {
+      f.nullable = false;
+    }
+  }
+  return splitArrowIpcStream(tableToIPC(tbl, { format: 'stream' })!);
+}
+
+function packPmtilesV3(
+  maxZoom: number,
+  metadata: Record<string, any>,
+  rawPieces: { lane: number; tileId: number; data: Uint8Array }[]
+): Buffer {
+  const sorted = [...rawPieces].sort(
+    (a, b) => a.lane * V02_LANE_STEP + a.tileId - (b.lane * V02_LANE_STEP + b.tileId)
+  );
+  let dataOffset = 0;
+  const entries = sorted.map((p) => {
+    const e = {
+      pmTileId: p.lane * V02_LANE_STEP + p.tileId,
+      offset: dataOffset,
+      length: p.data.byteLength,
+      data: p.data,
+    };
+    dataOffset += p.data.byteLength;
+    return e;
+  });
+
+  const dirBytes: number[] = [];
+  writeVarint(dirBytes, entries.length);
+  let lastId = 0;
+  for (let i = 0; i < entries.length; i++) {
+    writeVarint(dirBytes, entries[i].pmTileId - lastId);
+    lastId = entries[i].pmTileId;
+  }
+  for (let i = 0; i < entries.length; i++) {
+    writeVarint(dirBytes, 1);
+  }
+  for (let i = 0; i < entries.length; i++) {
+    writeVarint(dirBytes, entries[i].length);
+  }
+  for (let i = 0; i < entries.length; i++) {
+    if (i > 0 && entries[i].offset === entries[i - 1].offset + entries[i - 1].length) {
+      writeVarint(dirBytes, 0);
+    } else {
+      writeVarint(dirBytes, entries[i].offset + 1);
+    }
+  }
+
+  const gzDir = zlib.gzipSync(Buffer.from(dirBytes));
+  const gzMeta = zlib.gzipSync(Buffer.from(JSON.stringify(metadata), 'utf8'));
+
+  const header = Buffer.alloc(127);
+  header.write('PMTiles', 0, 'ascii');
+  header.writeUInt8(3, 7);
+  const rootDirOffset = 127;
+  const metaOffset = rootDirOffset + gzDir.byteLength;
+  const tileDataOffset = metaOffset + gzMeta.byteLength;
+
+  header.writeBigUInt64LE(BigInt(rootDirOffset), 8);
+  header.writeBigUInt64LE(BigInt(gzDir.byteLength), 16);
+  header.writeBigUInt64LE(BigInt(metaOffset), 24);
+  header.writeBigUInt64LE(BigInt(gzMeta.byteLength), 32);
+  header.writeBigUInt64LE(0n, 40);
+  header.writeBigUInt64LE(0n, 48);
+  header.writeBigUInt64LE(BigInt(tileDataOffset), 56);
+  header.writeBigUInt64LE(BigInt(dataOffset), 64);
+  header.writeBigUInt64LE(BigInt(entries.length), 72);
+  header.writeBigUInt64LE(BigInt(entries.length), 80);
+  header.writeBigUInt64LE(BigInt(entries.length), 88);
+  header.writeUInt8(1, 96); // clustered
+  header.writeUInt8(2, 97); // internalCompression = Gzip
+  header.writeUInt8(1, 98); // tileCompression = None (pieces are Zstd frames)
+  header.writeUInt8(0, 99); // tileType = Unknown
+  header.writeUInt8(0, 100); // minZoom
+  header.writeUInt8(maxZoom, 101); // maxZoom
+  header.writeInt32LE(-180000000, 102);
+  header.writeInt32LE(-85000000, 106);
+  header.writeInt32LE(180000000, 110);
+  header.writeInt32LE(85000000, 114);
+  header.writeUInt8(0, 118);
+
+  const out = Buffer.allocUnsafe(tileDataOffset + dataOffset);
+  header.copy(out, 0);
+  gzDir.copy(out, rootDirOffset);
+  gzMeta.copy(out, metaOffset);
+  for (const e of entries) {
+    Buffer.from(e.data.buffer, e.data.byteOffset, e.data.byteLength).copy(
+      out,
+      tileDataOffset + e.offset
+    );
+  }
+  return out;
+}
+
+/** Deterministic 32-bit PRNG (`mulberry32`). */
+function makeRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+interface RawPointRow {
+  rowId: bigint;
+  nx: number; // [0, 1)
+  ny: number; // [0, 1) from top (y_u16 normalized)
+  idx: number;
+}
+
+function assignRowsToRandomQuadtree(
+  rows: RawPointRow[],
+  maxZoom: number,
+  tileCapacity: number,
+  seed: number
+): Map<string, { z: number; tx: number; ty: number; tileId: number; indices: number[]; xU16: Uint16Array; yU16: Uint16Array }> {
+  const rng = makeRng(seed);
+  // Fisher-Yates random permutation (`priority.kind === 'random'`)
+  const order = new Uint32Array(rows.length);
+  for (let i = 0; i < rows.length; i++) order[i] = i;
+  for (let i = rows.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = order[i];
+    order[i] = order[j];
+    order[j] = tmp;
+  }
+
+  const buckets = new Map<
+    string,
+    { z: number; tx: number; ty: number; tileId: number; rawIdx: number[]; xu: number[]; yu: number[] }
+  >();
+
+  for (let k = 0; k < order.length; k++) {
+    const r = rows[order[k]];
+    const nx = Math.max(0, Math.min(0.9999999, r.nx));
+    const ny = Math.max(0, Math.min(0.9999999, r.ny));
+    let placed = false;
+    for (let z = 0; z <= maxZoom; z++) {
+      const side = 1 << z;
+      const tx = Math.min(side - 1, Math.floor(nx * side));
+      const ty = Math.min(side - 1, Math.floor(ny * side));
+      const key = `${z}/${tx}/${ty}`;
+      let b = buckets.get(key);
+      if (!b) {
+        b = { z, tx, ty, tileId: zxyToTileId(z, tx, ty), rawIdx: [], xu: [], yu: [] };
+        buckets.set(key, b);
+      }
+      if (z === maxZoom || b.rawIdx.length < tileCapacity) {
+        const localX = nx * side - tx;
+        const localY = ny * side - ty;
+        b.rawIdx.push(r.idx);
+        b.xu.push(Math.max(0, Math.min(65535, Math.round(localX * 65535))));
+        b.yu.push(Math.max(0, Math.min(65535, Math.round(localY * 65535))));
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) throw new Error('Failed to place row in quadtree');
+  }
+
+  const out = new Map<
+    string,
+    { z: number; tx: number; ty: number; tileId: number; indices: number[]; xU16: Uint16Array; yU16: Uint16Array }
+  >();
+  for (const [k, b] of buckets.entries()) {
+    out.set(k, {
+      z: b.z,
+      tx: b.tx,
+      ty: b.ty,
+      tileId: b.tileId,
+      indices: b.rawIdx,
+      xU16: Uint16Array.from(b.xu),
+      yU16: Uint16Array.from(b.yu),
+    });
+  }
+  return out;
+}
+
+/**
+ * Builds a genuine multi-zoom (`Z = 0..3`) random-priority `.arrowtiles v0.2` archive for Check 1 & Check 2:
+ * - `200,000` evenly spread rows on the left (`x in [0.05, 0.47]`, `y in [0.08, 0.92]`):
+ *   `pair_bo = 'Blue'` (`#4e79a7`), `pair_gy = 'Green'` (`#59a14f`)
+ * - `200,000` evenly spread rows on the right (`x in [0.53, 0.95]`, `y in [0.08, 0.92]`):
+ *   `pair_bo = 'Orange'` (`#f28e2b`), `pair_gy = 'Yellow'` (`#edc948`)
+ * - Plus a count-only `"area"` grid (`sums: []`, `cells = 32` across `Z = 0..2`) to verify pure-categorical
+ *   `--area auto` count-1 `sampleGain: 'local'`!
+ */
+export function buildEqualRowsV02Archive(rowsPerHalf = 300_000): Buffer {
+  const maxZoom = 2;
+  const tileCapacity = 40_000;
+  const totalRows = rowsPerHalf * 2;
+  const rng = makeRng(20261229);
+
+  const rawRows: RawPointRow[] = new Array(totalRows);
+  const pairBo = new Uint8Array(totalRows);
+  const pairGy = new Uint8Array(totalRows);
+
+  for (let i = 0; i < rowsPerHalf; i++) {
+    const u = rng();
+    const v = rng();
+    // Left half: Blue (code 0) / Green (code 2)
+    rawRows[i] = {
+      rowId: BigInt(i + 1),
+      nx: 0.05 + 0.42 * u,
+      ny: 0.08 + 0.84 * v,
+      idx: i,
+    };
+    pairBo[i] = 0;
+    pairGy[i] = 2;
+
+    // Right half: exact mirrored coordinates -> identical spatial point density!
+    // Orange (code 1) / Yellow (code 4 in default Tableau-10? Let's use custom 2-category dictionary + palette or Tableau indices!)
+    const j = rowsPerHalf + i;
+    rawRows[j] = {
+      rowId: BigInt(j + 1),
+      nx: 0.53 + 0.42 * u,
+      ny: 0.08 + 0.84 * v,
+      idx: j,
+    };
+    pairBo[j] = 1;
+    pairGy[j] = 5;
+  }
+
+  // Default categorical palette in Deepgraph (Tableau 10):
+  // 0: #4e79a7 (Blue: 78, 121, 167)
+  // 1: #f28e2b (Orange: 242, 142, 43)
+  // 2: #e15759 (Red)
+  // 3: #76b7b2 (Teal)
+  // 4: #59a14f (Green: 89, 161, 79)
+  // 5: #edc948 (Yellow: 237, 201, 72)
+  // So for pairGy we map code 4 (#59a14f Green) on left and code 5 (#edc948 Yellow) on right!
+  for (let i = 0; i < rowsPerHalf; i++) {
+    pairGy[i] = 4;
+    pairGy[rowsPerHalf + i] = 5;
+  }
+
+  const tiles = assignRowsToRandomQuadtree(rawRows, maxZoom, tileCapacity, 777);
+  const pieces: { lane: number; tileId: number; data: Uint8Array }[] = [];
+  let placeSchema = '';
+  let rowIdSchema = '';
+  let boSchema = '';
+  let gySchema = '';
+  let areaGridSchema = '';
+
+  for (const t of tiles.values()) {
+    const n = t.indices.length;
+    const rIds = new BigUint64Array(n);
+    const boCol = new Uint8Array(n);
+    const gyCol = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const idx = t.indices[i];
+      rIds[i] = BigInt(idx + 1);
+      boCol[i] = pairBo[idx];
+      gyCol[i] = pairGy[idx];
+    }
+
+    const pIpc = encodeIpcPiece({
+      x_u16: columnFromArray(t.xU16, uint16()),
+      y_u16: columnFromArray(t.yU16, uint16()),
+    });
+    placeSchema = pIpc.schemaBase64;
+    pieces.push({ lane: 0, tileId: t.tileId, data: pIpc.zstdBody });
+
+    const rIpc = encodeIpcPiece({ row_id: columnFromArray(rIds, uint64()) });
+    rowIdSchema = rIpc.schemaBase64;
+    pieces.push({ lane: 1, tileId: t.tileId, data: rIpc.zstdBody });
+
+    const boIpc = encodeIpcPiece({ pair_bo: columnFromArray(boCol, uint8()) });
+    boSchema = boIpc.schemaBase64;
+    pieces.push({ lane: 2, tileId: t.tileId, data: boIpc.zstdBody });
+
+    const gyIpc = encodeIpcPiece({ pair_gy: columnFromArray(gyCol, uint8()) });
+    gySchema = gyIpc.schemaBase64;
+    pieces.push({ lane: 3, tileId: t.tileId, data: gyIpc.zstdBody });
+  }
+
+  // Build exact SPEC.md §7.5.3 32x32 count-only `"area"` grids across Z = 0 .. maxZoom - 1 (`sums: []`!)
+  const cells = 32;
+  const q = 5;
+  for (let az = 0; az < maxZoom; az++) {
+    const aSide = 1 << az;
+    const cellMaps = new Map<number, Uint32Array>();
+    for (const t of tiles.values()) {
+      const e = az + q - t.z;
+      const twoPowE = 2 ** e;
+      const maxIn = twoPowE - 1;
+      for (let i = 0; i < t.indices.length; i++) {
+        const u = t.xU16[i];
+        const v = t.yU16[i];
+        let gx: number;
+        let gy: number;
+        if (e >= 0) {
+          gx = t.tx * twoPowE + Math.min(maxIn, Math.floor((u * twoPowE) / 65535));
+          gy = t.ty * twoPowE + Math.min(maxIn, Math.floor((v * twoPowE) / 65535));
+        } else {
+          const div = 1 << -e;
+          gx = Math.floor(t.tx / div);
+          gy = Math.floor(t.ty / div);
+        }
+        const ax = gx >> q;
+        const ay = gy >> q;
+        if (ax < 0 || ax >= aSide || ay < 0 || ay >= aSide) continue;
+        const aKey = ay * aSide + ax;
+        let arr = cellMaps.get(aKey);
+        if (!arr) {
+          arr = new Uint32Array(cells * cells);
+          cellMaps.set(aKey, arr);
+        }
+        arr[((gy & 31) << q) | (gx & 31)] += 1;
+      }
+    }
+    for (const [aKey, counts] of cellMaps.entries()) {
+      const ax = aKey % aSide;
+      const ay = Math.floor(aKey / aSide);
+      const cellIdx: number[] = [];
+      const cellN: number[] = [];
+      for (let c = 0; c < counts.length; c++) {
+        if (counts[c] > 0) {
+          cellIdx.push(c);
+          cellN.push(counts[c]);
+        }
+      }
+      if (cellIdx.length === 0) continue;
+      const gIpc = encodeIpcPiece({
+        cell: columnFromArray(Uint16Array.from(cellIdx), uint16()),
+        n: columnFromArray(Uint32Array.from(cellN), uint32()),
+      });
+      areaGridSchema = gIpc.schemaBase64;
+      pieces.push({ lane: 4, tileId: zxyToTileId(az, ax, ay), data: gIpc.zstdBody });
+    }
+  }
+
+  const metadata = {
+    format: 'arrowtiles',
+    version: '0.2',
+    tiling: 'quadtree-2d',
+    required_features: ['lanes'],
+    total_rows: totalRows,
+    dropped_rows: 0,
+    dropped_columns: [],
+    tile_capacity: tileCapacity,
+    max_tile_rows: 262144,
+    nominal_max_zoom: maxZoom,
+    sampling: 'proportional',
+    priority: { kind: 'random', seed: 777 },
+    bounds: { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 100.0 },
+    view: { preserveAspect: true },
+    lanes: [
+      { name: 'place', kind: 'columns', schema: placeSchema },
+      { name: 'row_id', kind: 'columns', schema: rowIdSchema },
+      { name: 'pair_bo', kind: 'columns', schema: boSchema },
+      { name: 'pair_gy', kind: 'columns', schema: gySchema },
+      { name: 'area.0', kind: 'area', schema: areaGridSchema },
+    ],
+    area: {
+      cells,
+      grids: [{ lane: 4, sums: [] }],
+    },
+    stats: {
+      pair_bo: {
+        type: 'categorical',
+        categories: ['Blue', 'Orange'],
+        counts: [rowsPerHalf, rowsPerHalf],
+        null_count: 0,
+      },
+      pair_gy: {
+        type: 'categorical',
+        categories: ['c0', 'c1', 'c2', 'c3', 'Green', 'Yellow'],
+        counts: [0, 0, 0, 0, rowsPerHalf, rowsPerHalf],
+        null_count: 0,
+      },
+    },
+  };
+
+  return packPmtilesV3(maxZoom, metadata, pieces);
+}
+
+export interface ShopSalesArchiveWithTruth {
+  archive: Buffer;
+  totalRows: number;
+  revenueNonNullCount: number;
+  revenueTotalSum: number;
+  itemsTotalSum: number;
+  items1To3Count: number;
+  items1To3RevenueSum: number;
+  deptCounts: number[];
+  densePatchCenters: {
+    blue: { x: number; y: number };
+    orange: { x: number; y: number };
+    green: { x: number; y: number };
+  };
+}
+
+/**
+ * Builds an ordinary non-chat, non-astronomy `shop_sales.arrowtiles` v0.2 test archive (`180,000` rows, `Z = 0..3`):
+ * - `department` categorical (`['Electronics', 'Home', 'Garden', 'Sports', 'Grocery']`) where:
+ *   - code 0 (`Electronics` -> `#4e79a7` Blue), code 1 (`Home` -> `#f28e2b` Orange), code 4 (`Grocery` -> `#59a14f` Green)
+ *     each include a high-density flagship store cluster (`c = 1.0` full coverage on `#ffffff` and `#0d1117`!)
+ * - `revenue` nullable `Float32` (~8% `NULL`s, plus heavy `$8,000–$18,000` wholesale outliers ONLY when `items >= 20`)
+ *   WITH stored unweighted `"area"` sums (`area.0` + `area.0.revenue`, `--area auto` style!)
+ * - `items` non-nullable `Int16` (`1..30`) WITHOUT any stored `"area"` sums!
+ * - `profit` `Float32` with negative values (`min < 0`)!
+ * - `val_viridis` continuous numeric `[0..100]` WITH stored `"area"` sums (for smooth `sampleGain: false` Viridis dark-purple check!)
+ */
+export function buildShopSalesV02Archive(totalRows = 180_000): ShopSalesArchiveWithTruth {
+  const maxZoom = 3;
+  const tileCapacity = 9_000;
+  const rng = makeRng(987654321);
+
+  const rawRows: RawPointRow[] = new Array(totalRows);
+  const dept = new Uint8Array(totalRows);
+  const revenue = new Array<number | null>(totalRows);
+  const items = new Int16Array(totalRows);
+  const profit = new Float32Array(totalRows);
+  const valViridis = new Float32Array(totalRows);
+
+  const deptCounts = [0, 0, 0, 0, 0];
+  let revenueNonNullCount = 0;
+  let revenueTotalSum = 0;
+  let itemsTotalSum = 0;
+  let items1To3Count = 0;
+  let items1To3RevenueSum = 0;
+
+  // Flagship dense cluster centers in normalized [0, 1]^2 (ny is from top; dataY = 100 * (1 - ny)):
+  // Blue (code 0): nx = 0.22, ny = 0.30 -> data (22, 70)
+  // Orange (code 1): nx = 0.50, ny = 0.30 -> data (50, 70)
+  // Green (code 4): nx = 0.78, ny = 0.30 -> data (78, 70)
+  for (let i = 0; i < totalRows; i++) {
+    let nx: number;
+    let ny: number;
+    let dCode: number;
+
+    if (i < 18_000) {
+      // Dense Blue flagship cluster (18k points in tight sigma ~ 0.012 radius!)
+      const r = 0.014 * Math.sqrt(rng());
+      const th = 2 * Math.PI * rng();
+      nx = 0.22 + r * Math.cos(th);
+      ny = 0.30 + r * Math.sin(th);
+      dCode = 0;
+    } else if (i < 36_000) {
+      // Dense Orange flagship cluster
+      const r = 0.014 * Math.sqrt(rng());
+      const th = 2 * Math.PI * rng();
+      nx = 0.50 + r * Math.cos(th);
+      ny = 0.30 + r * Math.sin(th);
+      dCode = 1;
+    } else if (i < 54_000) {
+      // Dense Green flagship cluster
+      const r = 0.014 * Math.sqrt(rng());
+      const th = 2 * Math.PI * rng();
+      nx = 0.78 + r * Math.cos(th);
+      ny = 0.30 + r * Math.sin(th);
+      dCode = 4;
+    } else {
+      // Regional retail distribution across [0.06, 0.94]^2 (with bottom strip ny in [0.55, 0.90] smoothly varying val_viridis left->right!)
+      nx = 0.06 + 0.88 * rng();
+      ny = 0.52 + 0.40 * rng();
+      dCode = Math.floor(rng() * 5);
+    }
+
+    nx = Math.max(0.01, Math.min(0.99, nx));
+    ny = Math.max(0.01, Math.min(0.99, ny));
+    rawRows[i] = { rowId: BigInt(i + 1), nx, ny, idx: i };
+    dept[i] = dCode;
+    deptCounts[dCode]++;
+
+    // Smooth left-to-right gradient [0..100] (left side nx ~ 0.06 has val_viridis ~ 0 = dark Viridis purple!)
+    valViridis[i] = Math.fround(Math.max(0, Math.min(100, ((nx - 0.06) / 0.88) * 100)));
+
+    // 65% small baskets (items 1..3), 30% medium baskets (items 4..12), 5% wholesale bulk orders (items 20..30)
+    const uBasket = rng();
+    let it: number;
+    if (uBasket < 0.65) {
+      it = 1 + Math.floor(rng() * 3); // 1, 2, or 3
+    } else if (uBasket < 0.95) {
+      it = 4 + Math.floor(rng() * 9); // 4..12
+    } else {
+      it = 20 + Math.floor(rng() * 11); // 20..30
+    }
+    items[i] = it;
+    itemsTotalSum += it;
+    if (it >= 1 && it <= 3) items1To3Count++;
+
+    // ~8% NULL revenue; wholesale bulk orders (it >= 20) have huge $8k-$18k revenue outliers!
+    if (rng() < 0.08) {
+      revenue[i] = null;
+      profit[i] = -15.0;
+    } else {
+      const unitPrice = it >= 20 ? 400 + 200 * rng() : 12 + 25 * rng();
+      const rev = Math.fround(it * unitPrice);
+      revenue[i] = rev;
+      revenueNonNullCount++;
+      revenueTotalSum += rev;
+      if (it >= 1 && it <= 3) {
+        items1To3RevenueSum += rev;
+      }
+      profit[i] = Math.fround(rev * 0.22 - 45.0);
+    }
+  }
+
+  const tiles = assignRowsToRandomQuadtree(rawRows, maxZoom, tileCapacity, 424242);
+  const pieces: { lane: number; tileId: number; data: Uint8Array }[] = [];
+  let placeSchema = '';
+  let rowIdSchema = '';
+  let deptSchema = '';
+  let revSchema = '';
+  let itemsSchema = '';
+  let profitSchema = '';
+  let virSchema = '';
+  let areaGridSchema = '';
+  let areaRevSumSchema = '';
+  let areaVirSumSchema = '';
+
+  for (const t of tiles.values()) {
+    const n = t.indices.length;
+    const rIds = new BigUint64Array(n);
+    const dArr = new Uint8Array(n);
+    const revArr = new Array<number | null>(n);
+    const itArr = new Int16Array(n);
+    const prArr = new Float32Array(n);
+    const virArr = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const idx = t.indices[i];
+      rIds[i] = BigInt(idx + 1);
+      dArr[i] = dept[idx];
+      revArr[i] = revenue[idx];
+      itArr[i] = items[idx];
+      prArr[i] = profit[idx];
+      virArr[i] = valViridis[idx];
+    }
+
+    const pIpc = encodeIpcPiece({
+      x_u16: columnFromArray(t.xU16, uint16()),
+      y_u16: columnFromArray(t.yU16, uint16()),
+    });
+    placeSchema = pIpc.schemaBase64;
+    pieces.push({ lane: 0, tileId: t.tileId, data: pIpc.zstdBody });
+
+    const rIpc = encodeIpcPiece({ row_id: columnFromArray(rIds, uint64()) });
+    rowIdSchema = rIpc.schemaBase64;
+    pieces.push({ lane: 1, tileId: t.tileId, data: rIpc.zstdBody });
+
+    const dIpc = encodeIpcPiece({ department: columnFromArray(dArr, uint8()) });
+    deptSchema = dIpc.schemaBase64;
+    pieces.push({ lane: 2, tileId: t.tileId, data: dIpc.zstdBody });
+
+    const revIpc = encodeIpcPiece({ revenue: columnFromArray(revArr, float32()) }, false);
+    revSchema = revIpc.schemaBase64;
+    pieces.push({ lane: 3, tileId: t.tileId, data: revIpc.zstdBody });
+
+    const itIpc = encodeIpcPiece({ items: columnFromArray(itArr, int16()) });
+    itemsSchema = itIpc.schemaBase64;
+    pieces.push({ lane: 4, tileId: t.tileId, data: itIpc.zstdBody });
+
+    const prIpc = encodeIpcPiece({ profit: columnFromArray(prArr, float32()) });
+    profitSchema = prIpc.schemaBase64;
+    pieces.push({ lane: 5, tileId: t.tileId, data: prIpc.zstdBody });
+
+    const virIpc = encodeIpcPiece({ val_viridis: columnFromArray(virArr, float32()) });
+    virSchema = virIpc.schemaBase64;
+    pieces.push({ lane: 6, tileId: t.tileId, data: virIpc.zstdBody });
+  }
+
+  // Build 32x32 `"area"` grids across Z = 0 .. maxZoom - 1 with stored sums ONLY for `revenue` (with nullable n!)
+  // and `val_viridis` — NO stored sums for `items`!
+  const cells = 32;
+  const q = 5;
+  for (let az = 0; az < maxZoom; az++) {
+    const aSide = 1 << az;
+    const cellMap = new Map<
+      number,
+      { n: Uint32Array; revN: Uint32Array; revSum: Float64Array; virSum: Float64Array }
+    >();
+    for (const t of tiles.values()) {
+      const e = az + q - t.z;
+      const twoPowE = 2 ** e;
+      const maxIn = twoPowE - 1;
+      for (let i = 0; i < t.indices.length; i++) {
+        const idx = t.indices[i];
+        const u = t.xU16[i];
+        const v = t.yU16[i];
+        const gx = t.tx * twoPowE + Math.min(maxIn, Math.floor((u * twoPowE) / 65535));
+        const gy = t.ty * twoPowE + Math.min(maxIn, Math.floor((v * twoPowE) / 65535));
+        const ax = gx >> q;
+        const ay = gy >> q;
+        if (ax < 0 || ax >= aSide || ay < 0 || ay >= aSide) continue;
+        const aKey = ay * aSide + ax;
+        let entry = cellMap.get(aKey);
+        if (!entry) {
+          entry = {
+            n: new Uint32Array(1024),
+            revN: new Uint32Array(1024),
+            revSum: new Float64Array(1024),
+            virSum: new Float64Array(1024),
+          };
+          cellMap.set(aKey, entry);
+        }
+        const c = ((gy & 31) << q) | (gx & 31);
+        entry.n[c] += 1;
+        const rv = revenue[idx];
+        if (rv !== null) {
+          entry.revN[c] += 1;
+          entry.revSum[c] += rv;
+        }
+        entry.virSum[c] += valViridis[idx];
+      }
+    }
+
+    for (const [aKey, entry] of cellMap.entries()) {
+      const ax = aKey % aSide;
+      const ay = Math.floor(aKey / aSide);
+      const cIdx: number[] = [];
+      const cN: number[] = [];
+      const rSum: number[] = [];
+      const rN: number[] = [];
+      const vSum: number[] = [];
+      for (let c = 0; c < 1024; c++) {
+        if (entry.n[c] > 0) {
+          cIdx.push(c);
+          cN.push(entry.n[c]);
+          rSum.push(entry.revSum[c]);
+          rN.push(entry.revN[c]);
+          vSum.push(entry.virSum[c]);
+        }
+      }
+      if (cIdx.length === 0) continue;
+      const tid = zxyToTileId(az, ax, ay);
+      const gIpc = encodeIpcPiece({
+        cell: columnFromArray(Uint16Array.from(cIdx), uint16()),
+        n: columnFromArray(Uint32Array.from(cN), uint32()),
+      });
+      areaGridSchema = gIpc.schemaBase64;
+      pieces.push({ lane: 7, tileId: tid, data: gIpc.zstdBody });
+
+      // Nullable `revenue` sum includes `sum` + `n` (`SPEC.md §7.5.5`: `sum` first, then `n`)!
+      const rsIpc = encodeIpcPiece({
+        sum: columnFromArray(Float64Array.from(rSum), float64()),
+        n: columnFromArray(Uint32Array.from(rN), uint32()),
+      });
+      areaRevSumSchema = rsIpc.schemaBase64;
+      pieces.push({ lane: 8, tileId: tid, data: rsIpc.zstdBody });
+
+      const vsIpc = encodeIpcPiece({
+        sum: columnFromArray(Float64Array.from(vSum), float64()),
+      });
+      areaVirSumSchema = vsIpc.schemaBase64;
+      pieces.push({ lane: 9, tileId: tid, data: vsIpc.zstdBody });
+    }
+  }
+
+  let revMin = Infinity;
+  let revMax = -Infinity;
+  let prMin = Infinity;
+  let prMax = -Infinity;
+  for (let i = 0; i < totalRows; i++) {
+    const rv = revenue[i];
+    if (rv !== null) {
+      if (rv < revMin) revMin = rv;
+      if (rv > revMax) revMax = rv;
+    }
+    if (profit[i] < prMin) prMin = profit[i];
+    if (profit[i] > prMax) prMax = profit[i];
+  }
+
+  const metadata = {
+    format: 'arrowtiles',
+    version: '0.2',
+    tiling: 'quadtree-2d',
+    required_features: ['lanes'],
+    total_rows: totalRows,
+    dropped_rows: 0,
+    dropped_columns: [],
+    tile_capacity: tileCapacity,
+    max_tile_rows: 262144,
+    nominal_max_zoom: maxZoom,
+    sampling: 'proportional',
+    priority: { kind: 'random', seed: 424242 },
+    bounds: { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 100.0 },
+    view: { preserveAspect: true },
+    lanes: [
+      { name: 'place', kind: 'columns', schema: placeSchema },
+      { name: 'row_id', kind: 'columns', schema: rowIdSchema },
+      { name: 'department', kind: 'columns', schema: deptSchema },
+      { name: 'revenue', kind: 'columns', schema: revSchema },
+      { name: 'items', kind: 'columns', schema: itemsSchema },
+      { name: 'profit', kind: 'columns', schema: profitSchema },
+      { name: 'val_viridis', kind: 'columns', schema: virSchema },
+      { name: 'area.0', kind: 'area', schema: areaGridSchema },
+      { name: 'area.0.revenue', kind: 'area', schema: areaRevSumSchema },
+      { name: 'area.0.val_viridis', kind: 'area', schema: areaVirSumSchema },
+    ],
+    area: {
+      cells,
+      grids: [
+        {
+          lane: 7,
+          sums: [
+            { name: 'revenue', column: 'revenue', lane: 8 },
+            { name: 'val_viridis', column: 'val_viridis', lane: 9 },
+          ],
+        },
+      ],
+    },
+    stats: {
+      department: {
+        type: 'categorical',
+        categories: ['Electronics', 'Home', 'Garden', 'Sports', 'Grocery'],
+        counts: deptCounts,
+        null_count: 0,
+      },
+      revenue: {
+        type: 'numeric',
+        min: revMin,
+        max: revMax,
+        null_count: totalRows - revenueNonNullCount,
+      },
+      items: {
+        type: 'numeric',
+        min: 1,
+        max: 30,
+        null_count: 0,
+      },
+      profit: {
+        type: 'numeric',
+        min: prMin,
+        max: prMax,
+        null_count: 0,
+      },
+      val_viridis: {
+        type: 'numeric',
+        min: 0.0,
+        max: 100.0,
+        null_count: 0,
+      },
+    },
+  };
+
+  return {
+    archive: packPmtilesV3(maxZoom, metadata, pieces),
+    totalRows,
+    revenueNonNullCount,
+    revenueTotalSum,
+    itemsTotalSum,
+    items1To3Count,
+    items1To3RevenueSum,
+    deptCounts,
+    densePatchCenters: {
+      blue: { x: 22.0, y: 70.0 },
+      orange: { x: 50.0, y: 70.0 },
+      green: { x: 78.0, y: 70.0 },
+    },
+  };
+}

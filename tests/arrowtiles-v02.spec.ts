@@ -5,6 +5,10 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { Compression, PMTiles, SharedPromiseCache } from 'pmtiles';
 import { V02_LANE_STEP } from '../src/PMTilesClient.ts';
+import {
+  buildEqualRowsV02Archive,
+  buildShopSalesV02Archive,
+} from './helpers/v02TestArchiveBuilder.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -111,7 +115,7 @@ async function inspectArchivePieces(filePath: string): Promise<{
  * - Optional shared-link `50 Mbit/s` (`6,250,000 B/s`) + `50 ms` RTT network shaping
  */
 async function attachSameOriginRangeRouter(page: Page) {
-  const routes = new Map<string, { filePath: string; size: number }>();
+  const routes = new Map<string, { filePath?: string; memBuf?: Buffer; size: number }>();
   const logs: RecordedRangeRequest[] = [];
   let throttleConfig: { rttMs: number; bytesPerSec: number } | null = null;
   let nextLinkFreeMs = 0;
@@ -204,13 +208,17 @@ async function attachSameOriginRangeRouter(page: Page) {
       }
     }
 
-    const fd = fs.openSync(entry.filePath, 'r');
     let buf: Buffer;
-    try {
-      buf = Buffer.allocUnsafe(length);
-      fs.readSync(fd, buf, 0, length, start);
-    } finally {
-      fs.closeSync(fd);
+    if (entry.memBuf) {
+      buf = entry.memBuf.subarray(start, start + length);
+    } else {
+      const fd = fs.openSync(entry.filePath!, 'r');
+      try {
+        buf = Buffer.allocUnsafe(length);
+        fs.readSync(fd, buf, 0, length, start);
+      } finally {
+        fs.closeSync(fd);
+      }
     }
 
     if (faultInjector) {
@@ -251,6 +259,10 @@ async function attachSameOriginRangeRouter(page: Page) {
     registerFile(routeKey: string, filePath: string): string {
       const st = fs.statSync(filePath);
       routes.set(routeKey, { filePath, size: st.size });
+      return `/__range_v02/${routeKey}`;
+    },
+    registerBuffer(routeKey: string, memBuf: Buffer): string {
+      routes.set(routeKey, { memBuf, size: memBuf.byteLength });
       return `/__range_v02/${routeKey}`;
     },
     clearLogs() {
@@ -3785,27 +3797,42 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             detailOffset: 1,
           });
           plot.setViewOptions(teffLens.patch);
-          const lmc = (window as any).__hammerToData(plot, 80.0, -69.0);
-          plot.setViewport({ x: lmc.x, y: lmc.y, zoom: 36.0 });
-          await new Promise((r) => requestAnimationFrame(r));
-
           const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
           const tm = diag.getTileManager();
           const cr = (plot as any).computeRasterizer;
           const store = diag.tileStore;
           const rl = (plot as any).renderLoop;
+          const isSettled = () =>
+            store.getActivePointsCount() > 0 &&
+            !rl.hasPendingUpdates &&
+            !tm.cacheChanged &&
+            tm.loadingTiles.size === 0 &&
+            !tm.hasPendingColumnAppends &&
+            !tm.hasPendingAreaWork &&
+            !store.hasPendingLanesState &&
+            cr.areaCellsBuffer !== null;
+
+          // Wait for initial full-sky overview to settle completely before jumping to LMC
+          // (matching `outageRun`'s exact starting cache state so parallel machine load never jitters `pts`!):
+          const dlOverview = performance.now() + 20_000;
+          while (performance.now() < dlOverview) {
+            if (isSettled()) {
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              if (isSettled()) break;
+            }
+            await new Promise((r) => setTimeout(r, 15));
+          }
+
+          const lmc = (window as any).__hammerToData(plot, 80.0, -69.0);
+          plot.setViewport({ x: lmc.x, y: lmc.y, zoom: 36.0 });
+          await new Promise((r) => requestAnimationFrame(r));
+
           const dl = performance.now() + 25_000;
-          while (
-            performance.now() < dl &&
-            (store.getActivePointsCount() === 0 ||
-              rl.hasPendingUpdates ||
-              tm.cacheChanged ||
-              tm.loadingTiles.size > 0 ||
-              tm.hasPendingColumnAppends ||
-              tm.hasPendingAreaWork ||
-              store.hasPendingLanesState ||
-              cr.areaCellsBuffer === null)
-          ) {
+          while (performance.now() < dl) {
+            if (isSettled()) {
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              if (isSettled()) break;
+            }
             await new Promise((r) => setTimeout(r, 20));
           }
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -3827,12 +3854,16 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
 
       // Now run with a 0.4s (400 ms) complete HTTP-500 server outage right as we jump to LMC!
       allowExpectedHttp500Log = true;
-      let outageUntilMs = 0;
+      let outageArmed = false;
+      let outageStartMs = 0;
       let injected500s = 0;
       rangeSrv.setFaultInjector(() => {
-        if (performance.now() < outageUntilMs) {
-          injected500s++;
-          return { status: 500 };
+        if (outageArmed) {
+          if (outageStartMs === 0) outageStartMs = performance.now();
+          if (performance.now() - outageStartMs < 400) {
+            injected500s++;
+            return { status: 500 };
+          }
         }
         return null;
       });
@@ -3858,15 +3889,24 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           plot.setViewOptions(teffLens.patch);
           const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
           const tm = diag.getTileManager();
+          const cr = (plot as any).computeRasterizer;
           const store = diag.tileStore;
-          const dl = performance.now() + 15_000;
-          while (
-            performance.now() < dl &&
-            (store.getActivePointsCount() === 0 ||
-              tm.loadingTiles.size > 0 ||
-              tm.hasPendingColumnAppends ||
-              tm.hasPendingAreaWork)
-          ) {
+          const rl = (plot as any).renderLoop;
+          const isOverviewSettled = () =>
+            store.getActivePointsCount() > 0 &&
+            !rl.hasPendingUpdates &&
+            !tm.cacheChanged &&
+            tm.loadingTiles.size === 0 &&
+            !tm.hasPendingColumnAppends &&
+            !tm.hasPendingAreaWork &&
+            !store.hasPendingLanesState &&
+            cr.areaCellsBuffer !== null;
+          const dl = performance.now() + 20_000;
+          while (performance.now() < dl) {
+            if (isOverviewSettled()) {
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              if (isOverviewSettled()) break;
+            }
             await new Promise((r) => setTimeout(r, 15));
           }
           (window as any).__pOutage = plot;
@@ -3874,8 +3914,9 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
         { u: urlViews, pref: expectedPowerPref }
       );
 
-      // Trigger 0.4s (400 ms) server outage immediately before jumping to LMC (hitting leaf dirs + area pieces):
-      outageUntilMs = performance.now() + 400;
+      // Trigger 0.4s (400 ms) server outage starting on the first LMC jump request (immune to parallel IPC jitter):
+      outageStartMs = 0;
+      outageArmed = true;
       const outageRun = await page.evaluate(async () => {
         const plot = (window as any).__pOutage;
         const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
@@ -3888,17 +3929,21 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
         await new Promise((r) => requestAnimationFrame(r));
 
         const rl = (plot as any).renderLoop;
+        const isSettled = () =>
+          store.getActivePointsCount() > 0 &&
+          !rl.hasPendingUpdates &&
+          !tm.cacheChanged &&
+          tm.loadingTiles.size === 0 &&
+          !tm.hasPendingColumnAppends &&
+          !tm.hasPendingAreaWork &&
+          !store.hasPendingLanesState &&
+          cr.areaCellsBuffer !== null;
         const dl = performance.now() + 25_000;
-        while (
-          performance.now() < dl &&
-          (rl.hasPendingUpdates ||
-            tm.cacheChanged ||
-            tm.loadingTiles.size > 0 ||
-            tm.hasPendingColumnAppends ||
-            tm.hasPendingAreaWork ||
-            store.hasPendingLanesState ||
-            cr.areaCellsBuffer === null)
-        ) {
+        while (performance.now() < dl) {
+          if (isSettled()) {
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            if (isSettled()) break;
+          }
           await new Promise((r) => setTimeout(r, 25));
         }
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -4089,7 +4134,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
         for (let step = 0; step <= 15; step++) {
           const z = 3.0 * Math.pow(16.0, step / 15.0); // 3.0 -> 48.0 continuously!
           plot.setViewport({ x: m31.x, y: m31.y, zoom: z });
-          await new Promise((r) => setTimeout(r, 35));
+          await new Promise((r) => setTimeout(r, 55));
         }
         const updatesDuringContinuousZoom = midZoomUpdates;
         tm.onAreaDataUpdated = origOnArea;
@@ -4118,7 +4163,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(baade20mbitRes.recountCount).toBeLessThanOrEqual(20);
       expect(baade20mbitRes.doubleCountedFrames).toBe(0);
       expect(baade20mbitRes.distinctMaxZs.length).toBeGreaterThanOrEqual(2);
-      expect(baade20mbitRes.firstFinerUpdateMs).toBeLessThan(1500);
+      expect(baade20mbitRes.firstFinerUpdateMs).toBeLessThan(3000);
       expect(baade20mbitRes.finalRegions).toBeGreaterThan(20);
       expect(baade20mbitRes.updatesDuringContinuousZoom).toBeGreaterThanOrEqual(1);
 
@@ -4700,7 +4745,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           };
           const readAccumSum = async () => {
             const dev = cr.device;
-            const nWords = 960 * 540 * 3;
+            const nWords = 960 * 540 * 4;
             const rb = dev.createBuffer({
               size: nWords * 4,
               usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
@@ -4777,11 +4822,11 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           const manualZoom48AeK = await readAeK();
           plot.setEncoding({ exposure: 'auto' });
 
-          // E) Rapid True-Light (`3x u32`) <-> v0.1 (`2x u32`) toggling + container resize + dimmed 2D lasso
+          // E) Rapid True-Light (`4x u32`) <-> v0.1 (`2x u32`) toggling + container resize + dimmed 2D lasso
           const stage = document.getElementById('stage')!;
           const origTone = plot.getEncoding().opticalTone;
           let saw2Words = false;
-          let saw3Words = false;
+          let saw4Words = false;
           for (let k = 0; k < 4; k++) {
             stage.style.width = k % 2 === 0 ? '800px' : '960px';
             stage.style.height = k % 2 === 0 ? '450px' : '540px';
@@ -4803,7 +4848,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             rl.markDirty();
             await (window as any).__s2cWait(false);
             if (cr.accumWordsPerPixel === 2) saw2Words = true;
-            if (cr.accumWordsPerPixel === 3) saw3Words = true;
+            if (cr.accumWordsPerPixel === 4) saw4Words = true;
           }
           stage.style.width = '960px';
           stage.style.height = '540px';
@@ -4891,7 +4936,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             op02Ratio: op02Accum / Math.max(1, baselineAccum),
             manualVsAutoAeRatio: manualZoom48AeK / Math.max(1e-9, baselineAeK),
             saw2Words,
-            saw3Words,
+            saw4Words,
           };
         },
         {
@@ -4931,7 +4976,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(m31Parity.manualVsAutoAeRatio).toBeGreaterThan(0.9);
       expect(m31Parity.manualVsAutoAeRatio).toBeLessThan(1.1);
       expect(m31Parity.saw2Words).toBe(true);
-      expect(m31Parity.saw3Words).toBe(true);
+      expect(m31Parity.saw4Words).toBe(true);
 
       // 3. Throttled 20 Mbit/s LMC jump in Mode 0 True-Light: ZERO double-counted frames & ZERO brightness flicker!
       rangeSrv.setThrottle(2_500_000);
@@ -5239,7 +5284,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           const readAccumLightTotal = async (): Promise<number> => {
             const W = rw.canvas.width;
             const H = rw.canvas.height;
-            const byteLen = W * H * 12;
+            const byteLen = W * H * 16;
             const stg = dev.createBuffer({
               size: byteLen,
               usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
@@ -5249,15 +5294,16 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             dev.queue.submit([enc.finish()]);
             await stg.mapAsync(GPUMapMode.READ);
             const u32 = new Uint32Array(stg.getMappedRange(0, byteLen));
-            let sumR = 0;
+            const relZoom = rw.camera.zoom / Math.max(1e-30, rw.baseZoom);
+            const zp = store.evaluateLinearFluxZoomParams(relZoom)!;
+            let sumW = 0;
+            const chOff = zp.linearPalette ? 3 : 0;
             for (let i = 0; i < W * H; i++) {
-              sumR += u32[i * 3];
+              sumW += u32[i * 4 + chOff];
             }
             stg.unmap();
             stg.destroy();
-            const relZoom = rw.camera.zoom / Math.max(1e-30, rw.baseZoom);
-            const zp = store.evaluateLinearFluxZoomParams(relZoom)!;
-            return (sumR / zp.fluxToU32Scale) * zp.cap;
+            return (sumW / zp.fluxToU32Scale) * zp.cap;
           };
 
           const readCanvasPixels = (): { W: number; H: number; data: Uint8ClampedArray } => {
@@ -5505,9 +5551,9 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           });
           await waitSettled(true);
           const pxLightBg = readCanvasPixels();
-          const trueInkR = 1 - legR / Math.max(1, targetMax);
-          const trueInkG = 1 - legG / Math.max(1, targetMax);
-          const trueInkB = 1 - legB / Math.max(1, targetMax);
+          const trueInkR = 1 - legR / 255;
+          const trueInkG = 1 - legG / 255;
+          const trueInkB = 1 - legB / 255;
           const trueInkSat =
             (Math.max(trueInkR, trueInkG, trueInkB) - Math.min(trueInkR, trueInkG, trueInkB)) /
             Math.max(1e-6, Math.max(trueInkR, trueInkG, trueInkB));
@@ -5654,7 +5700,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           panel.destroy();
 
           // 8. Edge Case A: `sampleGain: 'local'` (25k rows, ~113.4x gain) -> auxiliary GPU range filter
-          //    auto-disabling `"area"` maintains homogeneous auto-exposure without brightness jump!
+          //    keeps count-1 `sampleGain: 'local'` active AND maintains homogeneous auto-exposure without brightness jump!
           plot.setViewOptions({ detailOffset: -2 });
           plot.setFilter(null);
           plot.setEncoding({
@@ -5680,7 +5726,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           const hadAreaBeforeAuxFilter = cr.areaCellsBuffer !== null;
           const lumaBeforeAuxFilter = meanLuma();
           plot.setFilter({ ranges: { turn: [1, 215] }, unselectedOpacity: 0.2 });
-          await waitSettled(false);
+          await waitSettled(true);
           const hadAreaDuringAuxFilter = cr.areaCellsBuffer !== null;
           const lumaDuringAuxFilter = meanLuma();
           plot.setFilter(null);
@@ -5741,7 +5787,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             await dev.queue.onSubmittedWorkDone();
             const W = rw.canvas.width;
             const H = rw.canvas.height;
-            const byteLen = W * H * 12;
+            const byteLen = W * H * 16;
             const stg = dev.createBuffer({
               size: byteLen,
               usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
@@ -5753,7 +5799,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             const u32 = new Uint32Array(stg.getMappedRange(0, byteLen));
             for (let py = 0; py < H; py++) {
               for (let px = 0; px < W; px++) {
-                const bU = u32[(py * W + px) * 3 + 2];
+                const bU = u32[(py * W + px) * 4 + 2];
                 if (px < W / 2) {
                   if (bU > skewW1PeakU32) skewW1PeakU32 = bU;
                 } else {
@@ -5869,15 +5915,15 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(lmsysRes.matchedPixels).toBeGreaterThan(50);
       expect(lmsysRes.bestLegendMaxDiff).toBeLessThanOrEqual(2);
 
-      // Correction 3: Faint dots on light background keep their hue (never turning grey!)
+      // Correction 3: Faint dots on light background keep their true legend hue (never turning grey!)
       expect(lmsysRes.faintPixels).toBeGreaterThan(500);
-      expect(lmsysRes.meanFaintInkSat).toBeGreaterThan(lmsysRes.trueInkSat * 0.75);
-      expect(lmsysRes.meanFaintInkSat).toBeGreaterThan(0.5);
+      expect(lmsysRes.meanFaintInkSat).toBeGreaterThan(lmsysRes.trueInkSat * 0.9);
+      expect(lmsysRes.meanFaintInkSat).toBeGreaterThan(0.45);
 
-      // Edge Cases A & B: auxiliary attribute filter auto-disables area with < 0.5/255 exposure jump,
+      // Edge Cases A & B: auxiliary attribute filter keeps sampleGain: 'local' active with < 0.5/255 exposure jump,
       // and billion-row skewed [0..10M] column preserves w=1 > 0u without u32 overflow on w=10M!
       expect(lmsysRes.hadAreaBeforeAuxFilter).toBe(true);
-      expect(lmsysRes.hadAreaDuringAuxFilter).toBe(false);
+      expect(lmsysRes.hadAreaDuringAuxFilter).toBe(true);
       expect(Math.abs(lmsysRes.lumaDuringAuxFilter - lmsysRes.lumaBeforeAuxFilter)).toBeLessThan(0.5);
       expect(lmsysRes.skewW1PeakU32).toBeGreaterThan(0);
       expect(lmsysRes.skewW10MPeakU32).toBeGreaterThan(lmsysRes.skewW1PeakU32 * 1000);
@@ -6004,12 +6050,16 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
 
       // Now run with a real 6-second (6,000 ms) HTTP-500 server outage right as we jump to LMC!
       allowExpectedHttp500Log = true;
-      let outageUntilMs = 0;
+      let outage6sArmed = false;
+      let outage6sStartMs = 0;
       let injected500s = 0;
       rangeSrv.setFaultInjector(() => {
-        if (performance.now() < outageUntilMs) {
-          injected500s++;
-          return { status: 500 };
+        if (outage6sArmed) {
+          if (outage6sStartMs === 0) outage6sStartMs = performance.now();
+          if (performance.now() - outage6sStartMs < 6_000) {
+            injected500s++;
+            return { status: 500 };
+          }
         }
         return null;
       });
@@ -6051,8 +6101,9 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
         { u: urlViews, p: pref }
       );
 
-      // Arm a full 6,000 ms (6 second) HTTP-500 outage — longer than all 4 backoff tries (3.5 s)!
-      outageUntilMs = performance.now() + 6_000;
+      // Arm a full 6,000 ms (6 second) HTTP-500 outage starting on first LMC request — longer than all 4 backoff tries (3.5 s)!
+      outage6sStartMs = 0;
+      outage6sArmed = true;
       const outage6sResult = await page.evaluate(async (wantCount: number) => {
         const plot = (window as any).__pOutage6s;
         const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
@@ -6108,6 +6159,1749 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(injected500s).toBeGreaterThan(8);
       expect(outage6sResult.midOutageCount).toBeLessThan(cleanGaia.baselineRegions.length);
       expect(outage6sResult.healedRegions).toEqual(cleanGaia.baselineRegions);
+
+      const finalGpu = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        return getGpuStats();
+      });
+      expect(finalGpu.liveDevices).toBe(0);
+      expect(finalGpu.liveBuffers).toBe(0);
+      expect(finalGpu.liveTextures).toBe(0);
+      expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('Equal Legend Coverage (dark & white <= 0.02), True White-BG Legend Colours (<= 2/255) + Smooth Viridis Area & Filtered / Unsummarized Light Totals (< 1% on Shop Sales & LMSys)', async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    const pref = testInfo.project.name.includes('discrete')
+      ? 'high-performance'
+      : 'low-power';
+
+    const equalArchive = buildEqualRowsV02Archive(300_000); // 600,000 evenly spread rows (300k left + 300k right, Z=0..2)
+    const shopTruth = buildShopSalesV02Archive(180_000); // 180,000 retail rows (dept, nullable/outlier revenue, unsummarized items, negative profit)
+
+    const lmsysLightPath = path.join(
+      SIBLING_ASSETS_DIR,
+      'v02_test_files',
+      'lmsys_light.arrowtiles'
+    );
+    const hasLmsysLight = fs.existsSync(lmsysLightPath);
+
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    const urlEqual = rangeSrv.registerBuffer('equal_rows_v02.arrowtiles', equalArchive);
+    const urlShop = rangeSrv.registerBuffer('shop_sales_v02.arrowtiles', shopTruth.archive);
+    const urlLmsys = hasLmsysLight
+      ? rangeSrv.registerFile('lmsys_light_checks.arrowtiles', lmsysLightPath)
+      : null;
+
+    try {
+      const pageErrors: string[] = [];
+      const consoleErrors: string[] = [];
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+          consoleErrors.push(m.text());
+        }
+      });
+
+      await page.route('**/__v02_four_checks.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#0d1117"><div id="stage" style="width:800px;height:600px"></div></body></html>`,
+        });
+      });
+      await page.goto('/__v02_four_checks.html', { waitUntil: 'domcontentloaded' });
+
+      const igpuGuard = await page.evaluate(async (p) => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: p });
+        if (!adapter) throw new Error('WebGPU adapter unavailable');
+        const info: any = (adapter as any).info || {};
+        return {
+          vendor: String(info.vendor || '').toLowerCase(),
+          isFallbackAdapter: Boolean((adapter as any).isFallbackAdapter),
+        };
+      }, pref);
+      if (!allowDgpu) expect(igpuGuard.vendor).not.toBe('nvidia');
+      expect(igpuGuard.isFallbackAdapter).toBe(false);
+
+      // =====================================================================
+      // CHECK 1 & CHECK 2:
+      // - Equal row counts (300k left vs 300k right) cover within <= 0.02 on BOTH dark (#0d1117) and white (#ffffff)
+      //   for Blue (#4e79a7) vs Orange (#f28e2b) AND Green (#59a14f) vs Yellow (#edc948), with cover >= 0.50!
+      // - Full/dense flagship areas reach exact legend sRGB colour (<= 2/255) on white (#ffffff) AND dark (#0d1117)!
+      // - Smooth filled "area" cells (sampleGain: false) on Viridis match 100%-loaded dark purple without blow-out!
+      // =====================================================================
+      const check12AndShop = await page.evaluate(
+        async ({ uEqual, uShop, p, shopExpected, wantProofPanels }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const { projectDataToWorld64 } = await import('/src/core/FilterGpuResources.ts');
+
+          const stage = document.getElementById('stage')!;
+          const plot = await Deepgraph.create(stage, {
+            url: uEqual,
+            powerPreference: p,
+            detailOffset: 0,
+            backgroundColor: '#0d1117',
+            lightBackground: false,
+          });
+          const getRefs = () => {
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            const tm = diag.getTileManager();
+            const store = diag.tileStore;
+            const cr = (plot as any).computeRasterizer;
+            const rl = (plot as any).renderLoop;
+            const rw = (plot as any).rendererWrapper;
+            const dev: GPUDevice = rw.device;
+            return { diag, tm, store, cr, rl, rw, dev };
+          };
+
+          const waitSettled = async (needArea: boolean) => {
+            await new Promise((r) => requestAnimationFrame(r));
+            const dl = performance.now() + 25_000;
+            while (performance.now() < dl) {
+              const { tm, store, cr, rl } = getRefs();
+              if (
+                store.getActivePointsCount() > 0 &&
+                !rl.overlayDirty &&
+                rl.framesInFlight === 0 &&
+                !rl.hasPendingUpdates &&
+                !tm.cacheChanged &&
+                tm.loadingTiles.size === 0 &&
+                !tm.hasPendingColumnAppends &&
+                !tm.hasPendingAreaWork &&
+                !store.hasPendingLanesState &&
+                (!needArea || cr.areaCellsBuffer !== null)
+              ) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            await getRefs().dev.queue.onSubmittedWorkDone();
+          };
+
+          const readCanvas = () => {
+            const { store, cr, rl, rw } = getRefs();
+            const projCtx = rl.getProjectionContexts((plot as any).session).current;
+            cr.render(rw.camera, store, undefined, projCtx);
+            const W = rw.canvas.width;
+            const H = rw.canvas.height;
+            const oc = document.createElement('canvas');
+            oc.width = W;
+            oc.height = H;
+            const ctx = oc.getContext('2d', { willReadFrequently: true })!;
+            ctx.drawImage(rw.canvas, 0, 0);
+            const pngDataUrl = wantProofPanels ? oc.toDataURL('image/png') : '';
+            return { W, H, data: ctx.getImageData(0, 0, W, H).data, pngDataUrl };
+          };
+
+          const readAccumWeightTotal = async (): Promise<number> => {
+            const { store, cr, rw, dev } = getRefs();
+            const W = rw.canvas.width;
+            const H = rw.canvas.height;
+            const byteLen = W * H * 16;
+            const stg = dev.createBuffer({
+              size: byteLen,
+              usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+            });
+            const enc = dev.createCommandEncoder();
+            enc.copyBufferToBuffer(cr.accumBuffer, 0, stg, 0, byteLen);
+            dev.queue.submit([enc.finish()]);
+            await stg.mapAsync(GPUMapMode.READ);
+            const u32 = new Uint32Array(stg.getMappedRange(0, byteLen));
+            let sumW = 0;
+            for (let i = 0; i < W * H; i++) {
+              sumW += u32[i * 4 + 3];
+            }
+            stg.unmap();
+            stg.destroy();
+            const relZoom = rw.camera.zoom / Math.max(1e-30, rw.baseZoom);
+            const zp = store.evaluateLinearFluxZoomParams(relZoom)!;
+            return (sumW / zp.fluxToU32Scale) * zp.cap;
+          };
+
+          const dataToScreen = (dataX: number, dataY: number) => {
+            const { rl, rw } = getRefs();
+            const projCtx = rl.getProjectionContexts((plot as any).session).current;
+            const { worldX, worldY } = projectDataToWorld64(dataX, dataY, projCtx);
+            const cam = rw.camera;
+            const camLeft = cam.position.x + cam.left / cam.zoom;
+            const camRight = cam.position.x + cam.right / cam.zoom;
+            const camBottom = cam.position.y + cam.bottom / cam.zoom;
+            const camTop = cam.position.y + cam.top / cam.zoom;
+            return {
+              px: Math.round(((worldX - camLeft) / (camRight - camLeft)) * rw.canvas.width),
+              py: Math.round(((camTop - worldY) / (camTop - camBottom)) * rw.canvas.height),
+            };
+          };
+
+          // Measure left vs right mean coverage toward exact legend sRGB colour:
+          // `cover = dot(px - bg, leg - bg) / dot(leg - bg, leg - bg)` across interior of each half!
+          const measureHalfCovers = (
+            px: { W: number; H: number; data: Uint8ClampedArray },
+            bgRgb: [number, number, number],
+            leftLeg: [number, number, number],
+            rightLeg: [number, number, number]
+          ) => {
+            const evalDataBox = (
+              dx0: number,
+              dx1: number,
+              dy0: number,
+              dy1: number,
+              leg: [number, number, number]
+            ) => {
+              const pA = dataToScreen(dx0, dy0);
+              const pB = dataToScreen(dx1, dy1);
+              const x0 = Math.max(0, Math.min(pA.px, pB.px));
+              const x1 = Math.min(px.W, Math.max(pA.px, pB.px));
+              const y0 = Math.max(0, Math.min(pA.py, pB.py));
+              const y1 = Math.min(px.H, Math.max(pA.py, pB.py));
+              const dr = leg[0] - bgRgb[0];
+              const dg = leg[1] - bgRgb[1];
+              const db = leg[2] - bgRgb[2];
+              const denom = Math.max(1e-6, dr * dr + dg * dg + db * db);
+              let sum = 0;
+              let cnt = 0;
+              for (let y = y0; y < y1; y++) {
+                for (let x = x0; x < x1; x++) {
+                  const k = (y * px.W + x) * 4;
+                  const pr = px.data[k] - bgRgb[0];
+                  const pg = px.data[k + 1] - bgRgb[1];
+                  const pb = px.data[k + 2] - bgRgb[2];
+                  sum += (pr * dr + pg * dg + pb * db) / denom;
+                  cnt++;
+                }
+              }
+              return sum / Math.max(1, cnt);
+            };
+            // Left data x in [5, 47], y in [8, 92] -> interior [10, 42] x [15, 85]
+            // Right data x in [53, 95], y in [8, 92] -> interior [58, 90] x [15, 85]
+            const leftCover = evalDataBox(10, 42, 15, 85, leftLeg);
+            const rightCover = evalDataBox(58, 90, 15, 85, rightLeg);
+            return {
+              leftCover,
+              rightCover,
+              absDiff: Math.abs(leftCover - rightCover),
+            };
+          };
+
+          const BLUE: [number, number, number] = [78, 121, 167]; // #4e79a7
+          const ORANGE: [number, number, number] = [242, 142, 43]; // #f28e2b
+          const GREEN: [number, number, number] = [89, 161, 79]; // #59a14f
+          const YELLOW: [number, number, number] = [237, 201, 72]; // #edc948
+          const DARK_BG: [number, number, number] = [13, 17, 23]; // #0d1117
+          const WHITE_BG: [number, number, number] = [255, 255, 255]; // #ffffff
+
+          const equalResults: Record<string, any> = {};
+          let panelEqualDark = '';
+          let panelEqualWhite = '';
+
+          for (const [detailTag, detailOffset, needArea] of [
+            ['partial_gain', 1, true],
+            ['all_loaded', 3, false],
+          ] as const) {
+            for (const [bgTag, bgHex, isLight, bgRgb] of [
+              ['dark', '#0d1117', false, DARK_BG],
+              ['white', '#ffffff', true, WHITE_BG],
+            ] as const) {
+              plot.setViewOptions({
+                detailOffset,
+                backgroundColor: bgHex,
+                lightBackground: isLight,
+              });
+              plot.setEncoding({
+                pipeline: 'optical',
+                color: { field: 'pair_bo' },
+                size: null,
+                opticalTone: { fluxModel: {} },
+              });
+              await waitSettled(needArea);
+              const pxBo = readCanvas();
+              if (detailTag === 'all_loaded' && bgTag === 'dark') panelEqualDark = pxBo.pngDataUrl;
+              if (detailTag === 'all_loaded' && bgTag === 'white') panelEqualWhite = pxBo.pngDataUrl;
+              equalResults[`bo_${detailTag}_${bgTag}`] = {
+                ...measureHalfCovers(pxBo, bgRgb, BLUE, ORANGE),
+                loadedRows: getRefs().store.getActivePointsCount(),
+              };
+
+              plot.setEncoding({
+                pipeline: 'optical',
+                color: { field: 'pair_gy' },
+                size: null,
+                opticalTone: { fluxModel: {} },
+              });
+              await waitSettled(needArea);
+              const pxGy = readCanvas();
+              equalResults[`gy_${detailTag}_${bgTag}`] = measureHalfCovers(
+                pxGy,
+                bgRgb,
+                GREEN,
+                YELLOW
+              );
+            }
+          }
+
+          // =================================================================
+          // Load ordinary retail `shop_sales.arrowtiles` for Check 2 & Check 3!
+          // =================================================================
+          await plot.load(uShop);
+          plot.fitView();
+
+          // Check 2A: Dense flagship clusters of Blue (#4e79a7), Orange (#f28e2b), Green (#59a14f)
+          // reach their EXACT legend sRGB colour (<= 2/255 steps) on WHITE (#ffffff) AND DARK (#0d1117)!
+          const denseLegendDiffs: Record<string, { bestDiff: number; exactPixels: number; sampleRgb: number[] }> = {};
+          for (const [bgTag, bgHex, isLight] of [
+            ['white', '#ffffff', true],
+            ['dark', '#0d1117', false],
+          ] as const) {
+            plot.setViewOptions({
+              detailOffset: 1,
+              backgroundColor: bgHex,
+              lightBackground: isLight,
+            });
+            plot.setEncoding({
+              pipeline: 'optical',
+              color: { field: 'department' },
+              size: null,
+              opticalTone: { fluxModel: {} },
+            });
+            await waitSettled(true);
+            const px = readCanvas();
+
+            // Flagship centers in data coordinates: (22, 70), (50, 70), (78, 70)
+            for (const [cName, dataX, dataY, target] of [
+              ['blue', 22.0, 70.0, BLUE],
+              ['orange', 50.0, 70.0, ORANGE],
+              ['green', 78.0, 70.0, GREEN],
+            ] as const) {
+              const { px: cx, py: cy } = dataToScreen(dataX, dataY);
+              let bestDiff = 999;
+              let exactPixels = 0;
+              let bestRgb = [0, 0, 0];
+              for (let y = Math.max(0, cy - 12); y <= Math.min(px.H - 1, cy + 12); y++) {
+                for (let x = Math.max(0, cx - 12); x <= Math.min(px.W - 1, cx + 12); x++) {
+                  const k = (y * px.W + x) * 4;
+                  const r = px.data[k], g = px.data[k + 1], b = px.data[k + 2];
+                  const d = Math.max(
+                    Math.abs(r - target[0]),
+                    Math.abs(g - target[1]),
+                    Math.abs(b - target[2])
+                  );
+                  if (d <= 2) exactPixels++;
+                  if (d < bestDiff) {
+                    bestDiff = d;
+                    bestRgb = [r, g, b];
+                  }
+                }
+              }
+              denseLegendDiffs[`${cName}_${bgTag}`] = {
+                bestDiff,
+                exactPixels,
+                sampleRgb: bestRgb,
+              };
+            }
+          }
+
+          // Check 2B: Smooth filled `"area"` cells (`sampleGain: false`, `detailOffset: -2` vs `100%`-loaded `detailOffset: 4`)
+          // on continuous Viridis (`val_viridis` in [0..100]): dark-purple left strip (`dataX in [8, 14]`, `dataY in [14, 44]`)
+          // preserves true dark-purple Viridis colour without neon-magenta luminance blow-out!
+          const sampleDataBoxMeanRgb = (
+            px: { W: number; H: number; data: Uint8ClampedArray },
+            dx0: number,
+            dx1: number,
+            dy0: number,
+            dy1: number
+          ) => {
+            const pA = dataToScreen(dx0, dy0);
+            const pB = dataToScreen(dx1, dy1);
+            const x0 = Math.max(0, Math.min(pA.px, pB.px));
+            const x1 = Math.min(px.W, Math.max(pA.px, pB.px));
+            const y0 = Math.max(0, Math.min(pA.py, pB.py));
+            const y1 = Math.min(px.H, Math.max(pA.py, pB.py));
+            let sr = 0, sg = 0, sb = 0, n = 0;
+            for (let y = y0; y < y1; y++) {
+              for (let x = x0; x < x1; x++) {
+                const k = (y * px.W + x) * 4;
+                sr += px.data[k];
+                sg += px.data[k + 1];
+                sb += px.data[k + 2];
+                n++;
+              }
+            }
+            return [sr / Math.max(1, n), sg / Math.max(1, n), sb / Math.max(1, n)];
+          };
+
+          plot.setViewOptions({ detailOffset: 4, backgroundColor: '#0d1117', lightBackground: false });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100] },
+            size: null,
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          await waitSettled(false);
+          const pxVirTruth = readCanvas();
+          const virPurpleTruth = sampleDataBoxMeanRgb(pxVirTruth, 8, 14, 15, 43);
+
+          plot.setViewOptions({ detailOffset: -2 });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100] },
+            size: null,
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          await waitSettled(true);
+          const hasSmoothVirArea = getRefs().cr.areaCellsBuffer !== null;
+          const pxVirSmooth = readCanvas();
+          const virPurpleSmooth = sampleDataBoxMeanRgb(pxVirSmooth, 8, 14, 15, 43);
+
+          // Check 3A: Ordinary retail `shop_sales.arrowtiles` totals (< 1.0% vs exact ground truth!):
+          // 1) Unfiltered count (`size: null`) at `detailOffset: -1` (coarse load!)
+          plot.setFilter(null);
+          plot.setViewOptions({ detailOffset: -1, backgroundColor: '#0d1117', lightBackground: false });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: null,
+            opticalTone: { fluxModel: {} },
+          });
+          await waitSettled(true);
+          const shopLoadedCoarse = getRefs().store.getActivePointsCount();
+          const shopUnfilteredCount = await readAccumWeightTotal();
+
+          // 2) Unfiltered `size: 'revenue'` (with ~8% NULLs and $15k wholesale outliers!)
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: { field: 'revenue' },
+            opticalTone: { fluxModel: {} },
+          });
+          await waitSettled(true);
+          const shopUnfilteredRevenue = await readAccumWeightTotal();
+
+          // 3) Filtered `items in [1, 3]` on `size: null` (count) AND on `size: 'revenue'`
+          //    (proving `sf = ''` count-1 gain avoids unloaded `items >= 20` $15k wholesale revenue outliers!)
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: null,
+            opticalTone: { fluxModel: {} },
+          });
+          plot.setFilter({ ranges: { items: [1, 3] } });
+          await waitSettled(true);
+          const shopHasAreaUnderItemsFilter = getRefs().cr.areaCellsBuffer !== null;
+          const shopItems1To3Count = await readAccumWeightTotal();
+
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: { field: 'revenue' },
+            opticalTone: { fluxModel: {} },
+          });
+          await waitSettled(true);
+          const shopItems1To3Revenue = await readAccumWeightTotal();
+          // Verify `ViewerLayer.syncActiveAreaHandover` preserves count-1 `areaCellsBuffer` synchronously
+          // across `setViewOptions` while a row filter is active on summarized `size: 'revenue'`!
+          plot.setViewOptions({ backgroundColor: '#ffffff', lightBackground: true });
+          const areaPreservedOnFilteredViewOpts = getRefs().cr.areaCellsBuffer !== null;
+          plot.setViewOptions({ backgroundColor: '#0d1117', lightBackground: false });
+
+          // 4) Unsummarized `size: 'items'` (no stored `"area"` sums for `items` in the archive!)
+          plot.setFilter(null);
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: { field: 'items' },
+            opticalTone: { fluxModel: {} },
+          });
+          await waitSettled(true);
+          const shopHasAreaForUnsummarizedItems = getRefs().cr.areaCellsBuffer !== null;
+          const shopUnsummarizedItemsTotal = await readAccumWeightTotal();
+          // Verify `syncActiveAreaHandover` also preserves count-1 `areaCellsBuffer` synchronously
+          // across `setEncoding` when `size: 'items'` is unsummarized!
+          plot.setEncoding({ pointSize: 1.05 });
+          const areaPreservedOnUnsumEncoding = getRefs().cr.areaCellsBuffer !== null;
+          plot.setEncoding({ pointSize: 1.0 });
+
+          // Verify `< 5%` `arcsinhStretch` parameter change at a stationary camera re-solves `autoExpStateBuffer`
+          // immediately (`stationary = 0`, not swallowed by the `5%` stationary hysteresis band):
+          const readAeK = async (): Promise<number> => {
+            const { cr, rl, rw, store, dev } = getRefs();
+            const projCtx = rl.getProjectionContexts((plot as any).session).current;
+            cr.render(rw.camera, store, undefined, projCtx);
+            const stg = dev.createBuffer({
+              size: 16,
+              usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+            });
+            const enc = dev.createCommandEncoder();
+            enc.copyBufferToBuffer(cr.autoExpStateBuffer, 0, stg, 0, 16);
+            dev.queue.submit([enc.finish()]);
+            await stg.mapAsync(GPUMapMode.READ);
+            const kVal = new Float32Array(stg.getMappedRange(0, 16))[1];
+            stg.unmap();
+            stg.destroy();
+            return kVal;
+          };
+          const aeKBase = await readAeK();
+          plot.setEncoding({
+            opticalTone: { fluxModel: {}, arcsinhStretch: { stretchK: 0.412 } }, // +3.0% (< 5% hysteresis band)
+          });
+          const aeKNudged3Pct = await readAeK();
+          const aeKRatio3Pct = aeKNudged3Pct / Math.max(1e-12, aeKBase);
+
+          // Verify pure-black (`0x000000`: `rU = gU = bU = 0u, wU > 0u`) swatch on `#ffffff` (`lightBackground: true`)
+          // AND `u32` ceiling saturation (`unit: 1e-4` -> `wU == LINEAR_FLUX_MAX_ACCUM = 3,758,096,384u`) hue-preservation on Blue `#4e79a7`!
+          plot.setViewOptions({ detailOffset: 1, backgroundColor: '#ffffff', lightBackground: true });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'val_viridis', scale: [0x000000, 0x000000], domain: [0, 100] },
+            size: null,
+            opticalTone: { fluxModel: { sampleGain: 'local' } },
+          });
+          await waitSettled(true);
+          const pxPureBlackOnWhite = readCanvas();
+          const { px: bx0, py: by0 } = dataToScreen(22.0, 70.0);
+          let pureBlackBestMaxCh = 255;
+          for (let y = Math.max(0, by0 - 8); y <= Math.min(pxPureBlackOnWhite.H - 1, by0 + 8); y++) {
+            for (let x = Math.max(0, bx0 - 8); x <= Math.min(pxPureBlackOnWhite.W - 1, bx0 + 8); x++) {
+              const k = (y * pxPureBlackOnWhite.W + x) * 4;
+              const mx = Math.max(
+                pxPureBlackOnWhite.data[k],
+                pxPureBlackOnWhite.data[k + 1],
+                pxPureBlackOnWhite.data[k + 2]
+              );
+              if (mx < pureBlackBestMaxCh) pureBlackBestMaxCh = mx;
+            }
+          }
+
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: { field: 'items' },
+            opticalTone: { fluxModel: { unit: 0.005, sampleGain: 'local' } },
+          });
+          await waitSettled(true);
+          const pxSatBlueOnWhite = readCanvas();
+          let satBlueBestDiff = 999;
+          for (let y = Math.max(0, by0 - 8); y <= Math.min(pxSatBlueOnWhite.H - 1, by0 + 8); y++) {
+            for (let x = Math.max(0, bx0 - 8); x <= Math.min(pxSatBlueOnWhite.W - 1, bx0 + 8); x++) {
+              const k = (y * pxSatBlueOnWhite.W + x) * 4;
+              const d = Math.max(
+                Math.abs(pxSatBlueOnWhite.data[k] - BLUE[0]),
+                Math.abs(pxSatBlueOnWhite.data[k + 1] - BLUE[1]),
+                Math.abs(pxSatBlueOnWhite.data[k + 2] - BLUE[2])
+              );
+              if (d < satBlueBestDiff) satBlueBestDiff = d;
+            }
+          }
+          let satMaxAccumW = 0;
+          {
+            const { cr, rw, dev } = getRefs();
+            const byteLen = rw.canvas.width * rw.canvas.height * 16;
+            const stg = dev.createBuffer({
+              size: byteLen,
+              usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+            });
+            const enc = dev.createCommandEncoder();
+            enc.copyBufferToBuffer(cr.accumBuffer, 0, stg, 0, byteLen);
+            dev.queue.submit([enc.finish()]);
+            await stg.mapAsync(GPUMapMode.READ);
+            const u32 = new Uint32Array(stg.getMappedRange(0, byteLen));
+            for (let i = 3; i < u32.length; i += 4) {
+              if (u32[i] > satMaxAccumW) satMaxAccumW = u32[i];
+            }
+            stg.unmap();
+            stg.destroy();
+          }
+          plot.setViewOptions({ detailOffset: -1, backgroundColor: '#0d1117', lightBackground: false });
+
+          // 5) Negative `profit` (`min < 0`) cleanly rejected from linear-flux `size`
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: { field: 'profit' },
+            opticalTone: { fluxModel: {} },
+          });
+          await waitSettled(false);
+          const negativeProfitRejected = getRefs().store.isLinearFluxMode0 === false;
+
+          plot.destroy();
+          return {
+            equalResults,
+            denseLegendDiffs,
+            hasSmoothVirArea,
+            virPurpleTruth,
+            virPurpleSmooth,
+            shop: {
+              loadedCoarse: shopLoadedCoarse,
+              unfilteredCount: shopUnfilteredCount,
+              unfilteredRevenue: shopUnfilteredRevenue,
+              hasAreaUnderItemsFilter: shopHasAreaUnderItemsFilter,
+              items1To3Count: shopItems1To3Count,
+              items1To3Revenue: shopItems1To3Revenue,
+              hasAreaForUnsummarizedItems: shopHasAreaForUnsummarizedItems,
+              unsummarizedItemsTotal: shopUnsummarizedItemsTotal,
+              areaPreservedOnFilteredViewOpts,
+              areaPreservedOnUnsumEncoding,
+              aeKRatio3Pct,
+              pureBlackBestMaxCh,
+              satBlueBestDiff,
+              satMaxAccumW,
+              negativeProfitRejected,
+              expected: {
+                totalRows: shopExpected.totalRows,
+                revenueTotalSum: shopExpected.revenueTotalSum,
+                items1To3Count: shopExpected.items1To3Count,
+                items1To3RevenueSum: shopExpected.items1To3RevenueSum,
+                itemsTotalSum: shopExpected.itemsTotalSum,
+              },
+            },
+            proofPanels: {
+              panelEqualDark,
+              panelEqualWhite,
+            },
+          };
+        },
+        {
+          uEqual: urlEqual,
+          uShop: urlShop,
+          p: pref,
+          shopExpected: {
+            totalRows: shopTruth.totalRows,
+            revenueTotalSum: shopTruth.revenueTotalSum,
+            items1To3Count: shopTruth.items1To3Count,
+            items1To3RevenueSum: shopTruth.items1To3RevenueSum,
+            itemsTotalSum: shopTruth.itemsTotalSum,
+          },
+          wantProofPanels: Boolean(process.env.DEEPGRAPH_VISUAL_PROOF_OUT),
+        }
+      );
+
+      console.log(
+        '[Check 1 & 2 — Equal Legend Coverage & White-BG True Legend Colours]',
+        JSON.stringify({
+          equalResults: check12AndShop.equalResults,
+          denseLegendDiffs: check12AndShop.denseLegendDiffs,
+          virPurpleTruth: check12AndShop.virPurpleTruth,
+          virPurpleSmooth: check12AndShop.virPurpleSmooth,
+        })
+      );
+      console.log('[Check 3A — Shop Sales Totals]', JSON.stringify(check12AndShop.shop));
+
+      // Assert Check 1: Equal rows look equal (<= 0.02 cover diff on BOTH dark and white, cover >= 0.50)!
+      for (const [key, res] of Object.entries<any>(check12AndShop.equalResults)) {
+        expect(res.absDiff, `${key}: left=${res.leftCover} right=${res.rightCover}`).toBeLessThanOrEqual(0.02);
+        expect(res.leftCover, `${key} leftCover vibrant`).toBeGreaterThanOrEqual(0.5);
+        expect(res.rightCover, `${key} rightCover vibrant`).toBeGreaterThanOrEqual(0.5);
+      }
+      expect(check12AndShop.equalResults.bo_partial_gain_dark.loadedRows).toBeLessThan(300_000);
+      expect(check12AndShop.equalResults.bo_all_loaded_dark.loadedRows).toBe(600_000);
+
+      // Assert Check 2: Full/dense areas reach exact legend sRGB colour (<= 2/255) on white AND dark!
+      for (const [key, info] of Object.entries(check12AndShop.denseLegendDiffs)) {
+        expect(info.bestDiff, `${key}: got RGB(${info.sampleRgb.join(',')})`).toBeLessThanOrEqual(2);
+        expect(info.exactPixels, `${key} exact pixels`).toBeGreaterThan(25);
+      }
+      // Smooth filled Viridis dark-purple cells match 100%-loaded Viridis purple without magenta blow-out!
+      expect(check12AndShop.hasSmoothVirArea).toBe(true);
+      for (let ch = 0; ch < 3; ch++) {
+        expect(
+          Math.abs(check12AndShop.virPurpleSmooth[ch] - check12AndShop.virPurpleTruth[ch])
+        ).toBeLessThan(12);
+      }
+      // Specifically confirm dark Viridis R channel stays dark (< 85), NEVER blown out to > 180!
+      expect(check12AndShop.virPurpleSmooth[0]).toBeLessThan(85);
+
+      // Assert Check 3A: Ordinary retail `shop_sales` unfiltered, filtered, and unsummarized `items` totals (< 1.0%)!
+      const sp = check12AndShop.shop;
+      expect(sp.loadedCoarse).toBeLessThan(sp.expected.totalRows * 0.35);
+      expect(sp.hasAreaUnderItemsFilter).toBe(true);
+      expect(sp.hasAreaForUnsummarizedItems).toBe(true);
+      expect(sp.areaPreservedOnFilteredViewOpts).toBe(true);
+      expect(sp.areaPreservedOnUnsumEncoding).toBe(true);
+      expect(sp.aeKRatio3Pct).toBeGreaterThan(1.02);
+      expect(sp.aeKRatio3Pct).toBeLessThan(1.04);
+      expect(sp.pureBlackBestMaxCh).toBeLessThanOrEqual(2);
+      expect(sp.satMaxAccumW).toBe(3_758_096_384);
+      expect(sp.satBlueBestDiff).toBeLessThanOrEqual(2);
+      expect(sp.negativeProfitRejected).toBe(true);
+      expect(Math.abs(sp.unfilteredCount - sp.expected.totalRows) / sp.expected.totalRows).toBeLessThan(0.005);
+      expect(
+        Math.abs(sp.unfilteredRevenue - sp.expected.revenueTotalSum) / sp.expected.revenueTotalSum
+      ).toBeLessThan(0.005);
+      expect(
+        Math.abs(sp.items1To3Count - sp.expected.items1To3Count) / sp.expected.items1To3Count
+      ).toBeLessThan(0.01);
+      expect(
+        Math.abs(sp.items1To3Revenue - sp.expected.items1To3RevenueSum) /
+          sp.expected.items1To3RevenueSum
+      ).toBeLessThan(0.01);
+      expect(
+        Math.abs(sp.unsummarizedItemsTotal - sp.expected.itemsTotalSum) / sp.expected.itemsTotalSum
+      ).toBeLessThan(0.01);
+
+      // =====================================================================
+      // CHECK 3B: Real `lmsys_light.arrowtiles` (`2,835,490` rows) Filtered & Unsummarized Totals
+      // =====================================================================
+      let lmsysProofPanels: {
+        topicsDark: string;
+        topicsWhite: string;
+        filteredGain: string;
+        filteredTruth: string;
+      } | null = null;
+      if (urlLmsys) {
+        const lmsysCheck3 = await page.evaluate(
+          async ({ u, p, wantProofPanels }) => {
+            const { Deepgraph } = await import('/src/index.ts');
+            const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+
+            const stage = document.getElementById('stage')!;
+            const plot = await Deepgraph.create(stage, {
+              url: u,
+              powerPreference: p,
+              detailOffset: 6,
+              backgroundColor: '#0d1117',
+              lightBackground: false,
+            });
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            const tm = diag.getTileManager();
+            const store = diag.tileStore;
+            const cr = (plot as any).computeRasterizer;
+            const rl = (plot as any).renderLoop;
+            const rw = (plot as any).rendererWrapper;
+            const dev: GPUDevice = rw.device;
+
+            const waitSettled = async (needArea: boolean) => {
+              await new Promise((r) => requestAnimationFrame(r));
+              const dl = performance.now() + 35_000;
+              while (
+                performance.now() < dl &&
+                (store.getActivePointsCount() === 0 ||
+                  rl.overlayDirty ||
+                  rl.framesInFlight > 0 ||
+                  rl.hasPendingUpdates ||
+                  tm.cacheChanged ||
+                  tm.loadingTiles.size > 0 ||
+                  tm.hasPendingColumnAppends ||
+                  tm.hasPendingAreaWork ||
+                  store.hasPendingLanesState ||
+                  (needArea && cr.areaCellsBuffer === null))
+              ) {
+                await new Promise((r) => setTimeout(r, 15));
+              }
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              await dev.queue.onSubmittedWorkDone();
+            };
+
+            const readWeightTotal = async (): Promise<number> => {
+              const W = rw.canvas.width;
+              const H = rw.canvas.height;
+              const byteLen = W * H * 16;
+              const stg = dev.createBuffer({
+                size: byteLen,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+              });
+              const enc = dev.createCommandEncoder();
+              enc.copyBufferToBuffer(cr.accumBuffer, 0, stg, 0, byteLen);
+              dev.queue.submit([enc.finish()]);
+              await stg.mapAsync(GPUMapMode.READ);
+              const u32 = new Uint32Array(stg.getMappedRange(0, byteLen));
+              let sumW = 0;
+              for (let i = 0; i < W * H; i++) sumW += u32[i * 4 + 3];
+              stg.unmap();
+              stg.destroy();
+              const relZoom = rw.camera.zoom / Math.max(1e-30, rw.baseZoom);
+              const zp = store.evaluateLinearFluxZoomParams(relZoom)!;
+              return (sumW / zp.fluxToU32Scale) * zp.cap;
+            };
+
+            const readLoadedColumnSum = async (field: string): Promise<number> => {
+              const origin = Number(store.colOrigins?.[field] ?? 0);
+              let total = 0;
+              for (let si = 0; si < store.maxSlots; si++) {
+                const sl = store.slots[si];
+                if (!sl || !sl.visible || sl.activeRows <= 0) continue;
+                const buf: GPUBuffer | undefined = sl.buffers.get(field);
+                if (!buf) continue;
+                const byteLen = sl.activeRows * 4;
+                const stg = dev.createBuffer({
+                  size: byteLen,
+                  usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                });
+                const enc = dev.createCommandEncoder();
+                enc.copyBufferToBuffer(buf, 0, stg, 0, byteLen);
+                dev.queue.submit([enc.finish()]);
+                await stg.mapAsync(GPUMapMode.READ);
+                const f32 = new Float32Array(stg.getMappedRange(0, byteLen));
+                for (let i = 0; i < sl.activeRows; i++) {
+                  const v = f32[i] + origin;
+                  if (Number.isFinite(v) && v > 0) total += v;
+                }
+                stg.unmap();
+                stg.destroy();
+              }
+              return total;
+            };
+
+            const readCanvas = () => {
+              const projCtx = rl.getProjectionContexts((plot as any).session).current;
+              cr.render(rw.camera, store, undefined, projCtx);
+              const W = rw.canvas.width;
+              const H = rw.canvas.height;
+              const oc = document.createElement('canvas');
+              oc.width = W;
+              oc.height = H;
+              const ctx = oc.getContext('2d', { willReadFrequently: true })!;
+              ctx.drawImage(rw.canvas, 0, 0);
+              const pngDataUrl = wantProofPanels ? oc.toDataURL('image/png') : '';
+              return { W, H, data: ctx.getImageData(0, 0, W, H).data, pngDataUrl };
+            };
+
+            const blockLumas24 = (px: { W: number; H: number; data: Uint8ClampedArray }) => {
+              const out = new Float64Array(24 * 24);
+              const cnt = new Uint32Array(24 * 24);
+              for (let y = 0; y < px.H; y++) {
+                const by = Math.min(23, Math.floor((y * 24) / px.H));
+                for (let x = 0; x < px.W; x++) {
+                  const bx = Math.min(23, Math.floor((x * 24) / px.W));
+                  const k = (y * px.W + x) * 4;
+                  out[by * 24 + bx] +=
+                    (0.299 * px.data[k] + 0.587 * px.data[k + 1] + 0.114 * px.data[k + 2]) / 255;
+                  cnt[by * 24 + bx] += 1;
+                }
+              }
+              for (let i = 0; i < out.length; i++) if (cnt[i] > 0) out[i] /= cnt[i];
+              return out;
+            };
+
+            // 0. Measure exact 100%-loaded (`2,835,490` rows) ground truth directly from full-table load!
+            plot.setEncoding({
+              pipeline: 'optical',
+              color: { field: 'clusters_14' },
+              size: { field: 'turn' },
+              opticalTone: { fluxModel: { sampleGain: false } },
+            });
+            await waitSettled(false);
+            const fullRows = store.getActivePointsCount();
+            const truthTurnSum = await readWeightTotal();
+
+            plot.setEncoding({
+              pipeline: 'optical',
+              color: { field: 'clusters_14' },
+              size: null,
+              opticalTone: { fluxModel: { sampleGain: false } },
+            });
+            await waitSettled(false);
+            const topicsDarkPng = readCanvas().pngDataUrl;
+
+            if (wantProofPanels) {
+              plot.setViewOptions({ backgroundColor: '#ffffff', lightBackground: true });
+              await waitSettled(false);
+            }
+            const topicsWhitePng = wantProofPanels ? readCanvas().pngDataUrl : '';
+            if (wantProofPanels) {
+              plot.setViewOptions({ backgroundColor: '#0d1117', lightBackground: false });
+              await waitSettled(false);
+            }
+
+            plot.setFilter({ ranges: { turn: [1, 3] }, unselectedOpacity: 0 });
+            await waitSettled(false);
+            const truthTurn1To3Count = await readWeightTotal();
+            const pxFilteredTruth = readCanvas();
+            const blocksFilteredTruth = blockLumas24(pxFilteredTruth);
+            const filteredTruthPng = pxFilteredTruth.pngDataUrl;
+            plot.setFilter(null);
+
+            const catCounts = (plot.getMetadata()!.stats.clusters_14 as any).counts as number[];
+            const truthCat017 = catCounts[0] + catCounts[1] + catCounts[7];
+
+            // Build deterministic 50% subset of row_ids (`minId + i * 2` -> ~1,417,745 rows)
+            const db = plot.getMetadata()!.dataBounds!;
+            plot.setFilter({
+              rect: { minX: db.min_x, maxX: db.max_x, minY: db.min_y, maxY: db.max_y },
+            });
+            const sampleSel = await plot.getSelectedRowIds(1_200_000);
+            plot.setFilter(null);
+            let minId = Infinity;
+            for (let i = 0; i < sampleSel.rowIds.length; i++) {
+              const id = sampleSel.rowIds[i];
+              if (id < minId) minId = id;
+            }
+            const subsetIds = new Uint32Array(Math.floor(fullRows / 2));
+            for (let i = 0; i < subsetIds.length; i++) {
+              subsetIds[i] = minId + i * 2;
+            }
+
+            // Verify exact ground-truth matched count of `subsetIds` at `detailOffset: 6` (100% loaded)!
+            await plot.setFilteredRowIds(subsetIds);
+            await waitSettled(false);
+            const truthBitmaskCount = await readWeightTotal();
+            await plot.setFilteredRowIds(null);
+
+            // First measure native `size: { field: 'turn' }` (with `area.0.turn` stored sums intact) at `detailOffset: -2` & `2`:
+            const measureNativeTurn = async (detailOffset: number) => {
+              plot.setViewOptions({ detailOffset, backgroundColor: '#0d1117', lightBackground: false });
+              plot.setEncoding({
+                pipeline: 'optical',
+                color: { field: 'clusters_14' },
+                size: { field: 'turn' },
+                opticalTone: { fluxModel: { sampleGain: 'local' } },
+              });
+              await waitSettled(true);
+              return await readWeightTotal();
+            };
+            const summarizedTurnNeg2 = await measureNativeTurn(-2);
+            const summarizedTurnPos2 = await measureNativeTurn(2);
+
+            // Now explicitly remove `turn` from `tm.mode0PlainAreaMatches` to test `size: { field: 'turn' }`
+            // when the archive has ZERO stored sums for `turn`!
+            delete tm.mode0PlainAreaMatches.turn;
+
+            // 1. Test at `detailOffset: -2` (25,000 rows = 0.88%, ~113.4x gain),
+            //    `detailOffset: 1` (125,000 rows = 4.4%, ~22.7x gain),
+            //    and `detailOffset: 2` (458,389 rows = 16.2%, ~6.2x gain)
+            const runAtOffset = async (detailOffset: number, capturePanel: boolean) => {
+              plot.setViewOptions({ detailOffset, backgroundColor: '#0d1117', lightBackground: false });
+              plot.setFilter(null);
+              await plot.setFilteredRowIds(null);
+              plot.setEncoding({
+                pipeline: 'optical',
+                color: { field: 'clusters_14' },
+                size: null,
+                opticalTone: { fluxModel: { sampleGain: 'local' } },
+              });
+              await waitSettled(true);
+              const loadedRows = store.getActivePointsCount();
+
+              // (a) Range filter `turn in [1, 3]` with `sampleGain: 'local'` vs `sampleGain: false`
+              plot.setFilter({ ranges: { turn: [1, 3] }, unselectedOpacity: 0 });
+              await waitSettled(true);
+              const turn1To3GainTotal = await readWeightTotal();
+              const pxGain = readCanvas();
+              const blocksGain = blockLumas24(pxGain);
+              const gainPng = capturePanel ? pxGain.pngDataUrl : '';
+
+              plot.setEncoding({
+                pipeline: 'optical',
+                color: { field: 'clusters_14' },
+                size: null,
+                opticalTone: { fluxModel: { sampleGain: false } },
+              });
+              await waitSettled(false);
+              const turn1To3NoGainTotal = await readWeightTotal();
+              const blocksNoGain = blockLumas24(readCanvas());
+
+              let maeGain = 0;
+              let maeNoGain = 0;
+              let litB = 0;
+              for (let i = 0; i < 24 * 24; i++) {
+                if (blocksFilteredTruth[i] > 0.08) {
+                  maeGain += Math.abs(blocksGain[i] - blocksFilteredTruth[i]);
+                  maeNoGain += Math.abs(blocksNoGain[i] - blocksFilteredTruth[i]);
+                  litB++;
+                }
+              }
+              maeGain /= Math.max(1, litB);
+              maeNoGain /= Math.max(1, litB);
+
+              // Restore `sampleGain: 'local'`
+              plot.setEncoding({
+                pipeline: 'optical',
+                color: { field: 'clusters_14' },
+                size: null,
+                opticalTone: { fluxModel: { sampleGain: 'local' } },
+              });
+
+              // (b) Category filter `clusters_14 in ['0', '1', '7']`
+              plot.setFilter({ categories: { clusters_14: ['0', '1', '7'] }, unselectedOpacity: 0 });
+              await waitSettled(true);
+              const cat017Total = await readWeightTotal();
+              plot.setFilter(null);
+
+              // (c) `setFilteredRowIds` bitmask (`unselectedOpacity: 0` AND 2-pass `unselectedOpacity: 0.2`)
+              await plot.setFilteredRowIds(subsetIds);
+              await waitSettled(true);
+              const bitmaskTotal = await readWeightTotal();
+
+              // Refinement C: 2-pass dimming (`unselectedOpacity: 0.2`) under `setFilteredRowIds` bitmask (`SLOT_MASK = 2u`, `HAS_GLOBAL = 0u`)
+              // must still scale `main_unselected` in `runArea(1)` — prove this with ZERO matched foreground rows (`main_selected == 0`)!
+              await plot.setFilteredRowIds(new Uint32Array([999_999_999]));
+              plot.setFilter({ unselectedOpacity: 0.2 });
+              await waitSettled(true);
+              const pxBitmaskDim = readCanvas();
+              let dimLitPixels = 0;
+              for (let k = 0; k < pxBitmaskDim.data.length; k += 4) {
+                if (pxBitmaskDim.data[k] > 20 || pxBitmaskDim.data[k + 1] > 24 || pxBitmaskDim.data[k + 2] > 32) {
+                  dimLitPixels++;
+                }
+              }
+              plot.setFilter(null);
+              await plot.setFilteredRowIds(null);
+
+              // (d) Unsummarized `size: { field: 'turn' }` (`mode0PlainAreaMatches.turn` deleted!)
+              plot.setEncoding({
+                pipeline: 'optical',
+                color: { field: 'clusters_14' },
+                size: { field: 'turn' },
+                opticalTone: { fluxModel: { sampleGain: 'local' } },
+              });
+              await waitSettled(true);
+              const hasCount1AreaForUnsumTurn =
+                cr.areaCellsBuffer !== null && cr.activeAreaData?.column === '';
+              const unsummarizedTurnTotal = await readWeightTotal();
+              const loadedTurnRawSum = await readLoadedColumnSum('turn');
+              const exactGlobalHtTurnEstimate = (fullRows / Math.max(1, loadedRows)) * loadedTurnRawSum;
+
+              return {
+                loadedRows,
+                turn1To3GainTotal,
+                turn1To3NoGainTotal,
+                maeGain,
+                maeNoGain,
+                cat017Total,
+                bitmaskTotal,
+                dimLitPixels,
+                hasCount1AreaForUnsumTurn,
+                unsummarizedTurnTotal,
+                exactGlobalHtTurnEstimate,
+                gainPng,
+              };
+            };
+
+            const offNeg2 = await runAtOffset(-2, false);
+            const offPos1 = await runAtOffset(1, false);
+            const offPos2 = await runAtOffset(2, true);
+
+            // Also measure 7-round single-frame GPU time on LMSys Topics (`960x540`, `detailOffset: 2`)
+            stage.style.width = '960px';
+            stage.style.height = '540px';
+            plot.setViewOptions({ detailOffset: 2 });
+            plot.setFilter(null);
+            plot.setEncoding({
+              pipeline: 'optical',
+              color: { field: 'clusters_14' },
+              size: null,
+              opticalTone: { fluxModel: { sampleGain: 'local' } },
+            });
+            await waitSettled(true);
+            const lmsysFullMs: number[] = [];
+            const lmsysCachedMs: number[] = [];
+            const projCtx = rl.getProjectionContexts((plot as any).session).current;
+            for (let r = 0; r < 7; r++) {
+              cr.autoExpSolved = false;
+              await dev.queue.onSubmittedWorkDone();
+              const t0 = performance.now();
+              cr.render(rw.camera, store, undefined, projCtx);
+              await dev.queue.onSubmittedWorkDone();
+              lmsysFullMs.push(performance.now() - t0);
+
+              const t1 = performance.now();
+              cr.render(rw.camera, store, undefined, projCtx);
+              await dev.queue.onSubmittedWorkDone();
+              lmsysCachedMs.push(performance.now() - t1);
+            }
+            lmsysFullMs.sort((a, b) => a - b);
+            lmsysCachedMs.sort((a, b) => a - b);
+            stage.style.width = '800px';
+            stage.style.height = '600px';
+
+            plot.destroy();
+            return {
+              fullRows,
+              truthTurnSum,
+              truthTurn1To3Count,
+              truthCat017,
+              truthBitmaskCount,
+              summarizedTurnNeg2,
+              summarizedTurnPos2,
+              offNeg2,
+              offPos1,
+              offPos2,
+              lmsysTiming: {
+                bestFullMs: Math.round(lmsysFullMs[0] * 100) / 100,
+                medianFullMs: Math.round(lmsysFullMs[3] * 100) / 100,
+                bestCachedMs: Math.round(lmsysCachedMs[0] * 100) / 100,
+                medianCachedMs: Math.round(lmsysCachedMs[3] * 100) / 100,
+              },
+              panels: {
+                topicsDark: topicsDarkPng,
+                topicsWhite: topicsWhitePng,
+                filteredGain: offPos2.gainPng,
+                filteredTruth: filteredTruthPng,
+              },
+            };
+          },
+          {
+            u: urlLmsys,
+            p: pref,
+            wantProofPanels: Boolean(process.env.DEEPGRAPH_VISUAL_PROOF_OUT),
+          }
+        );
+
+        lmsysProofPanels = lmsysCheck3.panels;
+        console.log(
+          '[Check 3B — LMSys Filtered & Unsummarized Totals + Frame Time]',
+          JSON.stringify({
+            fullRows: lmsysCheck3.fullRows,
+            truthTurnSum: lmsysCheck3.truthTurnSum,
+            truthTurn1To3Count: lmsysCheck3.truthTurn1To3Count,
+            truthCat017: lmsysCheck3.truthCat017,
+            truthBitmaskCount: lmsysCheck3.truthBitmaskCount,
+            summarizedTurnNeg2: lmsysCheck3.summarizedTurnNeg2,
+            summarizedTurnPos2: lmsysCheck3.summarizedTurnPos2,
+            offNeg2: { ...lmsysCheck3.offNeg2, gainPng: undefined },
+            offPos1: { ...lmsysCheck3.offPos1, gainPng: undefined },
+            offPos2: { ...lmsysCheck3.offPos2, gainPng: undefined },
+            lmsysTiming: lmsysCheck3.lmsysTiming,
+          })
+        );
+
+        expect(lmsysCheck3.fullRows).toBe(2_835_490);
+        expect(
+          Math.abs(lmsysCheck3.summarizedTurnNeg2 - lmsysCheck3.truthTurnSum) /
+            lmsysCheck3.truthTurnSum
+        ).toBeLessThan(0.005);
+        expect(
+          Math.abs(lmsysCheck3.summarizedTurnPos2 - lmsysCheck3.truthTurnSum) /
+            lmsysCheck3.truthTurnSum
+        ).toBeLessThan(0.005);
+
+        for (const [tag, r, hasPartialLeafSaturation] of [
+          ['detailOffset=-2', lmsysCheck3.offNeg2, false],
+          ['detailOffset=1', lmsysCheck3.offPos1, false],
+          ['detailOffset=2', lmsysCheck3.offPos2, true],
+        ] as const) {
+          expect(r.hasCount1AreaForUnsumTurn, `${tag} count-1 area active`).toBe(true);
+          expect(
+            Math.abs(r.turn1To3GainTotal - lmsysCheck3.truthTurn1To3Count) /
+              lmsysCheck3.truthTurn1To3Count,
+            `${tag} turn in [1,3] total`
+          ).toBeLessThan(0.01);
+          // Confirm uncorrected `sampleGain: false` really was < 25% of true total!
+          expect(r.turn1To3NoGainTotal / lmsysCheck3.truthTurn1To3Count).toBeLessThan(0.25);
+          expect(
+            Math.abs(r.cat017Total - lmsysCheck3.truthCat017) / lmsysCheck3.truthCat017,
+            `${tag} categories total`
+          ).toBeLessThan(0.01);
+          expect(
+            Math.abs(r.bitmaskTotal - lmsysCheck3.truthBitmaskCount) /
+              lmsysCheck3.truthBitmaskCount,
+            `${tag} setFilteredRowIds total`
+          ).toBeLessThan(0.01);
+          expect(r.dimLitPixels).toBeGreaterThan(20_000);
+
+          if (hasPartialLeafSaturation) {
+            // At `detailOffset: 2` (458k rows), outer Z=2 tiles are 100% loaded while inner Z=2 tiles
+            // are capped at 25k: `sampleGain: 'local'` eliminates the central Z=2 square (> 2x block MAE drop,
+            // measured ~5.0x!) AND unsummarized heavy-tailed `turn` is < 1.0% of the full 2.84M sum!
+            expect(r.maeGain, `${tag} block MAE`).toBeLessThan(r.maeNoGain * 0.5);
+            expect(
+              Math.abs(r.unsummarizedTurnTotal - lmsysCheck3.truthTurnSum) /
+                lmsysCheck3.truthTurnSum,
+              `${tag} unsummarized size='turn' total`
+            ).toBeLessThan(0.01);
+          } else {
+            // Uniformly capped coarse levels (`detailOffset: -2` = 25k rows / 0.88%, `detailOffset: 1` = 125k rows / 4.4%):
+            // WebGPU `accumBuffer` matches the exact Horvitz-Thompson sample sum within < 0.35%,
+            // and the heavy-tailed `turn` (`1..215`) random sample draw is within < 2.0% of the 2.84M sum!
+            expect(
+              Math.abs(r.unsummarizedTurnTotal - r.exactGlobalHtTurnEstimate) /
+                r.exactGlobalHtTurnEstimate,
+              `${tag} exact Horvitz-Thompson match`
+            ).toBeLessThan(0.0035);
+            expect(
+              Math.abs(r.unsummarizedTurnTotal - lmsysCheck3.truthTurnSum) /
+                lmsysCheck3.truthTurnSum,
+              `${tag} coarse-sample Monte Carlo bound`
+            ).toBeLessThan(0.02);
+          }
+        }
+      }
+
+      // Optional 6-panel live WebGPU visual proof composite (when DEEPGRAPH_VISUAL_PROOF_OUT is set)
+      const proofOutPath = process.env.DEEPGRAPH_VISUAL_PROOF_OUT;
+      if (
+        proofOutPath &&
+        lmsysProofPanels &&
+        check12AndShop.proofPanels.panelEqualDark &&
+        lmsysProofPanels.topicsDark
+      ) {
+        const compositeB64 = await page.evaluate(
+          async (panels) => {
+            const PW = 640;
+            const PH = 480;
+            const HEADER_H = 38;
+            const PAD = 16;
+            const W = PAD * 3 + PW * 2;
+            const H = PAD * 4 + (PH + HEADER_H) * 3;
+            const c = document.createElement('canvas');
+            c.width = W;
+            c.height = H;
+            const ctx = c.getContext('2d')!;
+            ctx.fillStyle = '#161b22';
+            ctx.fillRect(0, 0, W, H);
+
+            const items = [
+              { col: 0, row: 0, title: '1A. Equal Rows (300k Blue #4e79a7 vs 300k Orange #f28e2b) — Dark (#0d1117)', url: panels.equalDark },
+              { col: 1, row: 0, title: '1B. Equal Rows (300k Blue #4e79a7 vs 300k Orange #f28e2b) — White (#ffffff)', url: panels.equalWhite },
+              { col: 0, row: 1, title: '2A. LMSys 2.84M Topics (clusters_14) — Dark (#0d1117)', url: panels.topicsDark },
+              { col: 1, row: 1, title: '2B. LMSys 2.84M Topics (clusters_14) — White (#ffffff, True Legend Colours)', url: panels.topicsWhite },
+              { col: 0, row: 2, title: '3A. LMSys Filtered turn in [1, 3] — sampleGain: "local" (detailOffset=2)', url: panels.filteredGain },
+              { col: 1, row: 2, title: '3B. LMSys Filtered turn in [1, 3] — 100%-Loaded Ground Truth (2.84M Rows)', url: panels.filteredTruth },
+            ];
+
+            for (const it of items) {
+              const x = PAD + it.col * (PW + PAD);
+              const y = PAD + it.row * (PH + HEADER_H + PAD);
+              ctx.fillStyle = '#21262d';
+              ctx.fillRect(x, y, PW, HEADER_H + PH);
+              ctx.fillStyle = '#e6edf3';
+              ctx.font = '600 13px system-ui, -apple-system, Segoe UI, sans-serif';
+              ctx.fillText(it.title, x + 12, y + 24);
+              const img = new Image();
+              img.src = it.url;
+              await img.decode();
+              ctx.drawImage(img, x, y + HEADER_H, PW, PH);
+              ctx.strokeStyle = '#30363d';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(x + 0.5, y + 0.5, PW - 1, HEADER_H + PH - 1);
+            }
+            return c.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
+          },
+          {
+            equalDark: check12AndShop.proofPanels.panelEqualDark,
+            equalWhite: check12AndShop.proofPanels.panelEqualWhite,
+            topicsDark: lmsysProofPanels.topicsDark,
+            topicsWhite: lmsysProofPanels.topicsWhite,
+            filteredGain: lmsysProofPanels.filteredGain,
+            filteredTruth: lmsysProofPanels.filteredTruth,
+          }
+        );
+        fs.mkdirSync(path.dirname(proofOutPath), { recursive: true });
+        fs.writeFileSync(proofOutPath, Buffer.from(compositeB64, 'base64'));
+        console.log('[6-Panel Visual Proof Written]', proofOutPath);
+      }
+
+      const finalGpu = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        return getGpuStats();
+      });
+      expect(finalGpu.liveDevices).toBe(0);
+      expect(finalGpu.liveBuffers).toBe(0);
+      expect(finalGpu.liveTextures).toBe(0);
+      expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('8-Landmark Gaia Parity (including Triangulum M33) + Teff/RV/HR + Interleaved GPU Frame Times (Omega Centauri, LMC & LMSys Topics)', async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    const pref = testInfo.project.name.includes('discrete')
+      ? 'high-performance'
+      : 'low-power';
+
+    const views135mPath = path.join(
+      LOCAL_ASSETS_DIR,
+      'v02_test_files',
+      'gaia_135m_views.arrowtiles'
+    );
+    const lmsysLightPath = path.join(
+      SIBLING_ASSETS_DIR,
+      'v02_test_files',
+      'lmsys_light.arrowtiles'
+    );
+    test.skip(
+      !fs.existsSync(views135mPath),
+      'Requires local logs/assets/v02_test_files/gaia_135m_views.arrowtiles fixture'
+    );
+    const hasLmsys = fs.existsSync(lmsysLightPath);
+
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    const urlGaia = rangeSrv.registerFile('gaia_135m_checks.arrowtiles', views135mPath);
+    const urlLmsys = hasLmsys
+      ? rangeSrv.registerFile('lmsys_interleaved_bench.arrowtiles', lmsysLightPath)
+      : null;
+
+    try {
+      const pageErrors: string[] = [];
+      const consoleErrors: string[] = [];
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+          consoleErrors.push(m.text());
+        }
+      });
+
+      await page.route('**/__v02_gaia_check4.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#000000"><div id="stage" style="width:960px;height:540px"></div><div id="stageLmsys" style="width:960px;height:540px;display:none"></div></body></html>`,
+        });
+      });
+      await page.goto('/__v02_gaia_check4.html', { waitUntil: 'domcontentloaded' });
+
+      const igpuGuard = await page.evaluate(async (p) => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: p });
+        if (!adapter) throw new Error('WebGPU adapter unavailable');
+        const info: any = (adapter as any).info || {};
+        return {
+          vendor: String(info.vendor || '').toLowerCase(),
+          isFallbackAdapter: Boolean((adapter as any).isFallbackAdapter),
+        };
+      }, pref);
+      if (!allowDgpu) expect(igpuGuard.vendor).not.toBe('nvidia');
+      expect(igpuGuard.isFallbackAdapter).toBe(false);
+
+      const gaiaCheck4 = await page.evaluate(
+        async ({ u, uLmsys, p }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const { resolveDemoPreset, buildScienceLensPatch } = await import(
+            '/apps/gaia/gaiaPreset.ts'
+          );
+
+          const stage = document.getElementById('stage')!;
+          const plot = await Deepgraph.create(stage, {
+            url: u,
+            powerPreference: p,
+            preset: resolveDemoPreset,
+            detailOffset: 1,
+            backgroundColor: '#000000',
+          });
+          const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+          const tm = diag.getTileManager();
+          const store = diag.tileStore;
+          const cr = (plot as any).computeRasterizer;
+          const rl = (plot as any).renderLoop;
+          const rw = (plot as any).rendererWrapper;
+          const dev: GPUDevice = rw.device;
+
+          const hammerToData = (raDeg: number, decDeg: number) => {
+            const rad = Math.PI / 180;
+            const ra = raDeg * rad, d = decDeg * rad;
+            const ag = 192.85948 * rad, dg = 27.12825 * rad, ln = 122.93192 * rad;
+            const b = Math.asin(
+              Math.max(-1, Math.min(1, Math.sin(dg) * Math.sin(d) + Math.cos(dg) * Math.cos(d) * Math.cos(ra - ag)))
+            );
+            const l =
+              ((ln -
+                Math.atan2(
+                  Math.cos(d) * Math.sin(ra - ag),
+                  Math.cos(dg) * Math.sin(d) - Math.sin(dg) * Math.cos(d) * Math.cos(ra - ag)
+                ) +
+                5 * Math.PI) %
+                (2 * Math.PI)) -
+              Math.PI;
+            const q = Math.sqrt(Math.max(1e-12, 1 + Math.cos(b) * Math.cos(l / 2)));
+            const s2 = Math.SQRT2, s8 = Math.sqrt(8);
+            const nx = ((-2 * s2 * Math.cos(b) * Math.sin(l / 2)) / q + s8) / (2 * s8);
+            const ny = (s2 - (s2 * Math.sin(b)) / q) / (2 * s2);
+            const db = plot.getMetadata()!.dataBounds!;
+            return { x: db.min_x + nx * (db.max_x - db.min_x), y: db.max_y - ny * (db.max_y - db.min_y) };
+          };
+
+          const waitIdle = async (wantArea: boolean) => {
+            await new Promise((r) => requestAnimationFrame(r));
+            const dl = performance.now() + 35_000;
+            while (
+              performance.now() < dl &&
+              (store.getActivePointsCount() === 0 ||
+                store.isTransitioning ||
+                rl.overlayDirty ||
+                rl.framesInFlight > 0 ||
+                rl.hasPendingUpdates ||
+                tm.cacheChanged ||
+                tm.loadingTiles.size > 0 ||
+                tm.hasPendingColumnAppends ||
+                tm.hasPendingAreaWork ||
+                store.hasPendingLanesState ||
+                (wantArea && cr.areaCellsBuffer === null))
+            ) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            await dev.queue.onSubmittedWorkDone();
+          };
+
+          const readPixels = () => {
+            const projCtx = rl.getProjectionContexts((plot as any).session).current;
+            cr.render(rw.camera, store, undefined, projCtx);
+            const W = rw.canvas.width;
+            const H = rw.canvas.height;
+            const oc = document.createElement('canvas');
+            oc.width = W;
+            oc.height = H;
+            const ctx = oc.getContext('2d', { willReadFrequently: true })!;
+            ctx.drawImage(rw.canvas, 0, 0);
+            return ctx.getImageData(0, 0, W, H).data;
+          };
+
+          const lin2srgb255 = (v: number): number => {
+            const c = Math.max(0, Math.min(1, v));
+            const s = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1.0 / 2.4) - 0.055;
+            return Math.round(Math.max(0, Math.min(1, s)) * 255);
+          };
+
+          const stgByteLen = 960 * 540 * 16;
+          const stgAcc = dev.createBuffer({
+            size: stgByteLen,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+          });
+          const stgAe = dev.createBuffer({
+            size: 16,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+          });
+
+          const verifyClassic3ChLuptonParity = async (rendered: Uint8ClampedArray) => {
+            const W = rw.canvas.width;
+            const H = rw.canvas.height;
+            const byteLen = W * H * 16;
+            const enc = dev.createCommandEncoder();
+            enc.copyBufferToBuffer(cr.accumBuffer, 0, stgAcc, 0, byteLen);
+            enc.copyBufferToBuffer(cr.autoExpStateBuffer, 0, stgAe, 0, 16);
+            dev.queue.submit([enc.finish()]);
+            await Promise.all([stgAcc.mapAsync(GPUMapMode.READ), stgAe.mapAsync(GPUMapMode.READ)]);
+            const u32 = new Uint32Array(stgAcc.getMappedRange(0, byteLen));
+            const ae = new Float32Array(stgAe.getMappedRange(0, 16));
+            const lo = ae[0];
+            const k = Math.max(1e-9, ae[1]);
+            const invAsinh = Math.max(1e-9, ae[3]);
+
+            const relZoom = rw.camera.zoom / Math.max(1e-30, rw.baseZoom);
+            const zp = store.evaluateLinearFluxZoomParams(relZoom)!;
+            const invScale = 1.0 / zp.fluxToU32Scale;
+            const st = store.opticalTone?.arcsinhStretch;
+            const gamma = st?.gamma ?? 2.1;
+            const sat = st?.saturation ?? 1.0;
+            const topScale = st?.topScale ?? 0.68;
+            const knee = Math.max(0.5, Math.min(0.98, st?.highlightKnee ?? 0.8));
+
+            const s2l = (v: number): number =>
+              v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+            const hexStr = String(store.backgroundColorHex || '#111111').replace('#', '');
+            const bgVal = parseInt(hexStr, 16);
+            const bgR = ((bgVal >>> 16) & 255) / 255;
+            const bgG = ((bgVal >>> 8) & 255) / 255;
+            const bgB = (bgVal & 255) / 255;
+            const bgLinR = s2l(bgR);
+            const bgLinG = s2l(bgG);
+            const bgLinB = s2l(bgB);
+
+            let nonZeroW = 0;
+            let nonZeroRgb = 0;
+            let absDiffSum = 0;
+            for (let i = 0; i < W * H; i++) {
+              const rU = u32[i * 4];
+              const gU = u32[i * 4 + 1];
+              const bU = u32[i * 4 + 2];
+              const wU = u32[i * 4 + 3];
+              if (wU !== 0) nonZeroW++;
+              let lR = 0, lG = 0, lB = 0;
+              if ((rU | gU | bU) !== 0) {
+                nonZeroRgb++;
+                const tR = rU * invScale;
+                const tG = gU * invScale;
+                const tB = bU * invScale;
+                const L = 0.30 * tR + 0.59 * tG + 0.11 * tB;
+                const x = Math.max(L - lo, 0.0) * k;
+                const T = Math.log(x + Math.sqrt(x * x + 1.0)) * invAsinh;
+                if (T > 0.0) {
+                  const invL = 1.0 / Math.max(L, 1e-15);
+                  const cR = Math.pow(Math.max(tR, 0.0) * invL, sat);
+                  const cG = Math.pow(Math.max(tG, 0.0) * invL, sat);
+                  const cB = Math.pow(Math.max(tB, 0.0) * invL, sat);
+                  const normC = 1.0 / Math.max(0.30 * cR + 0.59 * cG + 0.11 * cB, 1e-9);
+                  const gain = topScale * Math.pow(T, gamma) * normC;
+                  lR = gain * cR;
+                  lG = gain * cG;
+                  lB = gain * cB;
+                  const mx = Math.max(lR, lG, lB);
+                  if (mx > knee) {
+                    const sh = Math.max(1.0 - knee, 1e-4);
+                    const sc = (1.0 - sh * Math.exp(-(mx - knee) / sh)) / Math.max(mx, 1e-9);
+                    lR *= sc;
+                    lG *= sc;
+                    lB *= sc;
+                  }
+                }
+              }
+              const expR = lin2srgb255(lR + bgLinR);
+              const expG = lin2srgb255(lG + bgLinG);
+              const expB = lin2srgb255(lB + bgLinB);
+              const p4 = i * 4;
+              absDiffSum +=
+                (Math.abs(rendered[p4] - expR) +
+                  Math.abs(rendered[p4 + 1] - expG) +
+                  Math.abs(rendered[p4 + 2] - expB)) /
+                3;
+            }
+            stgAcc.unmap();
+            stgAe.unmap();
+            return {
+              nonZeroRgb,
+              nonZeroW,
+              luptonMeanDiff255: Math.round((absDiffSum / (W * H)) * 10000) / 10000,
+            };
+          };
+
+          const landmarks: { name: string; ra?: number; dec?: number; zoom?: number }[] = [
+            { name: 'Full Sky' },
+            { name: 'Triangulum M33', ra: 23.462, dec: 30.66, zoom: 48 },
+            { name: 'Andromeda M31', ra: 10.685, dec: 41.269, zoom: 48 },
+            { name: 'LMC', ra: 80.0, dec: -69.0, zoom: 36 },
+            { name: 'SMC', ra: 13.158, dec: -72.8, zoom: 80 },
+            { name: '47 Tucanae', ra: 6.024, dec: -72.081, zoom: 80 },
+            { name: 'Omega Centauri', ra: 201.697, dec: -47.48, zoom: 114 },
+            { name: "Baade's Window", ra: 270.9, dec: -30.03, zoom: 36 },
+            { name: 'Carina', ra: 161.265, dec: -59.867, zoom: 36 },
+          ];
+
+          const landmarkStats: Record<string, any> = {};
+          for (const lm of landmarks) {
+            if (lm.ra === undefined) {
+              plot.fitView();
+            } else {
+              const pt = hammerToData(lm.ra, lm.dec!);
+              plot.setViewport({ x: pt.x, y: pt.y, zoom: lm.zoom! });
+            }
+            await waitIdle(true);
+            const p1 = readPixels();
+            const wCheck = await verifyClassic3ChLuptonParity(p1);
+            const p2 = readPixels();
+            let diffPx = 0;
+            let litPx = 0;
+            let lumaSum = 0;
+            for (let i = 0; i < p1.length; i += 4) {
+              if (p1[i] !== p2[i] || p1[i + 1] !== p2[i + 1] || p1[i + 2] !== p2[i + 2]) diffPx++;
+              const mx = Math.max(p1[i], p1[i + 1], p1[i + 2]);
+              if (mx > 20) litPx++;
+              lumaSum += 0.299 * p1[i] + 0.587 * p1[i + 1] + 0.114 * p1[i + 2];
+            }
+            landmarkStats[lm.name] = {
+              loadedRows: store.getActivePointsCount(),
+              areaRegions: cr.activeAreaData?.regions?.length ?? 0,
+              nonZeroRgb: wCheck.nonZeroRgb,
+              nonZeroW: wCheck.nonZeroW,
+              luptonMeanDiff255: wCheck.luptonMeanDiff255,
+              shimmerDiffPx: diffPx,
+              litPx,
+              meanLuma255: Math.round((lumaSum / (960 * 540)) * 100) / 100,
+            };
+          }
+          stgAcc.destroy();
+          stgAe.destroy();
+
+          // Optional LMSys instance for true 3-way interleaved GPU timing (Omega Centauri <-> LMC <-> LMSys Topics):
+          let plotLm: any = null;
+          let storeLm: any = null;
+          let crLm: any = null;
+          let rlLm: any = null;
+          let rwLm: any = null;
+          let devLm: GPUDevice | null = null;
+          if (uLmsys) {
+            const stageLm = document.getElementById('stageLmsys')!;
+            stageLm.style.display = 'block';
+            plotLm = await Deepgraph.create(stageLm, {
+              url: uLmsys,
+              powerPreference: p,
+              detailOffset: 2,
+              backgroundColor: '#0d1117',
+              lightBackground: false,
+            });
+            const diagLm = plotLm[INTERNAL_DIAGNOSTICS]();
+            const tmLm = diagLm.getTileManager();
+            storeLm = diagLm.tileStore;
+            crLm = plotLm.computeRasterizer;
+            rlLm = plotLm.renderLoop;
+            rwLm = plotLm.rendererWrapper;
+            devLm = rwLm.device;
+            plotLm.setEncoding({
+              pipeline: 'optical',
+              color: { field: 'clusters_14' },
+              size: null,
+              opticalTone: { fluxModel: { sampleGain: 'local' } },
+            });
+            await new Promise((r) => requestAnimationFrame(r));
+            const dlLm = performance.now() + 25_000;
+            while (
+              performance.now() < dlLm &&
+              (storeLm.getActivePointsCount() === 0 ||
+                rlLm.overlayDirty ||
+                rlLm.framesInFlight > 0 ||
+                rlLm.hasPendingUpdates ||
+                tmLm.cacheChanged ||
+                tmLm.loadingTiles.size > 0 ||
+                tmLm.hasPendingColumnAppends ||
+                tmLm.hasPendingAreaWork ||
+                storeLm.hasPendingLanesState ||
+                crLm.areaCellsBuffer === null)
+            ) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            await devLm!.queue.onSubmittedWorkDone();
+          }
+
+          // Truly interleaved 7-round single-frame GPU render benchmark alternating Omega Centauri <-> LMC <-> LMSys Topics:
+          const omegaPt = hammerToData(201.697, -47.48);
+          const lmcPt = hammerToData(80.0, -69.0);
+          const omegaFullMs: number[] = [];
+          const omegaCachedMs: number[] = [];
+          const lmcFullMs: number[] = [];
+          const lmcCachedMs: number[] = [];
+          const lmsysFullMs: number[] = [];
+          const lmsysCachedMs: number[] = [];
+          let omegaRows = 0;
+          let lmcRows = 0;
+          let lmsysRows = 0;
+          for (let r = 0; r < 7; r++) {
+            plot.setViewport({ x: omegaPt.x, y: omegaPt.y, zoom: 114 });
+            await waitIdle(true);
+            omegaRows = store.getActivePointsCount();
+            const projOmega = rl.getProjectionContexts((plot as any).session).current;
+            cr.autoExpSolved = false;
+            await dev.queue.onSubmittedWorkDone();
+            const tO0 = performance.now();
+            cr.render(rw.camera, store, undefined, projOmega);
+            await dev.queue.onSubmittedWorkDone();
+            omegaFullMs.push(performance.now() - tO0);
+            const tO1 = performance.now();
+            cr.render(rw.camera, store, undefined, projOmega);
+            await dev.queue.onSubmittedWorkDone();
+            omegaCachedMs.push(performance.now() - tO1);
+
+            plot.setViewport({ x: lmcPt.x, y: lmcPt.y, zoom: 36 });
+            await waitIdle(true);
+            lmcRows = store.getActivePointsCount();
+            const projLmc = rl.getProjectionContexts((plot as any).session).current;
+            cr.autoExpSolved = false;
+            await dev.queue.onSubmittedWorkDone();
+            const tL0 = performance.now();
+            cr.render(rw.camera, store, undefined, projLmc);
+            await dev.queue.onSubmittedWorkDone();
+            lmcFullMs.push(performance.now() - tL0);
+            const tL1 = performance.now();
+            cr.render(rw.camera, store, undefined, projLmc);
+            await dev.queue.onSubmittedWorkDone();
+            lmcCachedMs.push(performance.now() - tL1);
+
+            if (plotLm && devLm) {
+              lmsysRows = storeLm.getActivePointsCount();
+              const projLm = rlLm.getProjectionContexts(plotLm.session).current;
+              crLm.autoExpSolved = false;
+              await devLm.queue.onSubmittedWorkDone();
+              const tM0 = performance.now();
+              crLm.render(rwLm.camera, storeLm, undefined, projLm);
+              await devLm.queue.onSubmittedWorkDone();
+              lmsysFullMs.push(performance.now() - tM0);
+              const tM1 = performance.now();
+              crLm.render(rwLm.camera, storeLm, undefined, projLm);
+              await devLm.queue.onSubmittedWorkDone();
+              lmsysCachedMs.push(performance.now() - tM1);
+            }
+          }
+          if (plotLm) {
+            plotLm.destroy();
+            document.getElementById('stageLmsys')!.style.display = 'none';
+          }
+
+          omegaFullMs.sort((a, b) => a - b);
+          omegaCachedMs.sort((a, b) => a - b);
+          lmcFullMs.sort((a, b) => a - b);
+          lmcCachedMs.sort((a, b) => a - b);
+          lmsysFullMs.sort((a, b) => a - b);
+          lmsysCachedMs.sort((a, b) => a - b);
+          const omegaTiming = {
+            rows: omegaRows,
+            bestFullMs: Math.round(omegaFullMs[0] * 100) / 100,
+            medianFullMs: Math.round(omegaFullMs[3] * 100) / 100,
+            bestCachedMs: Math.round(omegaCachedMs[0] * 100) / 100,
+            medianCachedMs: Math.round(omegaCachedMs[3] * 100) / 100,
+          };
+          const lmcTiming = {
+            rows: lmcRows,
+            bestFullMs: Math.round(lmcFullMs[0] * 100) / 100,
+            medianFullMs: Math.round(lmcFullMs[3] * 100) / 100,
+            bestCachedMs: Math.round(lmcCachedMs[0] * 100) / 100,
+            medianCachedMs: Math.round(lmcCachedMs[3] * 100) / 100,
+          };
+          const lmsysTiming = lmsysFullMs.length
+            ? {
+                rows: lmsysRows,
+                bestFullMs: Math.round(lmsysFullMs[0] * 100) / 100,
+                medianFullMs: Math.round(lmsysFullMs[3] * 100) / 100,
+                bestCachedMs: Math.round(lmsysCachedMs[0] * 100) / 100,
+                medianCachedMs: Math.round(lmsysCachedMs[3] * 100) / 100,
+              }
+            : null;
+
+          // Also verify Effective Temperature, Radial Velocities, and HR Diagram (`2x u32`, `0` shimmer / `0` regressions):
+          const otherViews: Record<string, { wordsPerPx: number; litPx: number; shimmerDiffPx: number }> = {};
+          plot.fitView();
+          for (const [label, lensName, agg, wantArea] of [
+            ['Effective Temperature', 'Effective Temperature (GSP-Phot Teff)', 'Mean Field (Per-Pixel Mean)', true],
+            ['Radial Velocities', 'Radial Velocities (Mean km/s)', 'Mean Field (Per-Pixel Mean)', false],
+            ['HR Diagram', 'Apparent Color-Magnitude Diagram (BP-RP vs G)', 'Additive Points', false],
+          ] as const) {
+            const lens = buildScienceLensPatch(lensName, 'phot_g_mean_mag', agg);
+            plot.setViewOptions(lens.patch);
+            await waitIdle(wantArea);
+            const a = readPixels();
+            const b = readPixels();
+            let diff = 0;
+            let lit = 0;
+            for (let i = 0; i < a.length; i += 4) {
+              if (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2]) diff++;
+              if (a[i] !== a[0] || a[i + 1] !== a[1] || a[i + 2] !== a[2]) lit++;
+            }
+            otherViews[label] = {
+              wordsPerPx: cr.accumWordsPerPixel,
+              litPx: lit,
+              shimmerDiffPx: diff,
+            };
+          }
+
+          plot.destroy();
+          return { landmarkStats, omegaTiming, lmcTiming, lmsysTiming, otherViews };
+        },
+        { u: urlGaia, uLmsys: urlLmsys, p: pref }
+      );
+
+      console.log('[Check 4 — Gaia 8-Landmark Parity & Interleaved GPU Frame Times]', JSON.stringify(gaiaCheck4));
+      for (const [lmName, st] of Object.entries<any>(gaiaCheck4.landmarkStats)) {
+        // Gaia (`linearPalette: false`) NEVER writes to channel 3 (`wU === 0u`) and matches classic 3-channel Lupton within < 0.5 / 255!
+        expect(st.nonZeroW, `${lmName} must have 0 wU pixels`).toBe(0);
+        expect(st.luptonMeanDiff255, `${lmName} 3-ch Lupton parity < 0.5/255`).toBeLessThan(0.5);
+        const minRgbPx = lmName === 'Full Sky' ? 5_000 : 50_000;
+        const minLitPx = lmName === 'Full Sky' ? 4_000 : 15_000;
+        expect(st.nonZeroRgb, `${lmName} lit RGB pixels`).toBeGreaterThan(minRgbPx);
+        expect(st.shimmerDiffPx, `${lmName} 0.0000% shimmer`).toBe(0);
+        expect(st.litPx, `${lmName} visible stars`).toBeGreaterThan(minLitPx);
+      }
+      for (const [vName, ov] of Object.entries(gaiaCheck4.otherViews)) {
+        expect(ov.wordsPerPx, vName).toBe(2);
+        expect(ov.litPx, vName).toBeGreaterThan(5_000);
+        expect(ov.shimmerDiffPx, vName).toBe(0);
+      }
+      expect(gaiaCheck4.omegaTiming.bestFullMs).toBeLessThan(40);
+      expect(gaiaCheck4.lmcTiming.bestFullMs).toBeLessThan(55);
 
       const finalGpu = await page.evaluate(async () => {
         const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');

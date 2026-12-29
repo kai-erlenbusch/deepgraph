@@ -524,6 +524,7 @@ export class PMTilesClient {
     private rowIdLane = -1;
     private allColLanes: number[] = [];
     catCols: string[] = [];
+    count1AreaMatch: { cells: number; gridLane: number } | null = null;
     mode2AreaMatches: Record<string, Mode2AreaGridMatch> = {};
     mode0SplitAreaMatches: Record<string, Mode0SplitAreaGridMatch> = {};
     mode0PlainAreaMatches: Record<string, Mode0SplitAreaGridMatch> = {};
@@ -750,6 +751,7 @@ export class PMTilesClient {
         this.placeLane = -1;
         this.rowIdLane = -1;
         this.allColLanes = [];
+        this.count1AreaMatch = null;
         this.mode2AreaMatches = {};
         this.mode0SplitAreaMatches = {};
         this.mode0PlainAreaMatches = {};
@@ -864,6 +866,7 @@ export class PMTilesClient {
         placeLaneIndex: number;
         rowIdLaneIndex: number;
         groupsColumnToLane: Record<string, number>;
+        count1AreaMatch?: { cells: number; gridLane: number } | null;
         mode2AreaMatches?: Record<string, Mode2AreaGridMatch>;
         mode0SplitAreaMatches?: Record<string, Mode0SplitAreaGridMatch>;
         mode0PlainAreaMatches?: Record<string, Mode0SplitAreaGridMatch>;
@@ -881,6 +884,14 @@ export class PMTilesClient {
         this.mode0PlainAreaMatches = params.mode0PlainAreaMatches
             ? { ...params.mode0PlainAreaMatches }
             : {};
+        const fallbackGrid =
+            Object.values(this.mode2AreaMatches)[0] ??
+            Object.values(this.mode0PlainAreaMatches)[0] ??
+            Object.values(this.mode0SplitAreaMatches)[0] ??
+            null;
+        this.count1AreaMatch =
+            params.count1AreaMatch ??
+            (fallbackGrid ? { cells: fallbackGrid.cells, gridLane: fallbackGrid.gridLane } : null);
         this.retainedAreaCols.clear();
         for (const col of Object.keys(this.mode2AreaMatches)) {
             this.retainedAreaCols.add(col);
@@ -901,6 +912,7 @@ export class PMTilesClient {
             .map((l) => l.index)
             .sort((a, b) => a - b);
         const mode2AreaColumns = Array.from(this.retainedAreaCols);
+        const hasAreaGrids = mode2AreaColumns.length > 0 || this.count1AreaMatch !== null;
 
         for (const worker of this.allWorkers) {
             const transfers: ArrayBuffer[] = [];
@@ -917,7 +929,7 @@ export class PMTilesClient {
                 };
             });
             worker.postMessage(
-                { action: 'init_lanes', lanes: workerLanes, mode2AreaColumns },
+                { action: 'init_lanes', lanes: workerLanes, mode2AreaColumns, hasAreaGrids },
                 transfers
             );
         }
@@ -1075,6 +1087,7 @@ export class PMTilesClient {
             const own = colorField ? this.getMode2AreaMatch(colorField) : null;
             const anyGrid =
                 own ??
+                this.count1AreaMatch ??
                 Object.values(this.mode2AreaMatches)[0] ??
                 Object.values(this.mode0PlainAreaMatches)[0] ??
                 Object.values(this.mode0SplitAreaMatches)[0] ??
@@ -3697,6 +3710,9 @@ function resetAreaBackoffForCols(
     shouldReset: (col: string) => boolean,
     clearAll: boolean
 ): void {
+    if (c.count1AreaMatch) {
+        clearExhaustedAreaBackoff(c, `s0:${c.count1AreaMatch.gridLane}:-1:-1`, clearAll);
+    }
     for (const [col, m] of Object.entries(c.mode2AreaMatches)) {
         if (shouldReset(col)) {
             clearExhaustedAreaBackoff(c, `${m.gridLane}:${m.sumLane}`, clearAll);
@@ -3812,7 +3828,13 @@ function commitAreaTileColumns(
     xyBuffer: ArrayBuffer | undefined,
     colBuffers: Record<string, ExtractedAreaColumnBuffer> | undefined
 ): void {
-    if (c.destroyed || c.allWorkers.length === 0 || c.retainedAreaCols.size === 0) return;
+    if (
+        c.destroyed ||
+        c.allWorkers.length === 0 ||
+        (!c.count1AreaMatch && c.retainedAreaCols.size === 0)
+    ) {
+        return;
+    }
     const transfers: ArrayBuffer[] = [];
     if (xyBuffer && xyBuffer.byteLength > 0) {
         c.tileAreaXyBytes.set(key, xyBuffer.byteLength);
@@ -3980,17 +4002,18 @@ function syncAreaGridsImpl(
         areaKind = 'mode0_split';
         cells = sMatch.cells;
         column = sMatch.splitColumn;
+        const gainMode: false | 'tile' | 'local' =
+            sMatch.pow10 === 0 && (spec.sampleGain === 'local' || spec.sampleGain === 'tile')
+                ? spec.sampleGain
+                : false;
         const cLane =
+            !gainMode &&
             spec.colorField &&
             Object.prototype.hasOwnProperty.call(sMatch.colorSumLaneByColumn, spec.colorField)
                 ? sMatch.colorSumLaneByColumn[spec.colorField]
                 : -1;
         // If colour is categorical/unsummarized (`cLane < 0`), smooth filled cells have no category colour;
         // only run when `sampleGain` is active!
-        const gainMode: false | 'tile' | 'local' =
-            sMatch.pow10 === 0 && (spec.sampleGain === 'local' || spec.sampleGain === 'tile')
-                ? spec.sampleGain
-                : false;
         if (cLane < 0 && !gainMode && sMatch.pow10 === 0 && spec.colorField) {
             const isCatColor = c.catCols.includes(spec.colorField);
             if (isCatColor) {

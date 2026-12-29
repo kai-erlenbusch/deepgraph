@@ -53,6 +53,7 @@ import {
     listMode0PlainAreaMatches,
     listMode0SplitAreaMatches,
     listMode2AreaMatches,
+    matchCount1AreaGrid,
     matchMode2AreaGrid,
     MAX_ZSTD_UNCOMPRESSED_BYTES,
     parseAreaGridAndSumTables,
@@ -2432,7 +2433,61 @@ describe('Any-Number-As-Light — Plain Weights, Count-1 Nullable Grids, Local S
             assert.ok(Math.abs(linCells[0] / rawCells[0] - srgbChannelToLinear(sR) / sR) < 1e-5);
             assert.ok(Math.abs(linCells[1] / rawCells[1] - srgbChannelToLinear(sG) / sG) < 1e-5);
             assert.ok(Math.abs(linCells[2] / rawCells[2] - srgbChannelToLinear(sB) / sB) < 1e-5);
+            // Refinement A: linearPalette=false stores remCount in .w, linearPalette=true stores colour-independent cellFlux in .w (>= 0, never < 0)!
+            assert.equal(rawCells[3], count[0]);
+            assert.ok(linCells[3] > 0);
+            assert.ok(Math.abs(linCells[0] / linCells[3] - srgbChannelToLinear(sR)) < 1e-5);
+            assert.ok(Math.abs(linCells[1] / linCells[3] - srgbChannelToLinear(sG)) < 1e-5);
+            assert.ok(Math.abs(linCells[2] / linCells[3] - srgbChannelToLinear(sB)) < 1e-5);
         }
+
+        // Verify dark Viridis purple (t=0) and bright Viridis yellow (t=1) cells with equal row weight
+        // produce IDENTICAL cellFlux in .w and exact linear legend RGB recovery (0 luminance blow-out!):
+        const twoCellGrid: DecodedSplitAreaGrid = {
+            cells: 2,
+            cellOffsets: new Uint32Array([0, 1, 2, 2, 2]),
+            binRanges: new Int16Array([0, 0]),
+            n: new Uint32Array([50, 50]),
+            flux: new Float64Array([50, 50]),
+            colorFlux: new Float64Array([0.0, 50.0]),
+            colorWeight: new Float64Array([50, 50]),
+            hasColorWeight: true,
+            byteLength: 128,
+        };
+        const virCells = computeMode0SplitAreaCells({
+            cells: 2,
+            splitColumn: 'w',
+            splitStep: 0,
+            pow10: 0,
+            linearPalette: true,
+            colorColumn: 'c',
+            colorMin: 0,
+            colorMax: 1,
+            invertColorScale: false,
+            colorScale: 'viridis',
+            brightCompression: false,
+            cap: 10.0,
+            g: 0,
+            ex: 1.0,
+            baseSigma: 0.42,
+            deepSigmaAdd: 0,
+            distinctAreaTiles: [{ z: 0, tx: 0, ty: 0, key: '0/0/0' }],
+            decodedGrids: new Map([['0/0/0', twoCellGrid]]),
+            renderedTileKeys: [],
+            tileRowsMap: new Map(),
+        });
+        assert.ok(virCells[3] > 0);
+        assert.equal(virCells[3], virCells[7], 'dark purple and bright yellow Viridis cells with equal count must have identical .w cellFlux');
+        const [v0r, v0g, v0b] = evaluateWorkerColorRampRgb(0, 'viridis');
+        assert.ok(Math.abs(virCells[0] / virCells[3] - srgbChannelToLinear(v0r)) < 1e-5);
+        assert.ok(Math.abs(virCells[1] / virCells[3] - srgbChannelToLinear(v0g)) < 1e-5);
+        assert.ok(Math.abs(virCells[2] / virCells[3] - srgbChannelToLinear(v0b)) < 1e-5);
+
+        // Count-only `"area"` grid (`sums: []`, pure-categorical v0.2 archive):
+        assert.deepEqual(
+            matchCount1AreaGrid({ cells: 32, grids: [{ lane: 4, sums: [] }] }),
+            { cells: 32, gridLane: 4 }
+        );
     });
 
     it('validates real lmsys_light.arrowtiles plain-weight & count-1 area grids when present locally', async () => {

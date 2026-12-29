@@ -3,6 +3,7 @@ import { EdgeOverlay, type EdgeLayerSlotName } from '../core/EdgeOverlay.ts';
 import {
     evaluatePointMatchesFilterCpu,
     FilterGpuResources,
+    hasNonGeoFilterClauses,
     MAX_LASSO_GPU_VERTICES,
     parseExactRowIdBigInt,
     parseOptionalRowId64,
@@ -980,6 +981,7 @@ export class ViewerLayer implements DeepgraphPlot {
         }
         this.filterResources.clearSlotBitmasks();
         this.computeRasterizer.clearAreaGridData();
+        this.computeRasterizer.resetAutoExposure();
         this.probedMarkerRowIdAllowed.clear();
         this.probedLabelRowIdAllowed.clear();
         this.userRowIdFilterHasAnyIds = false;
@@ -1122,7 +1124,10 @@ export class ViewerLayer implements DeepgraphPlot {
             return;
         }
         if (active) this.enableRowIdIndex = true;
-        else fr.clearEgoSlotBitmasks();
+        else {
+            fr.clearEgoSlotBitmasks();
+            this.syncActiveAreaHandover(true);
+        }
 
         try {
             const { masks: maskMap, hasEffectiveMask } =
@@ -1134,6 +1139,7 @@ export class ViewerLayer implements DeepgraphPlot {
             } else {
                 fr.clearEgoSlotBitmasks();
             }
+            this.syncActiveAreaHandover(true);
             this.renderLoop.markDirty();
         } catch {
             // Ignore expected worker teardown race
@@ -1632,6 +1638,7 @@ export class ViewerLayer implements DeepgraphPlot {
         );
         fr.bumpNonGeoFilterRevision();
         this.syncFilterExtraColumns(newlyRequestedCols);
+        this.syncActiveAreaHandover(true);
         this.renderLoop.markDirty();
     }
 
@@ -1657,9 +1664,11 @@ export class ViewerLayer implements DeepgraphPlot {
                 fr.clearUserSlotBitmasks();
                 eo.clearRowIdMasks(seq);
                 if (this.session) {
+                    this.syncActiveAreaHandover(true);
                     await this.session.setRowIdFilter(null);
                     if (this.destroyed || seq !== this.rowIdFilterSeq) return;
                     fr.clearUserSlotBitmasks();
+                    this.syncActiveAreaHandover(true);
                 }
             } else {
                 eo.setActiveRowIdFilterSeq(seq);
@@ -1697,6 +1706,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 (idx, s, key) => fr.writeUserSlotMaskSlices(idx, s, catBitsetMap.get(key)),
                 (idx) => fr.clearSingleUserSlotMask(idx)
             );
+            this.syncActiveAreaHandover(true);
 
             const staleSlots = (['static', 'pinnedEgo', 'hoverEgo'] as const).filter((slot) => {
                 const layer = this.getEdgeSlotLayer(slot);
@@ -1923,25 +1933,50 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!session) return;
         const activeArea = this.computeRasterizer.getActiveAreaData();
         if (clearOnMismatch && !activeArea) return;
-        const cf = this.tileStore.currentConfig.color.field;
-        const sf = this.tileStore.currentConfig.size.field;
-        const zp = this.tileStore.evaluateLinearFluxZoomParams(1.0);
-        const isCat = Boolean(this.tileStore.categoricalDictionaries[cf]?.length);
-        const ready = !this.tileStore.hasPendingLanesState;
+        const cfg = this.tileStore.currentConfig;
+        const xf = cfg.x.field;
+        const yf = cfg.y.field;
+        const cf = cfg.color.field;
+        let sf = cfg.size.field ?? '';
+        const isOrthoSpatial =
+            (xf === 'x_u16' && yf === 'y_u16') || (xf === 'y_u16' && yf === 'x_u16');
+        const isCat = Boolean(cf && this.tileStore.categoricalDictionaries[cf]?.length);
+        const hasRowFilter =
+            hasNonGeoFilterClauses(this.filterResources.currentFilter) ||
+            this.filterResources.hasSlotBitmask;
+        const relZoom =
+            this.rendererWrapper.camera.zoom /
+            Math.max(1e-30, this.rendererWrapper.baseZoom);
+        const zp = this.tileStore.evaluateLinearFluxZoomParams(relZoom);
+        const gainOnly = zp !== null && zp.pow10 === 0 && zp.sampleGain === 'local';
+        if (
+            gainOnly &&
+            (hasRowFilter || (sf && !session.getMode0SplitAreaMatch(sf, 0, cf)))
+        ) {
+            sf = '';
+        }
+        const ready =
+            isOrthoSpatial &&
+            !this.tileStore.isTransitioning &&
+            !this.tileStore.queuedAxes &&
+            !this.tileStore.hasPendingLanesState;
         const isM0 =
             ready &&
+            (!hasRowFilter || gainOnly) &&
             zp !== null &&
             (!isCat || (zp.pow10 === 0 && Boolean(zp.sampleGain))) &&
-            Boolean(session.getMode0SplitAreaMatch(sf ?? '', zp.pow10, cf));
+            Boolean(session.getMode0SplitAreaMatch(sf, zp.pow10, cf));
         const isM2 =
             ready &&
+            !hasRowFilter &&
+            !isCat &&
             !this.tileStore.isOpticalPipeline &&
             this.tileStore.computeMode === 2 &&
             Boolean(session.getMode2AreaMatch(cf));
         const matched =
             activeArea &&
             (isM0
-                ? activeArea.areaKind === 'mode0_split' && activeArea.column === (sf ?? '')
+                ? activeArea.areaKind === 'mode0_split' && activeArea.column === sf
                 : isM2 && (activeArea.areaKind ?? 'mode2') === 'mode2' && activeArea.column === cf)
                 ? activeArea
                 : null;
@@ -1950,6 +1985,9 @@ export class ViewerLayer implements DeepgraphPlot {
             this.computeRasterizer.clearAreaGridData();
             this.tileStore.applyAreaHandoverVisibility(null, false);
         } else if (!clearOnMismatch) {
+            if (activeArea && !matched) {
+                this.computeRasterizer.clearAreaGridData();
+            }
             this.tileStore.applyAreaHandoverVisibility(matched, isM0 || isM2);
         }
     }

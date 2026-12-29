@@ -163,8 +163,8 @@ fn splat_mean_pixel(px: i32, py: i32, tNorm: f32, rawWeight: u32) {
 }
 `;
 
-// Mode 0 True-Light Linear-Flux (3 x atomic<u32>, 12 B/px):
-// Order-independent commutative fixed-point RGB accumulation gated at 0xE0000000u (< 2^32)
+// Mode 0 True-Light Linear-Flux (4 x atomic<u32>, 16 B/px: [R, G, B, W]):
+// Order-independent commutative fixed-point RGBA/weight accumulation gated at 0xE0000000u (< 2^32)
 // so concurrent warps never wrap u32 and stationary frames exhibit 0.0000% shimmer.
 const SHARED_SPLATTING_LINEAR_FLUX_WGSL = /* wgsl */ `
 const LINEAR_FLUX_MAX_ACCUM: u32 = 3758096384u;
@@ -187,7 +187,7 @@ fn splat_linear_flux_ch(wordIdx: u32, addU: u32) {
     }
 }
 
-fn splat_linear_flux_pixel(px: i32, py: i32, scaledRgb: vec3<f32>) {
+fn splat_linear_flux_pixel(px: i32, py: i32, scaledRgba: vec4<f32>) {
     if (px < 0 || py < 0 || px >= i32(u.screenWidth) || py >= i32(u.screenHeight)) {
         return;
     }
@@ -195,16 +195,42 @@ fn splat_linear_flux_pixel(px: i32, py: i32, scaledRgb: vec3<f32>) {
     if (idx >= u.maxAccumPixels) {
         return;
     }
-    let rU = min(u32(max(0.0, scaledRgb.r + 0.5)), LINEAR_FLUX_MAX_STEP);
-    let gU = min(u32(max(0.0, scaledRgb.g + 0.5)), LINEAR_FLUX_MAX_STEP);
-    let bU = min(u32(max(0.0, scaledRgb.b + 0.5)), LINEAR_FLUX_MAX_STEP);
-    if ((rU | gU | bU) == 0u) {
+    let rU = min(u32(max(0.0, scaledRgba.r + 0.5)), LINEAR_FLUX_MAX_STEP);
+    let gU = min(u32(max(0.0, scaledRgba.g + 0.5)), LINEAR_FLUX_MAX_STEP);
+    let bU = min(u32(max(0.0, scaledRgba.b + 0.5)), LINEAR_FLUX_MAX_STEP);
+    let wU = min(u32(max(0.0, scaledRgba.w + 0.5)), LINEAR_FLUX_MAX_STEP);
+    if ((rU | gU | bU | wU) == 0u) {
         return;
     }
-    let base3 = idx * 3u;
-    splat_linear_flux_ch(base3, rU);
-    splat_linear_flux_ch(base3 + 1u, gU);
-    splat_linear_flux_ch(base3 + 2u, bU);
+    let base4 = idx * 4u;
+    if (wU > 0u) {
+        if (wU > 131072u && atomicLoad(&accumBuf[base4 + 3u]) >= LINEAR_FLUX_MAX_ACCUM) {
+            return;
+        }
+        let prevW = atomicAdd(&accumBuf[base4 + 3u], wU);
+        if (prevW >= LINEAR_FLUX_MAX_ACCUM) {
+            atomicSub(&accumBuf[base4 + 3u], wU);
+            return;
+        }
+        let effW = min(wU, LINEAR_FLUX_MAX_ACCUM - prevW);
+        var effR = rU;
+        var effG = gU;
+        var effB = bU;
+        if (effW < wU) {
+            atomicSub(&accumBuf[base4 + 3u], wU - effW);
+            let wRatio = f32(effW) / f32(wU);
+            effR = u32(round(f32(rU) * wRatio));
+            effG = u32(round(f32(gU) * wRatio));
+            effB = u32(round(f32(bU) * wRatio));
+        }
+        splat_linear_flux_ch(base4, effR);
+        splat_linear_flux_ch(base4 + 1u, effG);
+        splat_linear_flux_ch(base4 + 2u, effB);
+        return;
+    }
+    splat_linear_flux_ch(base4, rU);
+    splat_linear_flux_ch(base4 + 1u, gU);
+    splat_linear_flux_ch(base4 + 2u, bU);
 }
 `;
 
@@ -239,7 +265,7 @@ interface CachedSlotBindGroup {
 export class ComputeRasterizer {
     private rendererWrapper: Renderer;
     private maxSlots: number;
-    device!: GPUDevice;
+    private device!: GPUDevice;
     private context!: GPUCanvasContext;
     private canvasFormat!: GPUTextureFormat;
 
@@ -256,43 +282,43 @@ export class ComputeRasterizer {
     private ownsFilterResources = false;
     private allocatedUniformSlots: number;
 
-    uniformBuffer: GPUBuffer | null = null;
+    private uniformBuffer: GPUBuffer | null = null;
     private uniformArrayBuffer: ArrayBuffer;
     private uniformF32: Float32Array;
     private uniformU32: Uint32Array;
 
     private dummyStorageBuffer: GPUBuffer | null = null;
     private paletteBuffer: GPUBuffer | null = null;
-    accumBuffer: GPUBuffer | null = null;
+    private accumBuffer: GPUBuffer | null = null;
     private resolveBindGroup: GPUBindGroup | null = null;
     private slotBindGroups: (CachedSlotBindGroup | null)[];
 
-    areaBindGroupLayout: GPUBindGroupLayout | null = null;
-    areaPipelines: GPUComputePipeline[] | null = null;
-    areaCellsBuffer: GPUBuffer | null = null;
-    areaDispatchBuffer: GPUBuffer | null = null;
-    areaBindGroup: GPUBindGroup | null = null;
-    areaBindGroupFilterBuf: GPUBuffer | null = null;
-    activeAreaData: ResolvedMode2AreaData | null = null;
-    areaDispatchScratch = new ArrayBuffer(16384);
-    areaDispatchU32 = new Uint32Array(this.areaDispatchScratch);
-    areaDispatchF32 = new Float32Array(this.areaDispatchScratch);
+    private areaBindGroupLayout: GPUBindGroupLayout | null = null;
+    private areaPipelines: GPUComputePipeline[] | null = null;
+    private areaCellsBuffer: GPUBuffer | null = null;
+    private areaDispatchBuffer: GPUBuffer | null = null;
+    private areaBindGroup: GPUBindGroup | null = null;
+    private areaBindGroupFilterBuf: GPUBuffer | null = null;
+    private activeAreaData: ResolvedMode2AreaData | null = null;
+    private areaDispatchScratch = new ArrayBuffer(16384);
+    private areaDispatchU32 = new Uint32Array(this.areaDispatchScratch);
+    private areaDispatchF32 = new Float32Array(this.areaDispatchScratch);
 
-    private accumWordsPerPixel: 2 | 3 = 2;
-    public autoExpBindGroupLayout: GPUBindGroupLayout | null = null;
-    public autoExpPipelines: GPUComputePipeline[] | null = null;
-    public autoExpBlurBuffer: GPUBuffer | null = null;
-    public autoExpStateBuffer: GPUBuffer | null = null;
-    public autoExpBindGroup: GPUBindGroup | null = null;
-    public autoExpParamsBuf = new ArrayBuffer(64);
-    public autoExpParamsU32 = new Uint32Array(this.autoExpParamsBuf);
-    public autoExpParamsF32 = new Float32Array(this.autoExpParamsBuf);
-    public autoExpSolved = false;
-    public autoExpCamKey = '';
+    private accumWordsPerPixel: 2 | 4 = 2;
+    private autoExpBindGroupLayout: GPUBindGroupLayout | null = null;
+    private autoExpPipelines: GPUComputePipeline[] | null = null;
+    private autoExpBlurBuffer: GPUBuffer | null = null;
+    private autoExpStateBuffer: GPUBuffer | null = null;
+    private autoExpBindGroup: GPUBindGroup | null = null;
+    private autoExpParamsBuf = new ArrayBuffer(64);
+    private autoExpParamsU32 = new Uint32Array(this.autoExpParamsBuf);
+    private autoExpParamsF32 = new Float32Array(this.autoExpParamsBuf);
+    private autoExpSolved = false;
+    private autoExpCamKey = '';
 
-    width = 0;
-    height = 0;
-    maxAccumPixels = 0;
+    private width = 0;
+    private height = 0;
+    private maxAccumPixels = 0;
     private lastUploadedBgKey = '';
     private lastUploadedFluxKey = '';
     private initialized = false;
@@ -373,7 +399,7 @@ export class ComputeRasterizer {
         return true;
     }
 
-    private ensureScreenBuffers(wordsPerPixel: 2 | 3 = 2): void {
+    private ensureScreenBuffers(wordsPerPixel: 2 | 4 = 2): void {
         if (
             !this.device ||
             !this.uniformBuffer ||
@@ -391,7 +417,7 @@ export class ComputeRasterizer {
         const bytesPerPx = wordsPerPixel * 4;
         const maxBind = this.maxAccumBytes();
         const requestedBytes = w * h * bytesPerPx;
-        const needAutoExp = wordsPerPixel === 3;
+        const needAutoExp = wordsPerPixel === 4;
         if (
             w === this.width &&
             h === this.height &&
@@ -424,7 +450,7 @@ export class ComputeRasterizer {
         this.autoExpBindGroup = null;
 
         const alignedMaxBind = Math.floor(Number(maxBind) / bytesPerPx) * bytesPerPx;
-        const safeBytes = Math.max(24, Math.min(alignedMaxBind, requestedBytes));
+        const safeBytes = Math.max(32, Math.min(alignedMaxBind, requestedBytes));
         this.maxAccumPixels = Math.floor(safeBytes / bytesPerPx);
 
         this.accumBuffer = this.device.createBuffer({
@@ -806,7 +832,7 @@ fn norm_cdf_approx(z: f32) -> f32 {
     return select(1.0 - 0.5 * erfcVal, 0.5 * erfcVal, z < 0.0);
 }
 
-fn splat_linear_flux_point(fx: f32, fy: f32, sig: f32, scaledAmpRgb: vec3<f32>) {
+fn splat_linear_flux_point(fx: f32, fy: f32, sig: f32, scaledAmpRgba: vec4<f32>) {
     if (sig <= 0.45) {
         let px = fx - 0.5;
         let py = fy - 0.5;
@@ -814,10 +840,10 @@ fn splat_linear_flux_point(fx: f32, fy: f32, sig: f32, scaledAmpRgb: vec3<f32>) 
         let iy = i32(floor(py));
         let tx = px - f32(ix);
         let ty = py - f32(iy);
-        splat_linear_flux_pixel(ix, iy, scaledAmpRgb * ((1.0 - tx) * (1.0 - ty)));
-        splat_linear_flux_pixel(ix + 1, iy, scaledAmpRgb * (tx * (1.0 - ty)));
-        splat_linear_flux_pixel(ix, iy + 1, scaledAmpRgb * ((1.0 - tx) * ty));
-        splat_linear_flux_pixel(ix + 1, iy + 1, scaledAmpRgb * (tx * ty));
+        splat_linear_flux_pixel(ix, iy, scaledAmpRgba * ((1.0 - tx) * (1.0 - ty)));
+        splat_linear_flux_pixel(ix + 1, iy, scaledAmpRgba * (tx * (1.0 - ty)));
+        splat_linear_flux_pixel(ix, iy + 1, scaledAmpRgba * ((1.0 - tx) * ty));
+        splat_linear_flux_pixel(ix + 1, iy + 1, scaledAmpRgba * (tx * ty));
         return;
     }
 
@@ -837,7 +863,7 @@ fn splat_linear_flux_point(fx: f32, fy: f32, sig: f32, scaledAmpRgb: vec3<f32>) 
     let invSig = 1.0 / sig;
     let spanX = max(1e-6, norm_cdf_approx((f32(rawMaxX + 1) - fx) * invSig) - norm_cdf_approx((f32(rawMinX) - fx) * invSig));
     let spanY = max(1e-6, norm_cdf_approx((f32(rawMaxY + 1) - fy) * invSig) - norm_cdf_approx((f32(rawMinY) - fy) * invSig));
-    let normAmp = scaledAmpRgb / (spanX * spanY);
+    let normAmp = scaledAmpRgba / (spanX * spanY);
 
     var wxArr: array<f32, 26>;
     let countX = min(25, maxPx - minPx + 1);
@@ -1147,7 +1173,13 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         let sig = clamp(rawSig * u.pointSizeScale, 0.2, 12.0);
         let ampFactor = fDisp * ((rawSig / s0) * (rawSig / s0));
         let opMul = select(1.0, clamp(u.resolvedPointOpacity, 0.01, 1.0), u.resolvedPointOpacity >= 0.0) * fadeAlpha;
-        splat_linear_flux_point(fx, fy, sig, fluxCol * (ampFactor * opMul * palette.optFluxParams0.w));
+        let linW = select(0.0, 1.0, (u.extraFlags & 64u) != 0u);
+        splat_linear_flux_point(
+            fx,
+            fy,
+            sig,
+            vec4<f32>(fluxCol, linW) * (ampFactor * opMul * palette.optFluxParams0.w)
+        );
         return;
     }
 
@@ -1356,11 +1388,23 @@ fn linear_to_srgb_res(c: vec3<f32>) -> vec3<f32> {
     return clamp(select(1.055 * pow(p, vec3<f32>(1.0 / 2.4)) - 0.055, p * 12.92, p <= vec3<f32>(0.0031308)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn eval_arcsinh_stretch(L: f32) -> f32 {
+    if (L <= 0.0) {
+        return 0.0;
+    }
+    let lo = autoExpOut[0];
+    let k = max(1e-9, autoExpOut[1]);
+    let invAsinh = max(1e-9, autoExpOut[3]);
+    let expGain = max(0.02, palette.optStretch1.y);
+    let x = max(L - lo, 0.0) * expGain * k;
+    return log(x + sqrt(x * x + 1.0)) * invAsinh;
+}
+
 fn resolve_lupton_linear_rgb(idx: u32) -> vec3<f32> {
-    let base3 = idx * 3u;
-    let rU = accumBuf[base3];
-    let gU = accumBuf[base3 + 1u];
-    let bU = accumBuf[base3 + 2u];
+    let base4 = idx * 4u;
+    let rU = accumBuf[base4];
+    let gU = accumBuf[base4 + 1u];
+    let bU = accumBuf[base4 + 2u];
     if ((rU | gU | bU) == 0u) {
         return vec3<f32>(0.0);
     }
@@ -1368,15 +1412,7 @@ fn resolve_lupton_linear_rgb(idx: u32) -> vec3<f32> {
     let tRgb = vec3<f32>(f32(rU), f32(gU), f32(bU)) * invScale;
     let wv = vec3<f32>(0.30, 0.59, 0.11);
     let L = dot(tRgb, wv);
-    if (L <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let lo = autoExpOut[0];
-    let k = max(1e-9, autoExpOut[1]);
-    let invAsinh = max(1e-9, autoExpOut[3]);
-    let expGain = max(0.02, palette.optStretch1.y);
-    let x = max(L - lo, 0.0) * expGain * k;
-    let T = log(x + sqrt(x * x + 1.0)) * invAsinh;
+    let T = eval_arcsinh_stretch(L);
     if (T <= 0.0) {
         return vec3<f32>(0.0);
     }
@@ -1476,6 +1512,40 @@ fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
     }
 
     if (isLinearFlux0) {
+        let base4 = idx * 4u;
+        let wU = accumBuf[base4 + 3u];
+        if ((u.extraFlags & 64u) != 0u) {
+            if (wU == 0u) {
+                return emptyCol;
+            }
+            let L = 0.35 * f32(wU) * palette.optStretch1.x;
+            let T = eval_arcsinh_stretch(L);
+            if (T <= 0.0) {
+                return emptyCol;
+            }
+            let meanLin = clamp(
+                vec3<f32>(
+                    f32(accumBuf[base4]),
+                    f32(accumBuf[base4 + 1u]),
+                    f32(accumBuf[base4 + 2u])
+                ) / f32(wU),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0)
+            );
+            var col = linear_to_srgb_res(meanLin);
+            let sat = palette.optStretch0.y;
+            if (abs(sat - 1.0) > 1e-3) {
+                let colLuma = dot(col, vec3<f32>(0.299, 0.587, 0.114));
+                col = clamp(mix(vec3<f32>(colLuma), col, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
+            let gExp = clamp((palette.optStretch0.x / 2.1) * 0.55, 0.25, 2.5);
+            let cScale = (palette.optStretch0.z / 0.68) * 1.22;
+            let c = clamp(cScale * pow(T, gExp), 0.0, 1.0);
+            if (passKind == 1u) {
+                return vec4<f32>(mix(bg, mute_rgb(col), c * dimOp), 1.0);
+            }
+            return blend_cov_pass(bg, col, c, passKind);
+        }
         let linRgb = resolve_lupton_linear_rgb(idx);
         let bgLin = vec3<f32>(palette.optStretch1.z, palette.optStretch1.w, palette.bgColor.w);
         let srgbWithBg = linear_to_srgb_res(clamp(linRgb + bgLin, vec3<f32>(0.0), vec3<f32>(1.0)));
@@ -1830,7 +1900,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         const fluxParams = isLinearFluxMode0
             ? tileStore.evaluateLinearFluxZoomParams(relZoom)
             : null;
-        this.ensureScreenBuffers(fluxParams ? 3 : 2);
+        this.ensureScreenBuffers(fluxParams ? 4 : 2);
         if (
             !this.accumBuffer ||
             !this.resolveBindGroup ||
@@ -2295,17 +2365,28 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         const isOrthoSpatialAxes =
             (xAxis.field === 'x_u16' && yAxis.field === 'y_u16') ||
             (xAxis.field === 'y_u16' && yAxis.field === 'x_u16');
+        const hasRowFilter =
+            hasNonGeoFilterClauses(fr.currentFilter) || fr.hasSlotBitmask;
+        const gainOnly =
+            fluxParams !== null &&
+            fluxParams.pow10 === 0 &&
+            fluxParams.sampleGain === 'local';
         const baseAreaSpatialEligible =
             (!isCategorical || (fluxParams?.pow10 === 0 && Boolean(fluxParams.sampleGain))) &&
             isOrthoSpatialAxes &&
             !isTransitioning &&
             !tileStore.queuedAxes &&
-            !tileStore.hasPendingLanesState &&
-            !fr.hasSlotBitmask &&
-            !hasNonGeoFilterClauses(fr.currentFilter);
+            !tileStore.hasPendingLanesState;
         const isAreaMode2Eligible =
-            baseAreaSpatialEligible && !isCategorical && computeMode === 2 && !isOptical;
-        const isAreaMode0SplitEligible = baseAreaSpatialEligible && fluxParams !== null;
+            baseAreaSpatialEligible &&
+            !hasRowFilter &&
+            !isCategorical &&
+            computeMode === 2 &&
+            !isOptical;
+        const isAreaMode0SplitEligible =
+            baseAreaSpatialEligible &&
+            fluxParams !== null &&
+            (!hasRowFilter || gainOnly);
 
         if (!isAreaMode2Eligible && !isAreaMode0SplitEligible) {
             if (this.areaCellsBuffer || this.areaDispatchBuffer || this.activeAreaData) {
@@ -2317,6 +2398,7 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             resolvedPointOpacity >= 0.0
                 ? Math.max(0.01, Math.min(1.0, resolvedPointOpacity))
                 : 1.0;
+        const wantCount1Area = gainOnly && hasRowFilter;
         const areaGrid3D =
             this.activeAreaData &&
             this.areaCellsBuffer &&
@@ -2325,9 +2407,11 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 this.activeAreaData.column === colorField) ||
                 (isAreaMode0SplitEligible &&
                     this.activeAreaData.areaKind === 'mode0_split' &&
-                    this.activeAreaData.column === (sizeField ?? '')))
-                ? prepareAreaDispatch(
-                      this,
+                    (wantCount1Area
+                        ? this.activeAreaData.column === ''
+                        : this.activeAreaData.column === (sizeField ?? '') ||
+                          (gainOnly && this.activeAreaData.column === ''))))
+                ? this.prepareAreaDispatch(
                       xAxis,
                       yAxis,
                       camLeft,
@@ -2355,10 +2439,10 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         };
         const runArea = (passIdx: 0 | 1 | 2): boolean => {
             if (!areaGrid3D) return false;
-            const pipes = ensureAreaPipelines(this);
+            const pipes = this.ensureAreaPipelines();
             const areaPass = encoder.beginComputePass();
             areaPass.setPipeline(pipes[passIdx]);
-            areaPass.setBindGroup(0, getOrCreateAreaBindGroup(this, globalFilterBuf));
+            areaPass.setBindGroup(0, this.getOrCreateAreaBindGroup(globalFilterBuf));
             areaPass.dispatchWorkgroups(areaGrid3D[0], areaGrid3D[1], areaGrid3D[2]);
             areaPass.end();
             return true;
@@ -2384,8 +2468,11 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             p.end();
         };
 
+        const stAe = tileStore.opticalTone?.arcsinhStretch;
+        const stretchAeSig = `${stAe?.blackPoint ?? 0.8},${stAe?.whiteRange ?? 4.0},${stAe?.peakWeight ?? 0.6},${stAe?.stretchK ?? 0.4},${stAe?.maxK ?? 60.0}`;
+        const filterAeSig = `${fr.lastActiveFlags},${fr.lastUnselectedOpacity},${fr.nonGeoFilterRevision},${fr.maskContentGeneration},${fr.currentFilter ? JSON.stringify(fr.currentFilter) : ''}`;
         const aeCamKey = fluxParams
-            ? `${camera.position.x.toFixed(6)},${camera.position.y.toFixed(6)},${camera.zoom.toFixed(6)},${fluxParams.fluxToU32Scale},${opMul},${colorField},${sizeField},${fluxParams.sampleGain}`
+            ? `${camera.position.x.toFixed(6)},${camera.position.y.toFixed(6)},${camera.zoom.toFixed(6)},${fluxParams.fluxToU32Scale},${fluxParams.cap.toFixed(6)},${opMul},${pointSizeScale.toFixed(4)},${colorField},${sizeField},${fluxParams.sampleGain},${fluxParams.linearPalette ? 1 : 0},${areaGrid3D ? 1 : 0}|${stretchAeSig}|${filterAeSig}`
             : '';
 
         if (useTwoPassDim) {
@@ -2395,12 +2482,12 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 const aU = fluxParams.sampleGain ? false : runArea(1);
                 runSplat('main_selected');
                 const aS = runArea(2);
-                encodeAutoExposurePass(
-                    this,
+                this.encodeAutoExposurePass(
                     encoder,
                     aeCamKey,
                     tileStore,
                     fluxParams.fluxToU32Scale,
+                    Boolean(fluxParams.linearPalette),
                     activeSlots.length > 0 || aU || aS
                 );
             }
@@ -2421,12 +2508,12 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             const dispatchedArea = runArea(0);
 
             if (fluxParams) {
-                encodeAutoExposurePass(
-                    this,
+                this.encodeAutoExposurePass(
                     encoder,
                     aeCamKey,
                     tileStore,
                     fluxParams.fluxToU32Scale,
+                    Boolean(fluxParams.linearPalette),
                     activeSlots.length > 0 || dispatchedArea
                 );
             }
@@ -2446,6 +2533,11 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
 
         this.device.queue.submit([encoder.finish()]);
         return true;
+    }
+
+    public resetAutoExposure(): void {
+        this.autoExpSolved = false;
+        this.autoExpCamKey = '';
     }
 
     public getLiveGpuBytes(): number {
@@ -2495,24 +2587,23 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         this.areaBindGroup = null;
         this.initialized = false;
     }
-}
 
-function ensureAreaPipelines(r: ComputeRasterizer): GPUComputePipeline[] {
-    if (r.areaPipelines) return r.areaPipelines;
+    private ensureAreaPipelines(): GPUComputePipeline[] {
+        if (this.areaPipelines) return this.areaPipelines;
 
-    // 2 uniform buffers (0, 4) and 3 storage buffers (1, 2, 3 <= 8 universal WebGPU limit)
-    r.areaBindGroupLayout = r.device.createBindGroupLayout({
-        label: 'ComputeRasterizer_AreaBGL',
-        entries: [
-            compBglEntry(0, 'uniform', UNIFORM_BINDING_SIZE),
-            compBglEntry(1),
-            compBglEntry(2),
-            compBglEntry(3, 'storage'),
-            compBglEntry(4, 'uniform', GLOBAL_FILTER_UNIFORM_BYTES),
-        ],
-    });
+        // 2 uniform buffers (0, 4) and 3 storage buffers (1, 2, 3 <= 8 universal WebGPU limit)
+        this.areaBindGroupLayout = this.device.createBindGroupLayout({
+            label: 'ComputeRasterizer_AreaBGL',
+            entries: [
+                compBglEntry(0, 'uniform', UNIFORM_BINDING_SIZE),
+                compBglEntry(1),
+                compBglEntry(2),
+                compBglEntry(3, 'storage'),
+                compBglEntry(4, 'uniform', GLOBAL_FILTER_UNIFORM_BYTES),
+            ],
+        });
 
-    const areaShaderCode = /* wgsl */ `
+        const areaShaderCode = /* wgsl */ `
 ${SHARED_SLOT_UNIFORM_STRUCT_WGSL}
 
 @group(0) @binding(0) var<uniform> u: SlotUniforms;
@@ -2542,11 +2633,6 @@ fn area_impl(wid: vec3<u32>, lid: vec3<u32>, passKind: u32) {
     let camSpanY = max(1e-12, u.camTop - u.camBottom);
     let relWorldX = ((f32(px) + 0.5) / f32(u.screenWidth)) * camSpanX;
     let fromTopY = ((f32(py) + 0.5) / f32(u.screenHeight)) * camSpanY;
-
-    let activeFilterFlags = filterU.header.x;
-    if ((activeFilterFlags & 1u) == 0u && passKind == 1u) {
-        return;
-    }
 
     let axisX = (relWorldX - bitcast<f32>(areaDispatch[rBase + 5u])) * bitcast<f32>(areaDispatch[rBase + 6u]);
     let axisY = (fromTopY - bitcast<f32>(areaDispatch[rBase + 7u])) * bitcast<f32>(areaDispatch[rBase + 8u]);
@@ -2584,19 +2670,38 @@ fn area_impl(wid: vec3<u32>, lid: vec3<u32>, passKind: u32) {
 
     if (areaDispatch[3] == 1u && areaCells[i00 * 4u + 3u] < 0.0) {
         // Multiplicative sampleGain: accumBuf already contains only the current pass's
-        // point-filtered splats, so scale every non-zero pixel (including Gaussian spread wings
-        // straddling selection boundaries) without clipping at pixel-center inGeo.
+        // point-filtered splats (including slot bitmasks / ego focus in passKind 1), so scale
+        // all 4 non-zero channels without clipping at pixel-center inGeo.
         let idx = py * u.screenWidth + px;
         if (idx < u.maxAccumPixels) {
             let gain = w00 * areaCells[i00 * 4u] + w10 * areaCells[i10 * 4u] + w01 * areaCells[i01 * 4u] + w11 * areaCells[i11 * 4u];
-            let w3 = idx * 3u;
-            for (var ch = 0u; ch < 3u; ch = ch + 1u) {
-                let cur = atomicLoad(&accumBuf[w3 + ch]);
-                if (cur > 0u) {
-                    atomicStore(&accumBuf[w3 + ch], u32(min(round(f32(cur) * gain), 3758096384.0)));
+            let w4 = idx * 4u;
+            let c0 = atomicLoad(&accumBuf[w4]);
+            let c1 = atomicLoad(&accumBuf[w4 + 1u]);
+            let c2 = atomicLoad(&accumBuf[w4 + 2u]);
+            let c3 = atomicLoad(&accumBuf[w4 + 3u]);
+            let maxCur = max(max(c0, c1), max(c2, c3));
+            if (maxCur > 0u) {
+                let effGain = min(max(0.0, gain), 3758096384.0 / f32(maxCur));
+                if (c0 > 0u) {
+                    atomicStore(&accumBuf[w4], u32(min(round(f32(c0) * effGain), 3758096384.0)));
+                }
+                if (c1 > 0u) {
+                    atomicStore(&accumBuf[w4 + 1u], u32(min(round(f32(c1) * effGain), 3758096384.0)));
+                }
+                if (c2 > 0u) {
+                    atomicStore(&accumBuf[w4 + 2u], u32(min(round(f32(c2) * effGain), 3758096384.0)));
+                }
+                if (c3 > 0u) {
+                    atomicStore(&accumBuf[w4 + 3u], u32(min(round(f32(c3) * effGain), 3758096384.0)));
                 }
             }
         }
+        return;
+    }
+
+    let activeFilterFlags = filterU.header.x;
+    if ((activeFilterFlags & 1u) == 0u && passKind == 1u) {
         return;
     }
 
@@ -2627,8 +2732,13 @@ fn area_impl(wid: vec3<u32>, lid: vec3<u32>, passKind: u32) {
         let rLin = w00 * areaCells[b00] + w10 * areaCells[b10] + w01 * areaCells[b01] + w11 * areaCells[b11];
         let gLin = w00 * areaCells[b00 + 1u] + w10 * areaCells[b10 + 1u] + w01 * areaCells[b01 + 1u] + w11 * areaCells[b11 + 1u];
         let bLin = w00 * areaCells[b00 + 2u] + w10 * areaCells[b10 + 2u] + w01 * areaCells[b01 + 2u] + w11 * areaCells[b11 + 2u];
+        let wLin = w00 * areaCells[b00 + 3u] + w10 * areaCells[b10 + 3u] + w01 * areaCells[b01 + 3u] + w11 * areaCells[b11 + 3u];
         let scaleOverArea = bitcast<f32>(areaDispatch[rBase + 9u]);
-        splat_linear_flux_pixel(i32(px), i32(py), vec3<f32>(rLin, gLin, bLin) * scaleOverArea);
+        splat_linear_flux_pixel(
+            i32(px),
+            i32(py),
+            vec4<f32>(rLin, gLin, bLin, select(0.0, wLin, (u.extraFlags & 64u) != 0u)) * scaleOverArea
+        );
         return;
     }
 
@@ -2668,182 +2778,223 @@ fn area_selected(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocatio
 }
 `;
 
-    const areaModule = r.device.createShaderModule({
-        label: 'ComputeRasterizer_AreaShader',
-        code: areaShaderCode,
-    });
-    const areaLayout = r.device.createPipelineLayout({
-        bindGroupLayouts: [r.areaBindGroupLayout],
-    });
-    r.areaPipelines = (['area_main', 'area_unselected', 'area_selected'] as const).map((ep) =>
-        r.device.createComputePipeline({
-            layout: areaLayout,
-            compute: { module: areaModule, entryPoint: ep },
-        })
-    );
-    return r.areaPipelines;
-}
-
-function prepareAreaDispatch(
-    r: ComputeRasterizer,
-    xAxis: InternalAxisConfig,
-    yAxis: InternalAxisConfig,
-    camLeft: number,
-    camTop: number,
-    invCamSpanX: number,
-    invCamSpanY: number,
-    kernelRadius: number,
-    fluxToU32Scale = 0
-): [number, number, number] | null {
-    const data = r.activeAreaData;
-    if (!data || !r.areaCellsBuffer || data.regions.length === 0) return null;
-    const isSplitMode0 = data.areaKind === 'mode0_split' || data.cellsStride === 4;
-
-    const swapped = xAxis.field === 'y_u16';
-    const xDomSpan = Math.abs(xAxis.domain[1] - xAxis.domain[0]) < 1e-12 ? 1.0 : xAxis.domain[1] - xAxis.domain[0];
-    const xWorldScale = (xAxis.range[1] - xAxis.range[0]) / xDomSpan;
-    const yDomSpan = Math.abs(yAxis.domain[1] - yAxis.domain[0]) < 1e-12 ? 1.0 : yAxis.domain[1] - yAxis.domain[0];
-    const yWorldScale = (yAxis.range[1] - yAxis.range[0]) / yDomSpan;
-    const edgePx = (s: number, lim: number) => Math.max(0, Math.min(lim, Math.ceil(s - 0.5)));
-
-    const wKernel =
-        (kernelRadius >= 2.5 ? 15.0 : kernelRadius >= 1.5 ? 11.0 : kernelRadius >= 0.5 ? 7.0 : 3.0) *
-        8.0;
-    const cells = data.cells;
-    const reqWords = 4 + data.regions.length * 12;
-    if (reqWords > r.areaDispatchU32.length) {
-        r.areaDispatchScratch = new ArrayBuffer(Math.max(reqWords * 4, r.areaDispatchScratch.byteLength * 2));
-        r.areaDispatchU32 = new Uint32Array(r.areaDispatchScratch);
-        r.areaDispatchF32 = new Float32Array(r.areaDispatchScratch);
-    }
-    const u32 = r.areaDispatchU32;
-    const f32 = r.areaDispatchF32;
-    const W: number = r.width;
-    const H: number = r.height;
-    let visCount = 0;
-    let maxNx = 0;
-    let maxNy = 0;
-
-    for (let i = 0; i < data.regions.length; i++) {
-        const reg = data.regions[i];
-        const xn0 = swapped ? reg.normY0 : reg.normX0;
-        const xn1 = swapped ? reg.normY1 : reg.normX1;
-        const yn0 = swapped ? reg.normX0 : reg.normY0;
-        const yn1 = swapped ? reg.normX1 : reg.normY1;
-
-        const sxA = (xAxis.range[0] + (xn0 - xAxis.domain[0]) * xWorldScale - camLeft) * invCamSpanX * W;
-        const sxB = (xAxis.range[0] + (xn1 - xAxis.domain[0]) * xWorldScale - camLeft) * invCamSpanX * W;
-        const syA = (camTop - (yAxis.range[0] + (yn0 - yAxis.domain[0]) * yWorldScale)) * invCamSpanY * H;
-        const syB = (camTop - (yAxis.range[0] + (yn1 - yAxis.domain[0]) * yWorldScale)) * invCamSpanY * H;
-
-        const pxStart = edgePx(Math.min(sxA, sxB), W);
-        const pxEnd = edgePx(Math.max(sxA, sxB), W);
-        const pyStart = edgePx(Math.min(syA, syB), H);
-        const pyEnd = edgePx(Math.max(syA, syB), H);
-        if (pxStart >= pxEnd || pyStart >= pyEnd) continue;
-
-        const tileScale = 0.5 ** reg.z;
-        const rtcX = computeRtcAxis(xAxis, reg.tx * tileScale, reg.ty * tileScale, tileScale, false, camLeft);
-        const rtcY = computeRtcAxis(yAxis, reg.tx * tileScale, reg.ty * tileScale, tileScale, true, camTop);
-        if (Math.abs(rtcX.step) < 1e-30 || Math.abs(rtcY.step) < 1e-30) continue;
-
-        const cellWpx = Math.abs(rtcX.step * invCamSpanX * W) / cells;
-        const cellHpx = Math.abs(rtcY.step * invCamSpanY * H) / cells;
-        const rBase = 4 + visCount * 12;
-        u32[rBase] = pxStart >>> 0;
-        u32[rBase + 1] = pxEnd >>> 0;
-        u32[rBase + 2] = pyStart >>> 0;
-        u32[rBase + 3] = pyEnd >>> 0;
-        u32[rBase + 4] = reg.cellBaseIndex >>> 0;
-        f32[rBase + 5] = rtcX.base;
-        f32[rBase + 6] = 1.0 / rtcX.step;
-        f32[rBase + 7] = rtcY.base;
-        f32[rBase + 8] = 1.0 / rtcY.step;
-        f32[rBase + 9] = isSplitMode0
-            ? fluxToU32Scale / Math.max(1e-6, cellWpx * cellHpx)
-            : wKernel / Math.max(1.0, cellWpx * cellHpx);
-        const minCellX = Math.max(0, Math.min(cells - 1, Math.round(reg.qx0 * cells)));
-        const maxCellX = Math.max(minCellX + 1, Math.min(cells, Math.round(reg.qx1 * cells)));
-        const minCellY = Math.max(0, Math.min(cells - 1, Math.round(reg.qy0 * cells)));
-        const maxCellY = Math.max(minCellY + 1, Math.min(cells, Math.round(reg.qy1 * cells)));
-        u32[rBase + 10] = ((minCellX & 0xffff) | ((maxCellX & 0xffff) << 16)) >>> 0;
-        u32[rBase + 11] = ((minCellY & 0xffff) | ((maxCellY & 0xffff) << 16)) >>> 0;
-
-        const nx = Math.ceil((pxEnd - pxStart) / 16);
-        const ny = Math.ceil((pyEnd - pyStart) / 16);
-        if (nx > maxNx) maxNx = nx;
-        if (ny > maxNy) maxNy = ny;
-        visCount++;
-    }
-
-    if (visCount === 0 || maxNx === 0 || maxNy === 0) return null;
-
-    u32[0] = visCount >>> 0;
-    u32[1] = cells >>> 0;
-    u32[2] = swapped ? 1 : 0;
-    u32[3] = isSplitMode0 ? 1 : 0;
-
-    const byteLen = (4 + visCount * 12) * 4;
-    const alignedBytes = Math.max(64, (byteLen + 15) & ~15);
-    if (!r.areaDispatchBuffer || r.areaDispatchBuffer.size < alignedBytes) {
-        const growBytes = r.areaDispatchBuffer
-            ? Math.max(alignedBytes, Math.ceil((r.areaDispatchBuffer.size * 1.5) / 16) * 16)
-            : alignedBytes;
-        r.areaDispatchBuffer?.destroy();
-        r.areaDispatchBuffer = r.device.createBuffer({
-            label: 'ComputeRasterizer_AreaDispatch_U32',
-            size: growBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        const areaModule = this.device.createShaderModule({
+            label: 'ComputeRasterizer_AreaShader',
+            code: areaShaderCode,
         });
-        r.areaBindGroup = null;
-    }
-    r.device.queue.writeBuffer(r.areaDispatchBuffer, 0, r.areaDispatchScratch, 0, byteLen);
-    return [maxNx, maxNy, visCount];
-}
-
-function getOrCreateAreaBindGroup(
-    r: ComputeRasterizer,
-    globalFilterBuf: GPUBuffer
-): GPUBindGroup {
-    const pipes = ensureAreaPipelines(r);
-    void pipes;
-    if (r.areaBindGroup && r.areaBindGroupFilterBuf === globalFilterBuf) {
-        return r.areaBindGroup;
-    }
-    r.areaBindGroup = r.device.createBindGroup({
-        layout: r.areaBindGroupLayout!,
-        entries: [
-            bgEntry(0, r.uniformBuffer!, UNIFORM_BINDING_SIZE),
-            bgEntry(1, r.areaDispatchBuffer!),
-            bgEntry(2, r.areaCellsBuffer!),
-            bgEntry(3, r.accumBuffer!),
-            bgEntry(4, globalFilterBuf, GLOBAL_FILTER_UNIFORM_BYTES),
-        ],
-    });
-    r.areaBindGroupFilterBuf = globalFilterBuf;
-    return r.areaBindGroup;
-}
-
-function encodeAutoExposurePass(
-    r: ComputeRasterizer,
-    encoder: GPUCommandEncoder,
-    camKey: string,
-    tileStore: TileGpuStore,
-    fluxToU32Scale: number,
-    hasContent: boolean
-): void {
-    const dev = r.device;
-    const accum = r.accumBuffer;
-    const blur = r.autoExpBlurBuffer;
-    const state = r.autoExpStateBuffer;
-    if (!dev || !accum || !blur || !state) return;
-
-    if (!r.autoExpPipelines) {
-        r.autoExpBindGroupLayout = dev.createBindGroupLayout({
-            entries: [compBglEntry(0), compBglEntry(1, 'storage'), compBglEntry(2, 'storage')],
+        const areaLayout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.areaBindGroupLayout],
         });
-        const mod = dev.createShaderModule({
-            code: /* wgsl */ `
+        this.areaPipelines = (['area_main', 'area_unselected', 'area_selected'] as const).map(
+            (ep) =>
+                this.device.createComputePipeline({
+                    layout: areaLayout,
+                    compute: { module: areaModule, entryPoint: ep },
+                })
+        );
+        return this.areaPipelines;
+    }
+
+    private prepareAreaDispatch(
+        xAxis: InternalAxisConfig,
+        yAxis: InternalAxisConfig,
+        camLeft: number,
+        camTop: number,
+        invCamSpanX: number,
+        invCamSpanY: number,
+        kernelRadius: number,
+        fluxToU32Scale = 0
+    ): [number, number, number] | null {
+        const data = this.activeAreaData;
+        if (!data || !this.areaCellsBuffer || data.regions.length === 0) return null;
+        const isSplitMode0 = data.areaKind === 'mode0_split' || data.cellsStride === 4;
+
+        const swapped = xAxis.field === 'y_u16';
+        const xDomSpan =
+            Math.abs(xAxis.domain[1] - xAxis.domain[0]) < 1e-12
+                ? 1.0
+                : xAxis.domain[1] - xAxis.domain[0];
+        const xWorldScale = (xAxis.range[1] - xAxis.range[0]) / xDomSpan;
+        const yDomSpan =
+            Math.abs(yAxis.domain[1] - yAxis.domain[0]) < 1e-12
+                ? 1.0
+                : yAxis.domain[1] - yAxis.domain[0];
+        const yWorldScale = (yAxis.range[1] - yAxis.range[0]) / yDomSpan;
+        const edgePx = (s: number, lim: number) => Math.max(0, Math.min(lim, Math.ceil(s - 0.5)));
+
+        const wKernel =
+            (kernelRadius >= 2.5
+                ? 15.0
+                : kernelRadius >= 1.5
+                  ? 11.0
+                  : kernelRadius >= 0.5
+                    ? 7.0
+                    : 3.0) * 8.0;
+        const cells = data.cells;
+        const reqWords = 4 + data.regions.length * 12;
+        if (reqWords > this.areaDispatchU32.length) {
+            this.areaDispatchScratch = new ArrayBuffer(
+                Math.max(reqWords * 4, this.areaDispatchScratch.byteLength * 2)
+            );
+            this.areaDispatchU32 = new Uint32Array(this.areaDispatchScratch);
+            this.areaDispatchF32 = new Float32Array(this.areaDispatchScratch);
+        }
+        const u32 = this.areaDispatchU32;
+        const f32 = this.areaDispatchF32;
+        const W: number = this.width;
+        const H: number = this.height;
+        let visCount = 0;
+        let maxNx = 0;
+        let maxNy = 0;
+
+        for (let i = 0; i < data.regions.length; i++) {
+            const reg = data.regions[i];
+            const xn0 = swapped ? reg.normY0 : reg.normX0;
+            const xn1 = swapped ? reg.normY1 : reg.normX1;
+            const yn0 = swapped ? reg.normX0 : reg.normY0;
+            const yn1 = swapped ? reg.normX1 : reg.normY1;
+
+            const sxA =
+                (xAxis.range[0] + (xn0 - xAxis.domain[0]) * xWorldScale - camLeft) *
+                invCamSpanX *
+                W;
+            const sxB =
+                (xAxis.range[0] + (xn1 - xAxis.domain[0]) * xWorldScale - camLeft) *
+                invCamSpanX *
+                W;
+            const syA =
+                (camTop - (yAxis.range[0] + (yn0 - yAxis.domain[0]) * yWorldScale)) *
+                invCamSpanY *
+                H;
+            const syB =
+                (camTop - (yAxis.range[0] + (yn1 - yAxis.domain[0]) * yWorldScale)) *
+                invCamSpanY *
+                H;
+
+            const pxStart = edgePx(Math.min(sxA, sxB), W);
+            const pxEnd = edgePx(Math.max(sxA, sxB), W);
+            const pyStart = edgePx(Math.min(syA, syB), H);
+            const pyEnd = edgePx(Math.max(syA, syB), H);
+            if (pxStart >= pxEnd || pyStart >= pyEnd) continue;
+
+            const tileScale = 0.5 ** reg.z;
+            const rtcX = computeRtcAxis(
+                xAxis,
+                reg.tx * tileScale,
+                reg.ty * tileScale,
+                tileScale,
+                false,
+                camLeft
+            );
+            const rtcY = computeRtcAxis(
+                yAxis,
+                reg.tx * tileScale,
+                reg.ty * tileScale,
+                tileScale,
+                true,
+                camTop
+            );
+            if (Math.abs(rtcX.step) < 1e-30 || Math.abs(rtcY.step) < 1e-30) continue;
+
+            const cellWpx = Math.abs(rtcX.step * invCamSpanX * W) / cells;
+            const cellHpx = Math.abs(rtcY.step * invCamSpanY * H) / cells;
+            const rBase = 4 + visCount * 12;
+            u32[rBase] = pxStart >>> 0;
+            u32[rBase + 1] = pxEnd >>> 0;
+            u32[rBase + 2] = pyStart >>> 0;
+            u32[rBase + 3] = pyEnd >>> 0;
+            u32[rBase + 4] = reg.cellBaseIndex >>> 0;
+            f32[rBase + 5] = rtcX.base;
+            f32[rBase + 6] = 1.0 / rtcX.step;
+            f32[rBase + 7] = rtcY.base;
+            f32[rBase + 8] = 1.0 / rtcY.step;
+            f32[rBase + 9] = isSplitMode0
+                ? fluxToU32Scale / Math.max(1e-6, cellWpx * cellHpx)
+                : wKernel / Math.max(1.0, cellWpx * cellHpx);
+            const minCellX = Math.max(0, Math.min(cells - 1, Math.round(reg.qx0 * cells)));
+            const maxCellX = Math.max(minCellX + 1, Math.min(cells, Math.round(reg.qx1 * cells)));
+            const minCellY = Math.max(0, Math.min(cells - 1, Math.round(reg.qy0 * cells)));
+            const maxCellY = Math.max(minCellY + 1, Math.min(cells, Math.round(reg.qy1 * cells)));
+            u32[rBase + 10] = ((minCellX & 0xffff) | ((maxCellX & 0xffff) << 16)) >>> 0;
+            u32[rBase + 11] = ((minCellY & 0xffff) | ((maxCellY & 0xffff) << 16)) >>> 0;
+
+            const nx = Math.ceil((pxEnd - pxStart) / 16);
+            const ny = Math.ceil((pyEnd - pyStart) / 16);
+            if (nx > maxNx) maxNx = nx;
+            if (ny > maxNy) maxNy = ny;
+            visCount++;
+        }
+
+        if (visCount === 0 || maxNx === 0 || maxNy === 0) return null;
+
+        u32[0] = visCount >>> 0;
+        u32[1] = cells >>> 0;
+        u32[2] = swapped ? 1 : 0;
+        u32[3] = isSplitMode0 ? 1 : 0;
+
+        const byteLen = (4 + visCount * 12) * 4;
+        const alignedBytes = Math.max(64, (byteLen + 15) & ~15);
+        if (!this.areaDispatchBuffer || this.areaDispatchBuffer.size < alignedBytes) {
+            const growBytes = this.areaDispatchBuffer
+                ? Math.max(alignedBytes, Math.ceil((this.areaDispatchBuffer.size * 1.5) / 16) * 16)
+                : alignedBytes;
+            this.areaDispatchBuffer?.destroy();
+            this.areaDispatchBuffer = this.device.createBuffer({
+                label: 'ComputeRasterizer_AreaDispatch_U32',
+                size: growBytes,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+            this.areaBindGroup = null;
+        }
+        this.device.queue.writeBuffer(
+            this.areaDispatchBuffer,
+            0,
+            this.areaDispatchScratch,
+            0,
+            byteLen
+        );
+        return [maxNx, maxNy, visCount];
+    }
+
+    private getOrCreateAreaBindGroup(globalFilterBuf: GPUBuffer): GPUBindGroup {
+        this.ensureAreaPipelines();
+        if (this.areaBindGroup && this.areaBindGroupFilterBuf === globalFilterBuf) {
+            return this.areaBindGroup;
+        }
+        this.areaBindGroup = this.device.createBindGroup({
+            layout: this.areaBindGroupLayout!,
+            entries: [
+                bgEntry(0, this.uniformBuffer!, UNIFORM_BINDING_SIZE),
+                bgEntry(1, this.areaDispatchBuffer!),
+                bgEntry(2, this.areaCellsBuffer!),
+                bgEntry(3, this.accumBuffer!),
+                bgEntry(4, globalFilterBuf, GLOBAL_FILTER_UNIFORM_BYTES),
+            ],
+        });
+        this.areaBindGroupFilterBuf = globalFilterBuf;
+        return this.areaBindGroup;
+    }
+
+    private encodeAutoExposurePass(
+        encoder: GPUCommandEncoder,
+        camKey: string,
+        tileStore: TileGpuStore,
+        fluxToU32Scale: number,
+        linearPalette: boolean,
+        hasContent: boolean
+    ): void {
+        const dev = this.device;
+        const accum = this.accumBuffer;
+        const blur = this.autoExpBlurBuffer;
+        const state = this.autoExpStateBuffer;
+        if (!dev || !accum || !blur || !state) return;
+
+        if (!this.autoExpPipelines) {
+            this.autoExpBindGroupLayout = dev.createBindGroupLayout({
+                entries: [compBglEntry(0), compBglEntry(1, 'storage'), compBglEntry(2, 'storage')],
+            });
+            const mod = dev.createShaderModule({
+                code: /* wgsl */ `
 @group(0) @binding(0) var<storage, read> accumBuf: array<u32>;
 @group(0) @binding(1) var<storage, read_write> blurBuf: array<f32>;
 @group(0) @binding(2) var<storage, read_write> stateBuf: array<atomic<u32>>;
@@ -2858,8 +3009,9 @@ fn stF(i: u32, v: f32) { atomicStore(&stateBuf[i], bitcast<u32>(v)); }
 fn read_pixel_luma(px: u32, py: u32, w: u32, maxPx: u32, invScale: f32) -> f32 {
     let idx = py * w + px;
     if (idx >= maxPx) { return 0.0; }
-    let b3 = idx * 3u;
-    return (0.30 * f32(accumBuf[b3]) + 0.59 * f32(accumBuf[b3 + 1u]) + 0.11 * f32(accumBuf[b3 + 2u])) * invScale;
+    let b4 = idx * 4u;
+    if (accumBuf[b4 + 3u] > 0u) { return 0.35 * f32(accumBuf[b4 + 3u]) * invScale; }
+    return (0.30 * f32(accumBuf[b4]) + 0.59 * f32(accumBuf[b4 + 1u]) + 0.11 * f32(accumBuf[b4 + 2u])) * invScale;
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -2999,6 +3151,9 @@ fn ae_solve() {
     }
     let pk = select(rawHi, solve_hist_percentile(1056u, countQ, 0.997), countQ > 0u);
     var lo = rawLo * ldF(12u);
+    if (ldU(23u) != 0u) {
+        lo = min(lo, 0.15 * rawMd);
+    }
     let md = max(rawMd - lo, 1e-9);
     var w = max(rawHi - lo, max(ldF(13u) * md, ldF(14u) * pk));
     var k = min(ldF(15u) / md, ldF(16u) / max(w, 1e-9));
@@ -3022,65 +3177,72 @@ fn ae_solve() {
     stF(3u, 1.0 / max(log(wk + sqrt(wk * wk + 1.0)), 1e-9));
 }
 `,
-        });
-        const layout = dev.createPipelineLayout({ bindGroupLayouts: [r.autoExpBindGroupLayout] });
-        r.autoExpPipelines = (['ae_box4', 'ae_blur7', 'ae_hist', 'ae_solve'] as const).map((ep) =>
-            dev.createComputePipeline({ layout, compute: { module: mod, entryPoint: ep } })
+            });
+            const layout = dev.createPipelineLayout({
+                bindGroupLayouts: [this.autoExpBindGroupLayout],
+            });
+            this.autoExpPipelines = (
+                ['ae_box4', 'ae_blur7', 'ae_hist', 'ae_solve'] as const
+            ).map((ep) =>
+                dev.createComputePipeline({ layout, compute: { module: mod, entryPoint: ep } })
+            );
+        }
+        if (!this.autoExpBindGroup) {
+            this.autoExpBindGroup = dev.createBindGroup({
+                layout: this.autoExpBindGroupLayout!,
+                entries: [bgEntry(0, accum), bgEntry(1, blur), bgEntry(2, state)],
+            });
+        }
+
+        const screenW = this.width;
+        const screenH = this.height;
+        const maxPx = this.maxAccumPixels;
+        const bw = Math.max(1, Math.ceil(screenW / 4));
+        const bh = Math.max(1, Math.ceil(screenH / 4));
+        const nWgX = Math.ceil(bw / 16);
+        const nWgY = Math.ceil(bh / 16);
+        const st = tileStore.opticalTone?.arcsinhStretch;
+        const stationary =
+            this.autoExpSolved && hasContent && camKey === this.autoExpCamKey ? 1 : 0;
+        if (hasContent) this.autoExpCamKey = camKey;
+
+        const u32 = this.autoExpParamsU32;
+        const f32 = this.autoExpParamsF32;
+        u32[0] = bw >>> 0;
+        u32[1] = bh >>> 0;
+        u32[2] = (nWgX * nWgY) >>> 0;
+        u32[3] = stationary;
+        f32[4] = st?.blackPoint ?? 0.8;
+        f32[5] = st?.whiteRange ?? 4.0;
+        f32[6] = st?.peakWeight ?? 0.6;
+        f32[7] = st?.stretchK ?? 0.4;
+        f32[8] = st?.maxK ?? 60.0;
+        f32[9] = 1.0 / Math.max(1.0, fluxToU32Scale);
+        u32[12] = screenW >>> 0;
+        u32[13] = screenH >>> 0;
+        u32[14] = maxPx >>> 0;
+        u32[15] = linearPalette ? 1 : 0;
+
+        dev.queue.writeBuffer(state, 8 * 4, this.autoExpParamsBuf, 0, 16 * 4);
+        encoder.clearBuffer(state, 32 * 4, (1024 + 1024 + 4) * 4);
+
+        const histWorkgroups = Math.max(
+            1,
+            Math.ceil(Math.max(bw * bh, Math.ceil(screenW / 3) * Math.ceil(screenH / 3)) / 256)
         );
+        const pipes = this.autoExpPipelines;
+
+        const pass = encoder.beginComputePass();
+        pass.setBindGroup(0, this.autoExpBindGroup);
+        pass.setPipeline(pipes[0]);
+        pass.dispatchWorkgroups(nWgX, nWgY, 1);
+        pass.setPipeline(pipes[1]);
+        pass.dispatchWorkgroups(nWgX, nWgY, 1);
+        pass.setPipeline(pipes[2]);
+        pass.dispatchWorkgroups(histWorkgroups, 1, 1);
+        pass.setPipeline(pipes[3]);
+        pass.dispatchWorkgroups(1, 1, 1);
+        pass.end();
+        if (hasContent) this.autoExpSolved = true;
     }
-    if (!r.autoExpBindGroup) {
-        r.autoExpBindGroup = dev.createBindGroup({
-            layout: r.autoExpBindGroupLayout!,
-            entries: [bgEntry(0, accum), bgEntry(1, blur), bgEntry(2, state)],
-        });
-    }
-
-    const screenW = r.width;
-    const screenH = r.height;
-    const maxPx = r.maxAccumPixels;
-    const bw = Math.max(1, Math.ceil(screenW / 4));
-    const bh = Math.max(1, Math.ceil(screenH / 4));
-    const nWgX = Math.ceil(bw / 16);
-    const nWgY = Math.ceil(bh / 16);
-    const st = tileStore.opticalTone?.arcsinhStretch;
-    const stationary = r.autoExpSolved && hasContent && camKey === r.autoExpCamKey ? 1 : 0;
-    if (hasContent) r.autoExpCamKey = camKey;
-
-    const u32 = r.autoExpParamsU32;
-    const f32 = r.autoExpParamsF32;
-    u32[0] = bw >>> 0;
-    u32[1] = bh >>> 0;
-    u32[2] = (nWgX * nWgY) >>> 0;
-    u32[3] = stationary;
-    f32[4] = st?.blackPoint ?? 0.8;
-    f32[5] = st?.whiteRange ?? 4.0;
-    f32[6] = st?.peakWeight ?? 0.6;
-    f32[7] = st?.stretchK ?? 0.4;
-    f32[8] = st?.maxK ?? 60.0;
-    f32[9] = 1.0 / Math.max(1.0, fluxToU32Scale);
-    u32[12] = screenW >>> 0;
-    u32[13] = screenH >>> 0;
-    u32[14] = maxPx >>> 0;
-
-    dev.queue.writeBuffer(state, 8 * 4, r.autoExpParamsBuf, 0, 16 * 4);
-    encoder.clearBuffer(state, 32 * 4, (1024 + 1024 + 4) * 4);
-
-    const histWorkgroups = Math.max(
-        1,
-        Math.ceil(Math.max(bw * bh, Math.ceil(screenW / 3) * Math.ceil(screenH / 3)) / 256)
-    );
-    const pipes = r.autoExpPipelines;
-
-    const pass = encoder.beginComputePass();
-    pass.setBindGroup(0, r.autoExpBindGroup);
-    pass.setPipeline(pipes[0]);
-    pass.dispatchWorkgroups(nWgX, nWgY, 1);
-    pass.setPipeline(pipes[1]);
-    pass.dispatchWorkgroups(nWgX, nWgY, 1);
-    pass.setPipeline(pipes[2]);
-    pass.dispatchWorkgroups(histWorkgroups, 1, 1);
-    pass.setPipeline(pipes[3]);
-    pass.dispatchWorkgroups(1, 1, 1);
-    pass.end();
-    if (hasContent) r.autoExpSolved = true;
 }

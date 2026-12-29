@@ -455,3 +455,168 @@ test('RenderLoop promotes queuedAxes BEFORE getVisibleTiles and updateVisibleTil
         c.loop.stop();
     }
 });
+
+test('RenderLoop keeps sampleGain: "local" active via count-1 area grid under row filters & unsummarized size columns while disabling Mode 2 and smooth Mode 0', () => {
+    const syncSpecs: any[] = [];
+    let activeFilter: any = null;
+    let hasSlotBitmask = false;
+    let clearedCount = 0;
+
+    const store: any = {
+        maxSlots: 1,
+        slots: [null],
+        isTransitioning: false,
+        queuedAxes: null,
+        hasPendingLanesState: false,
+        computeMode: 0,
+        isOpticalPipeline: true,
+        categoricalDictionaries: { dept: ['Electronics', 'Home'] },
+        colOrigins: {},
+        invertColorScale: false,
+        currentConfig: {
+            x: { field: 'x_u16', domain: [0, 1], range: [-1, 1] },
+            y: { field: 'y_u16', domain: [0, 1], range: [-1, 1] },
+            color: { field: 'dept', domain: [0, 1], range: 'viridis' },
+            size: { field: 'revenue', domain: [0, 1000], range: [1, 4] },
+        },
+        sampleGainVal: 'local' as false | 'local',
+        pow10Val: 0,
+        evaluateLinearFluxZoomParams() {
+            return {
+                pow10: this.pow10Val,
+                brightCompression: false,
+                cap: 10,
+                g: 0,
+                ex: 1,
+                fluxToU32Scale: 65536,
+                baseSigma: 0.42,
+                deepSigmaAdd: 0.25,
+                brightGrow: 0,
+                maxSigma: 4,
+                sampleGain: this.sampleGainVal,
+                linearPalette: true,
+            };
+        },
+        getReadyInViewTileKeys: () => ['0/0/0'],
+        applyAreaHandoverVisibility: () => {},
+    };
+
+    const session: any = {
+        getMode2AreaMatch: (cf: string) =>
+            cf === 'revenue' ? { cells: 32, gridLane: 4, sumLane: 5, column: 'revenue' } : null,
+        getMode0SplitAreaMatch: (sf: string, reqPow10?: number) => {
+            if (sf === '') {
+                return reqPow10 === 0
+                    ? {
+                          cells: 32,
+                          gridLane: 4,
+                          splitColumn: '',
+                          splitStep: 0,
+                          fluxSumLane: -1,
+                          pow10: 0,
+                          colorSumLaneByColumn: {},
+                      }
+                    : null;
+            }
+            if (sf === 'revenue' && reqPow10 === 0) {
+                return {
+                    cells: 32,
+                    gridLane: 4,
+                    splitColumn: 'revenue',
+                    splitStep: 0,
+                    fluxSumLane: 5,
+                    pow10: 0,
+                    colorSumLaneByColumn: {},
+                };
+            }
+            return null; // e.g. unsummarized 'items'!
+        },
+        syncMode2AreaGrids: (spec: any) => syncSpecs.push(spec),
+        clearMode2AreaActiveResult: () => clearedCount++,
+    };
+
+    const loop = new RenderLoop({
+        rendererWrapper: {
+            camera: { position: { x: 0, y: 0 }, zoom: 1, left: -1, right: 1, top: 1, bottom: -1 },
+            canvas: { width: 800, height: 600 },
+            baseZoom: 1,
+        },
+        tileStore: store,
+        computeRasterizer: {
+            getActiveAreaData: () => null,
+            clearAreaGridData: () => {},
+            getLiveGpuBytes: () => 0,
+        },
+        edgeOverlay: { isPulseAnimated: false },
+        selectionOverlay: {},
+        highlightOverlay: {},
+        getHasActiveSlotBitmask: () => hasSlotBitmask,
+        getActiveFilter: () => activeFilter,
+        isMarkerVisible: () => true,
+        getProjectionContexts: () => ({ current: {}, previous: null }),
+        getExtraGpuBytes: () => 0,
+        viewState: { currentDetailOffset: 0 },
+        getSession: () => session,
+        onTelemetry: () => {},
+        onError: () => {},
+    } as any);
+
+    const cam = { position: { x: 0, y: 0 }, zoom: 1, left: -1, right: 1, top: 1, bottom: -1 };
+    const callSync = () => (loop as any).syncMode2AreaState(session, cam, 0, 1, activeFilter);
+
+    // 1. Unfiltered summarized `revenue` -> uses `'revenue'` sum grid
+    syncSpecs.length = 0;
+    callSync();
+    assert.equal(syncSpecs.length, 1);
+    assert.equal(syncSpecs[0].sizeField, 'revenue');
+
+    // 2. Row filter (`ranges`) on `items` while `size = 'revenue'` -> switches `sizeField` to `''` (count-1 Horvitz-Thompson gain)!
+    activeFilter = { ranges: { items: [1, 3] } };
+    syncSpecs.length = 0;
+    callSync();
+    assert.equal(syncSpecs.length, 1);
+    assert.equal(syncSpecs[0].sizeField, '');
+
+    // 3. `categories` filter -> keeps `sampleGain: 'local'` active via `sizeField: ''`
+    activeFilter = { categories: { dept: ['Electronics'] } };
+    syncSpecs.length = 0;
+    callSync();
+    assert.equal(syncSpecs.length, 1);
+    assert.equal(syncSpecs[0].sizeField, '');
+
+    // 4. `setFilteredRowIds` GPU bitmask -> keeps `sampleGain: 'local'` active via `sizeField: ''`
+    activeFilter = null;
+    hasSlotBitmask = true;
+    syncSpecs.length = 0;
+    callSync();
+    assert.equal(syncSpecs.length, 1);
+    assert.equal(syncSpecs[0].sizeField, '');
+
+    // 5. Unfiltered unsummarized `size = 'items'` -> switches `sizeField` to `''` (count-1 gain)!
+    hasSlotBitmask = false;
+    store.currentConfig.size.field = 'items';
+    syncSpecs.length = 0;
+    callSync();
+    assert.equal(syncSpecs.length, 1);
+    assert.equal(syncSpecs[0].sizeField, '');
+
+    // 6. Smooth Mode 0 (`sampleGain: false`) under row filter -> strictly disabled!
+    store.currentConfig.color.field = 'revenue';
+    store.currentConfig.size.field = 'revenue';
+    store.sampleGainVal = false;
+    activeFilter = { ranges: { items: [1, 3] } };
+    syncSpecs.length = 0;
+    const beforeClear = clearedCount;
+    callSync();
+    assert.equal(syncSpecs.length, 0);
+    assert.equal(clearedCount, beforeClear + 1);
+
+    // 7. Mode 2 mean-field under row filter -> strictly disabled!
+    store.computeMode = 2;
+    store.isOpticalPipeline = false;
+    store.evaluateLinearFluxZoomParams = () => null;
+    syncSpecs.length = 0;
+    callSync();
+    assert.equal(syncSpecs.length, 0);
+    assert.equal(clearedCount, beforeClear + 2);
+});

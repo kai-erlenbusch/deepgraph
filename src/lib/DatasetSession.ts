@@ -181,6 +181,7 @@ export class DatasetSession {
                     placeLaneIndex: v02Catalog.placeLaneIndex,
                     rowIdLaneIndex: v02Catalog.rowIdLaneIndex,
                     groupsColumnToLane: v02Catalog.groupsColumnToLane,
+                    count1AreaMatch: v02Catalog.count1AreaMatch,
                     mode2AreaMatches: v02Catalog.mode2AreaMatches,
                     mode0SplitAreaMatches: v02Catalog.mode0SplitAreaMatches,
                     mode0PlainAreaMatches: v02Catalog.mode0PlainAreaMatches,

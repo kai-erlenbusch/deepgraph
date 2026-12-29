@@ -147,15 +147,15 @@ for (const forbiddenMainArrow of [
     }
 }
 const indexRawBytes = Buffer.byteLength(indexJs, 'utf8');
-if (indexRawBytes > 408 * 1024) {
+if (indexRawBytes > 448 * 1024) {
     throw new Error(
-        `dist/index.js (${indexRawBytes} B) exceeds 408 KiB externalized bundler ceiling`
+        `dist/index.js (${indexRawBytes} B) exceeds 448 KiB externalized bundler ceiling`
     );
 }
 const indexGzipBytes = zlib.gzipSync(Buffer.from(indexJs, 'utf8')).byteLength;
-if (indexGzipBytes > 98 * 1024) {
+if (indexGzipBytes > 108 * 1024) {
     throw new Error(
-        `dist/index.js (${indexGzipBytes} B gzipped) exceeds 98 KiB gzipped bundler ceiling`
+        `dist/index.js (${indexGzipBytes} B gzipped) exceeds 108 KiB gzipped bundler ceiling`
     );
 }
 

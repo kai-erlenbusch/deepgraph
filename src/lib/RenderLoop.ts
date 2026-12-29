@@ -137,7 +137,7 @@ export class RenderLoop {
         const xf = cfg?.x?.field ?? '';
         const yf = cfg?.y?.field ?? '';
         const cf = cfg?.color?.field ?? '';
-        const sf = cfg?.size?.field ?? '';
+        let sf = cfg?.size?.field ?? '';
         const isOrthoSpatial =
             (xf === 'x_u16' && yf === 'y_u16') || (xf === 'y_u16' && yf === 'x_u16');
         const isCategorical = Boolean(cf && store.categoricalDictionaries?.[cf]?.length);
@@ -146,17 +146,29 @@ export class RenderLoop {
             isOrthoSpatial &&
             !store.isTransitioning &&
             !store.queuedAxes &&
-            !store.hasPendingLanesState &&
-            !(this.getHasActiveSlotBitmask?.() ?? false) &&
-            !hasNonGeoFilterClauses(activeFilter);
+            !store.hasPendingLanesState;
+        const hasRowFilter =
+            hasNonGeoFilterClauses(activeFilter) ||
+            (this.getHasActiveSlotBitmask?.() ?? false);
 
         const relZoom = cam.zoom / Math.max(1e-30, this.rendererWrapper.baseZoom);
         const fluxParams = store.evaluateLinearFluxZoomParams
             ? store.evaluateLinearFluxZoomParams(relZoom)
             : null;
+        const gainOnly =
+            fluxParams !== null &&
+            fluxParams.pow10 === 0 &&
+            fluxParams.sampleGain === 'local';
+        if (
+            gainOnly &&
+            (hasRowFilter || (sf && !session.getMode0SplitAreaMatch?.(sf, 0, cf)))
+        ) {
+            sf = '';
+        }
 
         const eligibleMode2 =
             baseSpatialEligible &&
+            !hasRowFilter &&
             store.computeMode === 2 &&
             !store.isOpticalPipeline &&
             !isCategorical &&
@@ -164,6 +176,7 @@ export class RenderLoop {
 
         const eligibleMode0Split =
             baseSpatialEligible &&
+            (!hasRowFilter || gainOnly) &&
             fluxParams !== null &&
             (!isCategorical || (fluxParams.pow10 === 0 && Boolean(fluxParams.sampleGain))) &&
             Boolean(session.getMode0SplitAreaMatch?.(sf, fluxParams.pow10, cf));

@@ -66,6 +66,7 @@ let egoFilterU64: BigUint64Array | null = null;
 const MAX_CACHED_DECODED_AREA_GRIDS = 256;
 const MAX_CACHED_DECODED_AREA_BYTES = 16 * 1024 * 1024; // 16 MiB hard byte cap across decoded area grids
 let workerMode2AreaCols = new Set<string>();
+let workerRetainAreaXY = false;
 const cachedTileAreaRows = new Map<string, WorkerTileAreaRows>();
 const cachedDecodedAreaGrids = new Map<string, DecodedAreaGrid | DecodedSplitAreaGrid>();
 let decodedAreaGridBytes = 0;
@@ -165,6 +166,7 @@ if (isWorkerScope) {
             isLegacyV00 = Boolean(data.isLegacyV00);
             laneConfigs = [];
             workerMode2AreaCols = new Set<string>();
+            workerRetainAreaXY = false;
             workerCategoryDicts = {};
             cachedDecodeRow = null;
             cachedGroupsTables.clear();
@@ -196,6 +198,7 @@ if (isWorkerScope) {
                     ? data.mode2AreaColumns.filter((c: unknown) => typeof c === 'string')
                     : []
             );
+            workerRetainAreaXY = Boolean(data.hasAreaGrids) || workerMode2AreaCols.size > 0;
             workerCategoryDicts = {};
             cachedDecodeRow = null;
             cachedGroupsTables.clear();
@@ -1061,7 +1064,7 @@ if (isWorkerScope) {
                 colOrigins,
                 workerCategoryDicts,
                 true,
-                workerMode2AreaCols.size > 0
+                workerRetainAreaXY
                     ? { retainXY: true, areaColumns: workerMode2AreaCols }
                     : undefined
             );
