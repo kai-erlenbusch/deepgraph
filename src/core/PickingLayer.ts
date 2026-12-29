@@ -354,45 +354,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var relWorldX = 0.0;
-    if (isXSpatial) {
-        relWorldX = u.rtcBaseX + select(subX, subY, xIsY16) * u.rtcStepX;
-    } else {
-        if (!hasXBuf) {
-            return;
-        }
-        let xv = xBuf[i];
-        if (!(xv == xv)) {
-            return;
-        }
-        relWorldX = project_non_spatial_rtc(
-            xv,
-            u.xDomMin,
-            u.xDomMax,
-            u.rtcBaseX,
-            u.rtcStepX,
-            isXLiteral
-        );
-    }
-
     var fromTopY = 0.0;
-    if (isYSpatial) {
-        fromTopY = u.rtcBaseY + select(subY, subX, yIsX16) * u.rtcStepY;
-    } else {
-        if (!hasYBuf) {
-            return;
-        }
-        let yv = yBuf[i];
-        if (!(yv == yv)) {
-            return;
-        }
-        fromTopY = project_non_spatial_rtc(
-            yv,
-            u.yDomMin,
-            u.yDomMax,
-            u.rtcBaseY,
-            u.rtcStepY,
-            isYLiteral
-        );
+    if (
+        !project_axis_val(isXSpatial, select(subX, subY, xIsY16), hasXBuf, xBuf[select(0u, i, hasXBuf)], u.xDomMin, u.xDomMax, u.rtcBaseX, u.rtcStepX, isXLiteral, &relWorldX) ||
+        !project_axis_val(isYSpatial, select(subY, subX, yIsX16), hasYBuf, yBuf[select(0u, i, hasYBuf)], u.yDomMin, u.yDomMax, u.rtcBaseY, u.rtcStepY, isYLiteral, &fromTopY)
+    ) {
+        return;
     }
 
     // Never pick filtered-out points; during ego-only isolation (extraFlags & 16u), allow dimmed
@@ -436,45 +403,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let prevYIsX16 = (u.extraFlags & 1048576u) != 0u;
 
         var prevRelX = 0.0;
-        if (prevIsXSpatial) {
-            prevRelX = u.prevRtcBaseX + select(subX, subY, prevXIsY16) * u.prevRtcStepX;
-        } else {
-            if (!hasPrevXBuf) {
-                return;
-            }
-            let pxv = prevXBuf[i];
-            if (!(pxv == pxv)) {
-                return;
-            }
-            prevRelX = project_non_spatial_rtc(
-                pxv,
-                u.prevXDomMin,
-                u.prevXDomMax,
-                u.prevRtcBaseX,
-                u.prevRtcStepX,
-                prevIsXLiteral
-            );
-        }
-
         var prevFromTopY = 0.0;
-        if (prevIsYSpatial) {
-            prevFromTopY = u.prevRtcBaseY + select(subY, subX, prevYIsX16) * u.prevRtcStepY;
-        } else {
-            if (!hasPrevYBuf) {
-                return;
-            }
-            let pyv = prevYBuf[i];
-            if (!(pyv == pyv)) {
-                return;
-            }
-            prevFromTopY = project_non_spatial_rtc(
-                pyv,
-                u.prevYDomMin,
-                u.prevYDomMax,
-                u.prevRtcBaseY,
-                u.prevRtcStepY,
-                prevIsYLiteral
-            );
+        if (
+            !project_axis_val(prevIsXSpatial, select(subX, subY, prevXIsY16), hasPrevXBuf, prevXBuf[select(0u, i, hasPrevXBuf)], u.prevXDomMin, u.prevXDomMax, u.prevRtcBaseX, u.prevRtcStepX, prevIsXLiteral, &prevRelX) ||
+            !project_axis_val(prevIsYSpatial, select(subY, subX, prevYIsX16), hasPrevYBuf, prevYBuf[select(0u, i, hasPrevYBuf)], u.prevYDomMin, u.prevYDomMax, u.prevRtcBaseY, u.prevRtcStepY, prevIsYLiteral, &prevFromTopY)
+        ) {
+            return;
         }
 
         relWorldX = mix(prevRelX, relWorldX, u.transitionT);
@@ -688,21 +622,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         allowDimmedSlotMaskPick = false
     ): Promise<GpuPickWinner | null> {
         if (!this.init()) return null;
+        const fr = this.filterResources;
+        const rw = this.rendererWrapper;
         if (
             !this.uniformBuffer ||
             !this.dummyStorageBuffer ||
             !this.slotBestHitBuffer ||
             !this.readbackBuffer ||
             !this.winnerCoordBuffer ||
-            !this.filterResources
+            !fr
         ) {
             return null;
         }
 
-        const canvas = this.rendererWrapper.canvas;
+        const canvas = rw.canvas;
         const screenWidth = Math.max(1, canvas.width);
         const screenHeight = Math.max(1, canvas.height);
-        const dpr = Math.max(1, this.rendererWrapper.dpr);
+        const dpr = Math.max(1, rw.dpr);
         const cursorBackingX = cssX * dpr;
         const cursorBackingY = cssY * dpr;
 
@@ -737,8 +673,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         ] = resolveEncodingFlags(tileStore);
         const extraFlags = (baseExtraFlags | (allowDimmedSlotMaskPick ? 16 : 0)) >>> 0;
 
-        const zoomT = Math.max(0.0, Math.min(1.0, this.rendererWrapper.zoomT));
-        const logZoom = Math.max(0.0, this.rendererWrapper.logZoom);
+        const zoomT = Math.max(0.0, Math.min(1.0, rw.zoomT));
+        const logZoom = Math.max(0.0, rw.logZoom);
         const rawPointSizeScale = Math.max(0.1, tileStore.pointSize);
         const zoomBalance = Math.max(0.0, Math.min(1.0, tileStore.zoomBalance));
         const unscaledSizeScaleCss = rawPointSizeScale * Math.pow(2.0, logZoom * zoomBalance);
@@ -770,7 +706,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             effectiveFlipY: false,
             colOrigins: tileStore.colOrigins,
         };
-        this.filterResources.updateFrameUniforms(camera, tileStore, resolvedProjCtx, [
+        fr.updateFrameUniforms(camera, tileStore, resolvedProjCtx, [
             colorSrc === 0 ? colorField : '',
             sizeSrc === 0 ? sizeField : '',
             xOrExtra1Field,
@@ -783,7 +719,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                   screenHeight,
                   dpr,
                   logZoom,
-                  filterResources: this.filterResources,
+                  filterResources: fr,
                   projCtx: resolvedProjCtx,
                   advance: false,
               })
@@ -794,9 +730,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             ? halfWindowCssPx
             : Math.max(halfWindowCssPx, 0.5 * baseMaxDiamCss + 1.5);
         const cullWindowCssPx = Math.max(baseHalfWindowCssPx, 0.5 * maxDiamCss + 1.5);
-        const globalFilterBuf = this.filterResources.globalFilterBuffer!;
-        const activeUserMaskBuf = this.filterResources.getActiveUserMaskBuffer()!;
-        const activeEgoMaskBuf = this.filterResources.getActiveEgoMaskBuffer()!;
+        const globalFilterBuf = fr.globalFilterBuffer!;
+        const activeUserMaskBuf = fr.getActiveUserMaskBuffer()!;
+        const activeEgoMaskBuf = fr.getActiveEgoMaskBuffer()!;
 
         // Determine maximum chunk count across visible slots (1 for all standard <= 262,144-row tiles)
         let maxChunks = 1;
@@ -862,38 +798,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     camTop
                 );
 
-                // Spatial slot cursor-window culling: skip slots whose screen-space bounds
-                // cannot intersect cursorBacking +- (halfWindowCssPx * dpr + 2)
                 if (!isTransitioning) {
-                    if (isXSpatial) {
-                        const px0 = rtcX.base * invCamSpanX * screenWidth;
-                        const px1 = (rtcX.base + rtcX.step) * invCamSpanX * screenWidth;
-                        const jitterPadX =
-                            Math.abs(rtcX.step * invCamSpanX * screenWidth) * (2.0 / 65535.0);
-                        const minPx = Math.min(px0, px1) - jitterPadX;
-                        const maxPx = Math.max(px0, px1) + jitterPadX;
-                        if (
-                            maxPx < cursorBackingX - windowBackingPx ||
-                            minPx > cursorBackingX + windowBackingPx
-                        ) {
-                            if (chunkIdx === 0) this.lastCulledSlotCount++;
-                            continue;
-                        }
-                    }
-                    if (isYSpatial) {
-                        const py0 = rtcY.base * invCamSpanY * screenHeight;
-                        const py1 = (rtcY.base + rtcY.step) * invCamSpanY * screenHeight;
-                        const jitterPadY =
-                            Math.abs(rtcY.step * invCamSpanY * screenHeight) * (2.0 / 65535.0);
-                        const minPy = Math.min(py0, py1) - jitterPadY;
-                        const maxPy = Math.max(py0, py1) + jitterPadY;
-                        if (
-                            maxPy < cursorBackingY - windowBackingPx ||
-                            minPy > cursorBackingY + windowBackingPx
-                        ) {
-                            if (chunkIdx === 0) this.lastCulledSlotCount++;
-                            continue;
-                        }
+                    const outsideWin = (
+                        rtc: { base: number; step: number },
+                        scalePx: number,
+                        curPx: number
+                    ) => {
+                        const p0 = rtc.base * scalePx;
+                        const p1 = (rtc.base + rtc.step) * scalePx;
+                        const pad = Math.abs(rtc.step * scalePx) * (2.0 / 65535.0);
+                        return (
+                            Math.max(p0, p1) + pad < curPx - windowBackingPx ||
+                            Math.min(p0, p1) - pad > curPx + windowBackingPx
+                        );
+                    };
+                    if (
+                        (isXSpatial &&
+                            outsideWin(rtcX, invCamSpanX * screenWidth, cursorBackingX)) ||
+                        (isYSpatial &&
+                            outsideWin(rtcY, invCamSpanY * screenHeight, cursorBackingY))
+                    ) {
+                        if (chunkIdx === 0) this.lastCulledSlotCount++;
+                        continue;
                     }
                 }
                 if (chunkIdx === 0) this.lastDispatchedSlotCount++;
@@ -1006,14 +932,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 );
                 dispatches.push({
                     slot: slotIdx,
-                    userMaskByteOffset: this.filterResources.getUserMaskDynamicOffset(
-                        slotIdx,
-                        chunkIdx
-                    ),
-                    egoMaskByteOffset: this.filterResources.getEgoMaskDynamicOffset(
-                        slotIdx,
-                        chunkIdx
-                    ),
+                    userMaskByteOffset: fr.getUserMaskDynamicOffset(slotIdx, chunkIdx),
+                    egoMaskByteOffset: fr.getEgoMaskDynamicOffset(slotIdx, chunkIdx),
                     bindGroup,
                     workgroups: Math.ceil(chunkRows / 256),
                 });
@@ -1156,28 +1076,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             });
             copyEnc.copyBufferToBuffer(winnerXyBuf, byteOff, this.winnerCoordBuffer, 0, 4);
 
-            const copyXField = !isXSpatial && xAxis.field ? xAxis.field : null;
-            const copyYField = !isYSpatial && yAxis.field ? yAxis.field : null;
-            const copyPrevXField =
-                isTransitioning && !prevIsXSpatial && prevCfg.x.field ? prevCfg.x.field : null;
-            const copyPrevYField =
-                isTransitioning && !prevIsYSpatial && prevCfg.y.field ? prevCfg.y.field : null;
-
-            const wXBuf = copyXField ? winnerSlot.buffers.get(copyXField) : undefined;
-            if (wXBuf && byteOff + 4 <= wXBuf.size) {
-                copyEnc.copyBufferToBuffer(wXBuf, byteOff, this.winnerCoordBuffer, 4, 4);
-            }
-            const wYBuf = copyYField ? winnerSlot.buffers.get(copyYField) : undefined;
-            if (wYBuf && byteOff + 4 <= wYBuf.size) {
-                copyEnc.copyBufferToBuffer(wYBuf, byteOff, this.winnerCoordBuffer, 8, 4);
-            }
-            const wPrevXBuf = copyPrevXField ? winnerSlot.buffers.get(copyPrevXField) : undefined;
-            if (wPrevXBuf && byteOff + 4 <= wPrevXBuf.size) {
-                copyEnc.copyBufferToBuffer(wPrevXBuf, byteOff, this.winnerCoordBuffer, 12, 4);
-            }
-            const wPrevYBuf = copyPrevYField ? winnerSlot.buffers.get(copyPrevYField) : undefined;
-            if (wPrevYBuf && byteOff + 4 <= wPrevYBuf.size) {
-                copyEnc.copyBufferToBuffer(wPrevYBuf, byteOff, this.winnerCoordBuffer, 16, 4);
+            const axisSpecs: (string | false | null)[] = [
+                !isXSpatial && xAxis.field,
+                !isYSpatial && yAxis.field,
+                isTransitioning && !prevIsXSpatial && prevCfg.x.field,
+                isTransitioning && !prevIsYSpatial && prevCfg.y.field,
+            ];
+            const copiedFields: (string | null)[] = [null, null, null, null];
+            for (let k = 0; k < 4; k++) {
+                const fld = axisSpecs[k] || null;
+                const buf = fld ? winnerSlot.buffers.get(fld) : undefined;
+                if (fld && buf && byteOff + 4 <= buf.size) {
+                    copyEnc.copyBufferToBuffer(buf, byteOff, this.winnerCoordBuffer, (k + 1) * 4, 4);
+                    copiedFields[k] = fld;
+                }
             }
 
             this.device.queue.submit([copyEnc.finish()]);
@@ -1205,19 +1117,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             const packedXY = u32[0] ?? 0;
             xU16 = packedXY & 0xffff;
             yU16 = (packedXY >>> 16) & 0xffff;
-            if (copyXField && wXBuf) {
-                gpuAxisAttributes[copyXField] = f32[1] + (tileStore.colOrigins[copyXField] ?? 0);
-            }
-            if (copyYField && wYBuf) {
-                gpuAxisAttributes[copyYField] = f32[2] + (tileStore.colOrigins[copyYField] ?? 0);
-            }
-            if (copyPrevXField && wPrevXBuf) {
-                gpuAxisAttributes[copyPrevXField] =
-                    f32[3] + (tileStore.colOrigins[copyPrevXField] ?? 0);
-            }
-            if (copyPrevYField && wPrevYBuf) {
-                gpuAxisAttributes[copyPrevYField] =
-                    f32[4] + (tileStore.colOrigins[copyPrevYField] ?? 0);
+            for (let k = 0; k < 4; k++) {
+                const fld = copiedFields[k];
+                if (fld) {
+                    gpuAxisAttributes[fld] = f32[k + 1] + (tileStore.colOrigins[fld] ?? 0);
+                }
             }
             this.winnerCoordBuffer.unmap();
         }

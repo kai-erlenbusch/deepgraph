@@ -50,18 +50,21 @@ import {
     extractTileRowIndexFromTables,
     FLECHETTE_IPC_OPTIONS,
     getPackedByteWidth,
+    listMode0PlainAreaMatches,
     listMode0SplitAreaMatches,
     listMode2AreaMatches,
     matchMode2AreaGrid,
     MAX_ZSTD_UNCOMPRESSED_BYTES,
     parseAreaGridAndSumTables,
     parseArrowSchemaFields,
+    parseCount1AreaTables,
     parseLaneTablesFromPayloads,
     parseMode0SplitAreaTables,
     parseTileTablesFromPayloads,
     projectRowToAreaCell64,
     safeZstdDecompress,
     selectDisjointAreaRegions,
+    srgbChannelToLinear,
     unpackTableInPlace,
     validateArchiveHeaderMetadata,
     validateV02LaneCatalog,
@@ -2200,6 +2203,285 @@ describe('Step 2C Mode 0 Split-Flux Area Grids (SPEC.md §7.5.4-7.5.5 & Trap M-2
                     );
                 }
             }
+        } finally {
+            fs.closeSync(fd);
+        }
+    });
+});
+
+describe('Any-Number-As-Light — Plain Weights, Count-1 Nullable Grids, Local Sample Gain & Linear Palette', () => {
+    it('treats omitted pow10 as 0 (plain weight per SPEC.md §7.5.6) and matches unsplit plain-weight & fallback grids', () => {
+        const areaSpec: any = {
+            cells: 16,
+            grids: [
+                {
+                    lane: 5,
+                    sums: [
+                        { lane: 6, column: 'tokens' },
+                        { lane: 7, column: 'score' },
+                    ],
+                },
+                {
+                    lane: 8,
+                    sums: [
+                        { lane: 9, weight: { column: 'tokens' } },
+                        { lane: 10, column: 'score', weight: { column: 'tokens' } },
+                    ],
+                },
+                {
+                    lane: 11,
+                    split: { column: 'tokens', step: 50 },
+                    sums: [
+                        { lane: 12, weight: { column: 'tokens' } },
+                        { lane: 13, column: 'score', weight: { column: 'tokens' } },
+                    ],
+                },
+            ],
+        };
+        const splitMatches = listMode0SplitAreaMatches(areaSpec);
+        assert.equal(splitMatches.tokens.pow10, 0, 'omitted pow10 in split grid must be 0, not 1');
+
+        const plainMatches = listMode0PlainAreaMatches(areaSpec);
+        assert.equal(plainMatches.tokens.gridLane, 8);
+        assert.equal(plainMatches.tokens.fluxSumLane, 9);
+        assert.equal(plainMatches.tokens.pow10, 0);
+        assert.equal(plainMatches.tokens.colorSumLaneByColumn.score, 10);
+        // Unweighted `score` falls back to grid 0's unweighted sum lane 7!
+        assert.equal(plainMatches.score.gridLane, 5);
+        assert.equal(plainMatches.score.fluxSumLane, 7);
+        assert.equal(plainMatches.score.pow10, 0);
+    });
+
+    it('preserves exact grid.n row counts when color sum has NULLs and supports 1-lane count-only categorical decode', () => {
+        const splitIpc = (full: Uint8Array) => {
+            const dv = new DataView(full.buffer, full.byteOffset, full.byteLength);
+            const metaLen = dv.getInt32(4, true);
+            const schemaEnd = (8 + metaLen + 7) & ~7;
+            return { schemaBytes: full.slice(0, schemaEnd), bodyBytes: full.slice(schemaEnd) };
+        };
+        const mkIpc = (cols: Record<string, any>) => splitIpc(tableToIPC(tableFromColumns(cols), { format: 'stream' })!);
+        const gridIpc = mkIpc({
+            cell: columnFromArray([0, 3], uint16()),
+            n: columnFromArray([100, 50], uint32()),
+        });
+        // Cell 0 had 40 NULLs in nullable `score` (`sum.n = 60 < grid.n = 100`), Cell 3 had all NULLs (`sum.n = 0` at row 1, SPEC.md §7.5.5):
+        const sumIpc = mkIpc({
+            n: columnFromArray([60, 0], uint32()),
+            sum: columnFromArray([300.0, 0.0], float64()),
+        });
+        const laneConfigs: WorkerLaneConfig[] = [
+            { index: 0, name: 'g', kind: 'area', isKnown: true, schemaBytes: gridIpc.schemaBytes, packing: 'none', requireChecksum: false },
+            { index: 1, name: 's', kind: 'area', isKnown: true, schemaBytes: sumIpc.schemaBytes, packing: 'none', requireChecksum: false },
+        ];
+        const noopZstd = (u: Uint8Array) => u;
+
+        const withColor = parseCount1AreaTables(gridIpc.bodyBytes, sumIpc.bodyBytes, 0, 1, 4, laneConfigs, noopZstd);
+        assert.equal(withColor.hasColorWeight, true);
+        // Cell 0: total count/flux MUST stay 100 (from grid.n), while colorWeight is 60 (from sum.n)!
+        const k0 = withColor.cellOffsets[0];
+        assert.equal(withColor.n[k0], 100);
+        assert.equal(withColor.flux[k0], 100);
+        assert.equal(withColor.colorWeight[k0], 60);
+        assert.equal(withColor.colorFlux[k0], 300.0);
+        // Cell 3: absent from sum table -> still preserves 50 rows of count-1 light with 0 colorWeight!
+        const k3 = withColor.cellOffsets[3];
+        assert.equal(withColor.n[k3], 50);
+        assert.equal(withColor.flux[k3], 50);
+        assert.equal(withColor.colorWeight[k3], 0);
+
+        // 1-lane categorical count-only decode (`colorSumPayload = null`, `colorSumLaneIndex = -1`):
+        const catOnly = parseCount1AreaTables(gridIpc.bodyBytes, null, 0, -1, 4, laneConfigs, noopZstd);
+        assert.equal(catOnly.hasColorWeight, false);
+        assert.equal(catOnly.flux[catOnly.cellOffsets[0]], 100);
+        assert.equal(catOnly.flux[catOnly.cellOffsets[3]], 50);
+    });
+
+    it('conserves 100.0% exact region total under gainMode: "local" with scale-invariant prior and converts smooth cells via linearPalette', () => {
+        const cells = 8;
+        const cellsSq = cells * cells;
+        const cellOffsets = new Uint32Array(cellsSq + 1);
+        for (let i = 0; i <= cellsSq; i++) cellOffsets[i] = i;
+
+        for (const scaleMul of [1.0, 120.0, 0.0005]) {
+            const flux = new Float64Array(cellsSq);
+            const count = new Uint32Array(cellsSq);
+            const colorFlux = new Float64Array(cellsSq);
+            const colorWeight = new Float64Array(cellsSq);
+            let totalTrueFlux = 0;
+            for (let c = 0; c < cellsSq; c++) {
+                const nAll = 10 + (c % 9) * 25;
+                count[c] = nAll;
+                flux[c] = nAll * scaleMul;
+                colorFlux[c] = flux[c] * 0.5;
+                colorWeight[c] = flux[c];
+                totalTrueFlux += flux[c];
+            }
+            const grid: DecodedSplitAreaGrid = {
+                cells,
+                cellOffsets,
+                binRanges: new Int16Array(cellsSq),
+                n: count,
+                flux,
+                colorFlux,
+                colorWeight,
+                hasColorWeight: true,
+                byteLength: 1024,
+            };
+            // Simulate loaded sample rows covering ~20% of cells non-uniformly:
+            const loadedRows = 64;
+            const xyU32 = new Uint32Array(loadedRows);
+            const wCol = new Float64Array(loadedRows);
+            const cCol = new Float32Array(loadedRows);
+            const perCellLoaded = new Float64Array(cellsSq);
+            for (let r = 0; r < loadedRows; r++) {
+                const cx = (r * 3) % cells;
+                const cy = (r * 5) % cells;
+                const xu = Math.floor(((cx + 0.5) / cells) * 65536);
+                const yu = Math.floor(((cy + 0.5) / cells) * 65536);
+                xyU32[r] = (xu & 0xffff) | ((yu & 0xffff) << 16);
+                const w = (1 + (r % 4)) * scaleMul;
+                wCol[r] = w;
+                cCol[r] = 0.5;
+                perCellLoaded[cy * cells + cx] += w;
+            }
+            const tileRowsMap = new Map<string, WorkerTileAreaRows>([
+                [
+                    '0/0/0',
+                    {
+                        z: 0,
+                        tx: 0,
+                        ty: 0,
+                        numRows: loadedRows,
+                        xyU32,
+                        cols: new Map<string, Float32Array | Float64Array>([
+                            ['w', wCol],
+                            ['c', cCol],
+                        ]),
+                    },
+                ],
+            ]);
+            const localCells = computeMode0SplitAreaCells({
+                cells,
+                splitColumn: 'w',
+                splitStep: 0,
+                pow10: 0,
+                gainMode: 'local',
+                gainRegions: [
+                    {
+                        cellBaseIndex: 0,
+                        qx0: 0,
+                        qx1: 1,
+                        qy0: 0,
+                        qy1: 1,
+                    },
+                ],
+                colorColumn: 'c',
+                colorMin: 0,
+                colorMax: 1,
+                invertColorScale: false,
+                colorScale: [0x3366cc, 0x3366cc],
+                brightCompression: false,
+                cap: scaleMul,
+                g: 0,
+                ex: 0.2,
+                baseSigma: 0.42,
+                deepSigmaAdd: 0,
+                distinctAreaTiles: [{ z: 0, tx: 0, ty: 0, key: '0/0/0' }],
+                decodedGrids: new Map([['0/0/0', grid]]),
+                renderedTileKeys: ['0/0/0'],
+                tileRowsMap,
+            });
+            let reconstructedTotal = 0;
+            for (let c = 0; c < cellsSq; c++) {
+                assert.equal(localCells[c * 4 + 3], -1.0, 'expected -1.0 gain sentinel in w');
+                reconstructedTotal += localCells[c * 4] * perCellLoaded[c];
+            }
+            const relErr = Math.abs(reconstructedTotal - totalTrueFlux) / totalTrueFlux;
+            assert.ok(
+                relErr < 1e-6,
+                `Expected exact 100.0% flux conservation at scale=${scaleMul}, relErr=${relErr}`
+            );
+
+            // Smooth filled cells: `linearPalette: true` applies exact `srgbChannelToLinear` vs `linearPalette: false`:
+            const baseParams = {
+                cells,
+                splitColumn: 'w',
+                splitStep: 0,
+                pow10: 0,
+                colorColumn: 'c',
+                colorMin: 0,
+                colorMax: 1,
+                invertColorScale: false,
+                colorScale: [0x4488cc, 0x4488cc],
+                brightCompression: false,
+                cap: scaleMul,
+                g: 0,
+                ex: 0.2,
+                baseSigma: 0.42,
+                deepSigmaAdd: 0,
+                distinctAreaTiles: [{ z: 0, tx: 0, ty: 0, key: '0/0/0' }],
+                decodedGrids: new Map([['0/0/0', grid]]),
+                renderedTileKeys: [] as string[],
+                tileRowsMap,
+            };
+            const rawCells = computeMode0SplitAreaCells({ ...baseParams, linearPalette: false });
+            const linCells = computeMode0SplitAreaCells({ ...baseParams, linearPalette: true });
+            const sR = 0x44 / 255;
+            const sG = 0x88 / 255;
+            const sB = 0xcc / 255;
+            assert.ok(Math.abs(linCells[0] / rawCells[0] - srgbChannelToLinear(sR) / sR) < 1e-5);
+            assert.ok(Math.abs(linCells[1] / rawCells[1] - srgbChannelToLinear(sG) / sG) < 1e-5);
+            assert.ok(Math.abs(linCells[2] / rawCells[2] - srgbChannelToLinear(sB) / sB) < 1e-5);
+        }
+    });
+
+    it('validates real lmsys_light.arrowtiles plain-weight & count-1 area grids when present locally', async () => {
+        const lmsysPath = path.resolve(
+            __dirname,
+            '../../../duckdb-arrowtiles/logs/assets/v02_test_files/lmsys_light.arrowtiles'
+        );
+        if (!fs.existsSync(lmsysPath)) return;
+        const fd = fs.openSync(lmsysPath, 'r');
+        try {
+            const zstdDec = (raw: Uint8Array): Uint8Array =>
+                new Uint8Array(zlibAny.zstdDecompressSync(raw));
+            const src = {
+                getKey: () => lmsysPath,
+                getBytes: async (offset: number, length: number) => {
+                    const buf = Buffer.alloc(length);
+                    const n = fs.readSync(fd, buf, 0, length, offset);
+                    return {
+                        data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + n) as ArrayBuffer,
+                    };
+                },
+            };
+            const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                const code = comp as number;
+                if (comp === Compression.None || code === 1) return ab;
+                if (comp === Compression.Gzip || code === 2) {
+                    return decompressSync(new Uint8Array(ab)).slice().buffer as ArrayBuffer;
+                }
+                return zstdDec(new Uint8Array(ab)).slice().buffer as ArrayBuffer;
+            };
+            const cache = new SharedPromiseCache(128, true, decomp);
+            const pm = new PMTiles(src, cache, decomp);
+            const header = await pm.getHeader();
+            const metadata: any = await pm.getMetadata();
+            const hdrMeta = validateArchiveHeaderMetadata(metadata);
+            const parsedFields = hdrMeta.rawLaneSpecs.map((s) =>
+                s.isKnown ? parseArrowSchemaFields(s.schemaBytes) : []
+            );
+            const catalog = validateV02LaneCatalog(
+                metadata,
+                hdrMeta.rawLaneSpecs,
+                parsedFields,
+                metadata.stats
+            );
+            assert.ok(catalog.mode0PlainAreaMatches.num_of_tokens, 'expected plain-weight match for num_of_tokens');
+            assert.equal(catalog.mode0PlainAreaMatches.num_of_tokens.pow10, 0);
+            assert.equal(catalog.mode0PlainAreaMatches.num_of_tokens.splitStep, 0);
+            assert.ok(catalog.mode0PlainAreaMatches.turn, 'expected unweighted fallback plain match for turn');
+            assert.equal(header.maxZoom >= 4, true);
         } finally {
             fs.closeSync(fd);
         }

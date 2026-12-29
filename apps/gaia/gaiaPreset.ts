@@ -83,7 +83,7 @@ export const GAIA_TRUE_LIGHT_OPTICAL_TONE: OpticalToneMapping = {
             deepZoomLog10Range: [1.6, 2.5],
             minGate: 0.4,
         },
-        psf: {
+        spread: {
             baseSigma: 0.42,
             deepSigmaAdd: 0.25,
             brightGrow: 0.12,
@@ -93,6 +93,7 @@ export const GAIA_TRUE_LIGHT_OPTICAL_TONE: OpticalToneMapping = {
     arcsinhStretch: {
         gamma: 2.1,
         saturation: 2.7,
+        linearPalette: false,
         blackPoint: 0.8,
         whiteRange: 4.0,
         peakWeight: 0.6,

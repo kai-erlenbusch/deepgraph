@@ -183,6 +183,7 @@ export class DatasetSession {
                     groupsColumnToLane: v02Catalog.groupsColumnToLane,
                     mode2AreaMatches: v02Catalog.mode2AreaMatches,
                     mode0SplitAreaMatches: v02Catalog.mode0SplitAreaMatches,
+                    mode0PlainAreaMatches: v02Catalog.mode0PlainAreaMatches,
                     archiveMaxZoom: sd.archiveMaxZoom,
                     rootBounds: sd.rootBounds,
                 });
@@ -409,12 +410,20 @@ export class DatasetSession {
         return this.tileClient.hasPendingAreaWork;
     }
 
+    public get isAreaBoundsPending(): boolean {
+        return this.tileClient.isAreaBoundsPending;
+    }
+
     public getMode2AreaMatch(colorField: string): Mode2AreaGridMatch | null {
         return this.tileClient.getMode2AreaMatch(colorField);
     }
 
-    public getMode0SplitAreaMatch(sizeField: string, reqPow10?: number): Mode0SplitAreaGridMatch | null {
-        return this.tileClient.getMode0SplitAreaMatch(sizeField, reqPow10);
+    public getMode0SplitAreaMatch(
+        sizeField: string,
+        reqPow10?: number,
+        colorField = ''
+    ): Mode0SplitAreaGridMatch | null {
+        return this.tileClient.getMode0SplitAreaMatch(sizeField, reqPow10, colorField);
     }
 
     public setAreaDataListener(

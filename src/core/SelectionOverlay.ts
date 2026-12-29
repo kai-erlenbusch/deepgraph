@@ -318,56 +318,53 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         this.stagingF32[7] = lightBackground ? 0.10 : 0.085;
         this.stagingU32[2] = lightBackground ? 1 : 0;
 
+        const packVerts = (
+            kind: number,
+            pts: ReadonlyArray<readonly [number, number]>,
+            minCount: number,
+            toBacking: (x: number, y: number) => [number, number]
+        ): boolean => {
+            const simp = simplifyRdpPolygon(pts, MAX_LASSO_GPU_VERTICES);
+            if (simp.length < minCount) return false;
+            let minX = Infinity;
+            let maxX = -Infinity;
+            let minY = Infinity;
+            let maxY = -Infinity;
+            for (let i = 0; i < simp.length; i++) {
+                const [bx, by] = toBacking(simp[i][0], simp[i][1]);
+                if (bx < minX) minX = bx;
+                if (bx > maxX) maxX = bx;
+                if (by < minY) minY = by;
+                if (by > maxY) maxY = by;
+                this.stagingF32[12 + i * 2] = bx;
+                this.stagingF32[13 + i * 2] = by;
+            }
+            if (kind === 2 && (maxX < -8 || minX > screenW + 8 || maxY < -8 || minY > screenH + 8)) {
+                return false;
+            }
+            this.stagingU32[0] = kind;
+            this.stagingU32[1] = simp.length;
+            this.stagingF32[8] = minX;
+            this.stagingF32[9] = maxX;
+            this.stagingF32[10] = minY;
+            this.stagingF32[11] = maxY;
+            return true;
+        };
+
         if (hasLiveLine && !hasLasso) {
-            const simp = simplifyRdpPolygon(this.liveLassoCssPoints!, MAX_LASSO_GPU_VERTICES);
-            if (simp.length < 2) return;
-            let minX = Infinity;
-            let maxX = -Infinity;
-            let minY = Infinity;
-            let maxY = -Infinity;
-            const vertBase = 12;
-            for (let i = 0; i < simp.length; i++) {
-                const bx = simp[i][0] * dpr;
-                const by = simp[i][1] * dpr;
-                if (bx < minX) minX = bx;
-                if (bx > maxX) maxX = bx;
-                if (by < minY) minY = by;
-                if (by > maxY) maxY = by;
-                this.stagingF32[vertBase + i * 2] = bx;
-                this.stagingF32[vertBase + i * 2 + 1] = by;
-            }
-            this.stagingU32[0] = 3;
-            this.stagingU32[1] = simp.length;
-            this.stagingF32[8] = minX;
-            this.stagingF32[9] = maxX;
-            this.stagingF32[10] = minY;
-            this.stagingF32[11] = maxY;
+            if (!packVerts(3, this.liveLassoCssPoints!, 2, (x, y) => [x * dpr, y * dpr])) return;
         } else if (hasLasso && lasso) {
-            const simp = simplifyRdpPolygon(lasso.points, MAX_LASSO_GPU_VERTICES);
-            if (simp.length < 3) return;
-            let minX = Infinity;
-            let maxX = -Infinity;
-            let minY = Infinity;
-            let maxY = -Infinity;
-            const vertBase = 12;
-            for (let i = 0; i < simp.length; i++) {
-                const pw = projectDataToWorld64(simp[i][0], simp[i][1], projCtx);
-                const bx = (pw.worldX - camLeft) * invSpanX * screenW;
-                const by = (camTop - pw.worldY) * invSpanY * screenH;
-                if (bx < minX) minX = bx;
-                if (bx > maxX) maxX = bx;
-                if (by < minY) minY = by;
-                if (by > maxY) maxY = by;
-                this.stagingF32[vertBase + i * 2] = bx;
-                this.stagingF32[vertBase + i * 2 + 1] = by;
+            if (
+                !packVerts(2, lasso.points, 3, (x, y) => {
+                    const pw = projectDataToWorld64(x, y, projCtx);
+                    return [
+                        (pw.worldX - camLeft) * invSpanX * screenW,
+                        (camTop - pw.worldY) * invSpanY * screenH,
+                    ];
+                })
+            ) {
+                return;
             }
-            if (maxX < -8 || minX > screenW + 8 || maxY < -8 || minY > screenH + 8) return;
-            this.stagingU32[0] = 2;
-            this.stagingU32[1] = simp.length;
-            this.stagingF32[8] = minX;
-            this.stagingF32[9] = maxX;
-            this.stagingF32[10] = minY;
-            this.stagingF32[11] = maxY;
         } else if (hasRect && rect) {
             const p0 = projectDataToWorld64(rect.minX, rect.minY, projCtx);
             const p1 = projectDataToWorld64(rect.maxX, rect.maxY, projCtx);

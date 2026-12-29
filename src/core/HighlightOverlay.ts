@@ -25,29 +25,36 @@ export interface HighlightMarkerSpec {
 }
 
 export function isSameHighlightMarker(a: HighlightMarkerSpec, b: HighlightMarkerSpec): boolean {
-    if (a.pendingDecode || b.pendingDecode) {
-        return (
-            a.rawRowIdx >= 0 &&
-            b.rawRowIdx >= 0 &&
-            a.tileZ === b.tileZ &&
-            a.tileX === b.tileX &&
-            a.tileY === b.tileY &&
-            a.rawRowIdx === b.rawRowIdx
-        );
-    }
-    if (
+    const sameTileRow =
         a.rawRowIdx >= 0 &&
         b.rawRowIdx >= 0 &&
         a.tileZ === b.tileZ &&
         a.tileX === b.tileX &&
         a.tileY === b.tileY &&
-        a.rawRowIdx === b.rawRowIdx
-    ) {
-        return true;
-    }
+        a.rawRowIdx === b.rawRowIdx;
+    if (a.pendingDecode || b.pendingDecode) return sameTileRow;
+    if (sameTileRow) return true;
     const idA = parseOptionalRowId64(a.rowIdBigInt ?? a.rowId);
     const idB = parseOptionalRowId64(b.rowIdBigInt ?? b.rowId);
     return idA !== null && idB !== null && idA === idB;
+}
+
+function mapMarkerSpatialNorm(
+    dataVal: number,
+    field: string,
+    tileStore: TileGpuStore,
+    projCtx?: AxisProjectionContext
+): number {
+    const db = projCtx?.dataBounds;
+    const rb = projCtx?.rootBounds ?? tileStore.rootBounds;
+    if (field === 'y_u16') {
+        if (db) return (db.max_y - dataVal) / Math.max(1e-12, db.max_y - db.min_y);
+        const span = Math.max(1e-12, rb.maxY - rb.minY);
+        return projCtx?.effectiveFlipY ? (dataVal - rb.minY) / span : (rb.maxY - dataVal) / span;
+    }
+    return db
+        ? (dataVal - db.min_x) / Math.max(1e-12, db.max_x - db.min_x)
+        : (dataVal - rb.minX) / Math.max(1e-12, rb.maxX - rb.minX);
 }
 
 /**
@@ -273,25 +280,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const isSpatial = axis.field === 'x_u16' || axis.field === 'y_u16';
         if (isSpatial) {
             if (marker.rawRowIdx < 0) {
-                // Unloaded neighbor marker: project exact data-space `spatialX` / `spatialY`
                 const dataVal = axis.field === 'y_u16' ? marker.spatialY : marker.spatialX;
                 if (dataVal === undefined || !Number.isFinite(dataVal)) return null;
-                const rb = projCtx?.rootBounds ?? tileStore.rootBounds;
-                const db = projCtx?.dataBounds;
-                const effFlip = projCtx?.effectiveFlipY ?? false;
-                let norm: number;
-                if (axis.field === 'y_u16') {
-                    if (db) {
-                        norm = (db.max_y - dataVal) / Math.max(1e-12, db.max_y - db.min_y);
-                    } else {
-                        const span = Math.max(1e-12, rb.maxY - rb.minY);
-                        norm = effFlip ? (dataVal - rb.minY) / span : (rb.maxY - dataVal) / span;
-                    }
-                } else if (db) {
-                    norm = (dataVal - db.min_x) / Math.max(1e-12, db.max_x - db.min_x);
-                } else {
-                    norm = (dataVal - rb.minX) / Math.max(1e-12, rb.maxX - rb.minX);
-                }
+                const norm = mapMarkerSpatialNorm(dataVal, axis.field, tileStore, projCtx);
                 const domSpan = axis.domain[1] - axis.domain[0];
                 const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
                 const worldPos =
@@ -506,23 +497,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                         : (m.tileX + m.xU16 / 65535.0) * scale;
             } else {
                 const dataVal = sizeField === 'y_u16' ? m.spatialY : m.spatialX;
-                const db = projCtx?.dataBounds;
-                const rb = projCtx?.rootBounds ?? tileStore.rootBounds;
                 if (dataVal !== undefined && Number.isFinite(dataVal)) {
-                    if (sizeField === 'x_u16') {
-                        const minX = db ? db.min_x : rb.minX;
-                        const spanX = Math.max(1e-12, (db ? db.max_x : rb.maxX) - minX);
-                        shiftedVal = (dataVal - minX) / spanX;
-                    } else {
-                        const minY = db ? db.min_y : rb.minY;
-                        const maxY = db ? db.max_y : rb.maxY;
-                        const spanY = Math.max(1e-12, maxY - minY);
-                        shiftedVal = db
-                            ? (maxY - dataVal) / spanY
-                            : projCtx?.effectiveFlipY
-                              ? (dataVal - minY) / spanY
-                              : (maxY - dataVal) / spanY;
-                    }
+                    shiftedVal = mapMarkerSpatialNorm(dataVal, sizeField, tileStore, projCtx);
                 }
             }
         } else if (sizeField) {

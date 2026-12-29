@@ -13,6 +13,7 @@ import {
     mergeSpatialSelectionChunksInWorker,
     parseAreaGridAndSumTables,
     parseArrowSchemaFields,
+    parseCount1AreaTables,
     parseGroupsLaneTable,
     parseLaneTablesFromPayloads,
     parseMode0SplitAreaTables,
@@ -820,29 +821,44 @@ if (isWorkerScope) {
                                 item.sumBuffer instanceof ArrayBuffer
                               ? [item.gridBuffer, item.sumBuffer]
                               : null;
-                        if (!bufs || bufs.length < 2) continue;
+                        const minBufs =
+                            isSplitMode0 && sumLane < 0 && colorFluxSumLane < 0 ? 1 : 2;
+                        if (!bufs || bufs.length < minBufs) continue;
                         try {
-                            const decoded = isSplitMode0
-                                ? parseMode0SplitAreaTables(
-                                      bufs[0],
-                                      bufs[1],
-                                      bufs.length >= 3 ? bufs[2] : null,
-                                      gridLane,
-                                      sumLane,
-                                      colorFluxSumLane,
-                                      cells,
-                                      laneConfigs,
-                                      rawZstdDecompress
-                                  )
-                                : parseAreaGridAndSumTables(
-                                      bufs[0],
-                                      bufs[1],
-                                      gridLane,
-                                      sumLane,
-                                      cells,
-                                      laneConfigs,
-                                      rawZstdDecompress
-                                  );
+                            const decoded =
+                                isSplitMode0 && sumLane < 0
+                                    ? parseCount1AreaTables(
+                                          bufs[0],
+                                          colorFluxSumLane >= 0 && bufs.length >= 2
+                                              ? bufs[1]
+                                              : null,
+                                          gridLane,
+                                          colorFluxSumLane,
+                                          cells,
+                                          laneConfigs,
+                                          rawZstdDecompress
+                                      )
+                                    : isSplitMode0
+                                      ? parseMode0SplitAreaTables(
+                                            bufs[0],
+                                            bufs[1],
+                                            bufs.length >= 3 ? bufs[2] : null,
+                                            gridLane,
+                                            sumLane,
+                                            colorFluxSumLane,
+                                            cells,
+                                            laneConfigs,
+                                            rawZstdDecompress
+                                        )
+                                      : parseAreaGridAndSumTables(
+                                            bufs[0],
+                                            bufs[1],
+                                            gridLane,
+                                            sumLane,
+                                            cells,
+                                            laneConfigs,
+                                            rawZstdDecompress
+                                        );
                             cacheDecodedAreaGridLru(`${pairPrefix}${item.key}`, decoded);
                             acceptedPieceKeys.push(item.key);
                         } catch (pieceErr: any) {
@@ -899,11 +915,18 @@ if (isWorkerScope) {
                             activeSplitGrids.set(dt.key, g);
                         }
                     }
+                    const gainMode: false | 'tile' | 'local' =
+                        data.gainMode === 'local' || data.gainMode === 'tile'
+                            ? data.gainMode
+                            : false;
                     cellsF32 = computeMode0SplitAreaCells({
                         cells,
                         splitColumn: colName,
-                        splitStep: Number(data.splitStep ?? 1.0),
-                        pow10: Number(data.pow10 ?? 1.0),
+                        splitStep: Number(data.splitStep ?? 0.0),
+                        pow10: Number(data.pow10 ?? 0.0),
+                        gainMode,
+                        gainRegions: gainMode ? plan.regions : undefined,
+                        linearPalette: data.linearPalette !== false,
                         colorColumn: String(data.colorColumn ?? ''),
                         colorMin: Number(data.colorMin ?? 0.0),
                         colorMax: Number(data.colorMax ?? 1.0),

@@ -536,6 +536,7 @@ export interface ValidatedV02Catalog {
     area: Record<string, any> | null;
     mode2AreaMatches: Record<string, Mode2AreaGridMatch>;
     mode0SplitAreaMatches: Record<string, Mode0SplitAreaGridMatch>;
+    mode0PlainAreaMatches: Record<string, Mode0SplitAreaGridMatch>;
 }
 
 export function listMode2AreaMatches(
@@ -651,7 +652,7 @@ export function listMode0SplitAreaMatches(
         if (!Array.isArray(sums)) continue;
 
         let fluxSumLane = -1;
-        let pow10 = 1.0;
+        let pow10 = 0.0;
         for (const s of sums) {
             if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
             if (s.column !== undefined && s.column !== null) continue;
@@ -659,14 +660,13 @@ export function listMode0SplitAreaMatches(
             if (!w || typeof w !== 'object' || Array.isArray(w)) continue;
             if (w.column !== splitColumn) continue;
             const sLane = s.lane;
-            const p10 = w.pow10 === undefined ? 1.0 : w.pow10;
+            const p10 = w.pow10 === undefined ? 0.0 : w.pow10;
             if (
                 typeof sLane === 'number' &&
                 Number.isInteger(sLane) &&
                 sLane >= 0 &&
                 typeof p10 === 'number' &&
-                Number.isFinite(p10) &&
-                p10 !== 0
+                Number.isFinite(p10)
             ) {
                 fluxSumLane = sLane;
                 pow10 = p10;
@@ -681,7 +681,7 @@ export function listMode0SplitAreaMatches(
             const cCol = s.column;
             const w = s.weight;
             const sLane = s.lane;
-            const p10 = w?.pow10 === undefined ? 1.0 : w.pow10;
+            const p10 = w?.pow10 === undefined ? 0.0 : w.pow10;
             if (
                 typeof cCol === 'string' &&
                 cCol.length > 0 &&
@@ -721,6 +721,136 @@ export function matchMode0SplitAreaGrid(
     if (!sizeField) return null;
     const matches = listMode0SplitAreaMatches(areaMeta);
     return Object.prototype.hasOwnProperty.call(matches, sizeField) ? matches[sizeField] : null;
+}
+
+/**
+ * Declaratively matches unsplit `Mode 0` plain-weight `"area"` grids (`SPEC.md §7.5.5–§7.5.6`, `pow10 === 0`)
+ * keyed strictly by real payload column name:
+ * - Pass 1: unsplit grids (`!grid.split`) with `{ !column, weight: { column: wc, pow10: undefined | 0 } }`
+ *   plus any matching `{ column: colorCol, weight: { column: wc, pow10: undefined | 0 } }`.
+ * - Pass 2: fallback to ordinary unweighted unsplit sums `{ column: wc, !weight }` (which store the exact
+ *   same `\sum wc` values and `n` counts under `SPEC.md §7.5.5`) when no explicit weight entry exists.
+ */
+export function listMode0PlainAreaMatches(
+    areaMeta: Record<string, any> | null | undefined
+): Record<string, Mode0SplitAreaGridMatch> {
+    const out: Record<string, Mode0SplitAreaGridMatch> = {};
+    if (!areaMeta || typeof areaMeta !== 'object' || Array.isArray(areaMeta)) {
+        return out;
+    }
+    const cells = areaMeta.cells;
+    if (
+        typeof cells !== 'number' ||
+        !Number.isInteger(cells) ||
+        cells < 2 ||
+        cells > 256 ||
+        (cells & (cells - 1)) !== 0
+    ) {
+        return out;
+    }
+    const grids = areaMeta.grids;
+    if (!Array.isArray(grids)) return out;
+
+    const isPayloadCol = (c: unknown): c is string =>
+        typeof c === 'string' &&
+        c.length > 0 &&
+        c !== 'row_id' &&
+        c !== 'x_u16' &&
+        c !== 'y_u16';
+
+    for (const grid of grids) {
+        if (!grid || typeof grid !== 'object' || Array.isArray(grid)) continue;
+        if (grid.split !== undefined && grid.split !== null) continue;
+        const gridLane = grid.lane;
+        if (typeof gridLane !== 'number' || !Number.isInteger(gridLane) || gridLane < 0) continue;
+        const sums = grid.sums;
+        if (!Array.isArray(sums)) continue;
+
+        for (const s of sums) {
+            if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+            if (s.column !== undefined && s.column !== null) continue;
+            const w = s.weight;
+            if (!w || typeof w !== 'object' || Array.isArray(w)) continue;
+            const wc = w.column;
+            const sLane = s.lane;
+            const p10 = w.pow10 === undefined ? 0.0 : w.pow10;
+            if (
+                !isPayloadCol(wc) ||
+                Object.prototype.hasOwnProperty.call(out, wc) ||
+                typeof sLane !== 'number' ||
+                !Number.isInteger(sLane) ||
+                sLane < 0 ||
+                p10 !== 0
+            ) {
+                continue;
+            }
+            const colorSumLaneByColumn: Record<string, number> = {};
+            for (const t of sums) {
+                if (!t || typeof t !== 'object' || Array.isArray(t)) continue;
+                const tc = t.column;
+                const tw = t.weight;
+                const tLane = t.lane;
+                const tp10 = tw?.pow10 === undefined ? 0.0 : tw.pow10;
+                if (
+                    isPayloadCol(tc) &&
+                    tw &&
+                    typeof tw === 'object' &&
+                    tw.column === wc &&
+                    tp10 === 0 &&
+                    typeof tLane === 'number' &&
+                    Number.isInteger(tLane) &&
+                    tLane >= 0 &&
+                    !Object.prototype.hasOwnProperty.call(colorSumLaneByColumn, tc)
+                ) {
+                    colorSumLaneByColumn[tc] = tLane;
+                }
+            }
+            out[wc] = {
+                cells,
+                gridLane,
+                splitColumn: wc,
+                splitStep: 0,
+                fluxSumLane: sLane,
+                pow10: 0,
+                colorSumLaneByColumn,
+            };
+        }
+    }
+
+    for (const grid of grids) {
+        if (!grid || typeof grid !== 'object' || Array.isArray(grid)) continue;
+        if (grid.split !== undefined && grid.split !== null) continue;
+        const gridLane = grid.lane;
+        if (typeof gridLane !== 'number' || !Number.isInteger(gridLane) || gridLane < 0) continue;
+        const sums = grid.sums;
+        if (!Array.isArray(sums)) continue;
+        for (const s of sums) {
+            if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+            if (s.weight !== undefined && s.weight !== null) continue;
+            const col = s.column;
+            const sLane = s.lane;
+            if (
+                !isPayloadCol(col) ||
+                Object.prototype.hasOwnProperty.call(out, col) ||
+                typeof sLane !== 'number' ||
+                !Number.isInteger(sLane) ||
+                sLane < 0
+            ) {
+                continue;
+            }
+            out[col] = {
+                cells,
+                gridLane,
+                splitColumn: col,
+                splitStep: 0,
+                fluxSumLane: sLane,
+                pow10: 0,
+                colorSumLaneByColumn: {},
+            };
+        }
+    }
+
+    return out;
 }
 
 const MAX_V02_LANES = 2048;
@@ -1217,6 +1347,7 @@ export function validateV02LaneCatalog(
         area: validatedArea,
         mode2AreaMatches: listMode2AreaMatches(validatedArea),
         mode0SplitAreaMatches: listMode0SplitAreaMatches(validatedArea),
+        mode0PlainAreaMatches: listMode0PlainAreaMatches(validatedArea),
     };
 }
 
@@ -3899,11 +4030,13 @@ export function parseMode0SplitAreaTables(
     const cellChild = gridTbl.getChild('cell');
     const gridNChild = gridTbl.getChild('n');
     const fluxSumChild = fluxTbl.getChild('sum');
-    if (!rangeChild || !cellChild || !gridNChild || !fluxSumChild) {
+    if (!cellChild || !gridNChild || !fluxSumChild) {
         throw new Error("Invalid ArrowTiles v0.2 split 'area' piece schema");
     }
     const fluxNChild = fluxTbl.getChild('n');
-    const { values: rawRanges, valid: rangeValid } = readTableNullableI16Column(rangeChild, nRows);
+    const { values: rawRanges, valid: rangeValid } = rangeChild
+        ? readTableNullableI16Column(rangeChild, nRows)
+        : { values: new Int16Array(nRows), valid: null };
     const cellIds = readTableU16Column(cellChild, nRows);
     const counts = readTableU32Column(fluxNChild ?? gridNChild, nRows);
     const fluxSums = readTableF64Column(fluxSumChild, nRows);
@@ -4183,11 +4316,147 @@ export function evaluateWorkerColorRampRgb(
     return [r, g, b];
 }
 
+export function srgbChannelToLinear(v: number): number {
+    if (v <= 0.04045) return Math.max(0.0, v / 12.92);
+    return ((v + 0.055) / 1.055) ** 2.4;
+}
+
+/**
+ * Decodes an `"area"` grid lane (and optional unweighted color sum lane) into a 1-bin-per-cell
+ * `DecodedSplitAreaGrid` where every row has unit weight (`1`), preserving total `grid.n` counts
+ * even when the optional color column contains `NULL`s (`sum.n < grid.n`, `SPEC.md §7.5.5`).
+ */
+export function parseCount1AreaTables(
+    gridPayload: ArrayBuffer | Uint8Array,
+    colorSumPayload: ArrayBuffer | Uint8Array | null,
+    gridLane: number,
+    colorSumLane: number,
+    cells: number,
+    laneConfigs: ReadonlyArray<WorkerLaneConfig>,
+    rawDecompressFn: (input: Uint8Array) => Uint8Array
+): DecodedSplitAreaGrid {
+    const totalCells = cells * cells;
+    const hasColor = colorSumLane >= 0 && colorSumPayload !== null && colorSumPayload.byteLength > 0;
+    const tables = parseLaneTablesFromPayloads(
+        hasColor ? [gridPayload, colorSumPayload!] : [gridPayload],
+        hasColor ? [gridLane, colorSumLane] : [gridLane],
+        laneConfigs,
+        rawDecompressFn
+    );
+    if (tables.length === 0) {
+        const emptyOffsets = new Uint32Array(totalCells + 1);
+        return {
+            cells,
+            hasColorWeight: false,
+            cellOffsets: emptyOffsets,
+            binRanges: new Int16Array(0),
+            n: new Uint32Array(0),
+            flux: new Float64Array(0),
+            colorFlux: new Float64Array(0),
+            colorWeight: new Float64Array(0),
+            byteLength: emptyOffsets.byteLength + 32,
+        };
+    }
+    if (tables.length !== (hasColor ? 2 : 1)) {
+        throw new Error('ArrowTiles v0.2 count-1 area piece tuple is incomplete');
+    }
+    const gridTbl = tables[0];
+    const sumTbl = hasColor ? tables[1] : null;
+    const nRows: number = gridTbl.numRows;
+    if (sumTbl && sumTbl.numRows !== nRows) {
+        throw new Error('ArrowTiles v0.2 count-1 area sum row count mismatches grid row count');
+    }
+    const cellChild = gridTbl.getChild('cell');
+    const gridNChild = gridTbl.getChild('n');
+    if (!cellChild || !gridNChild) {
+        throw new Error("Invalid ArrowTiles v0.2 'area' grid piece schema");
+    }
+    const cellIds = readTableU16Column(cellChild, nRows);
+    const gridCounts = readTableU32Column(gridNChild, nRows);
+
+    const cellN = new Uint32Array(totalCells);
+    const cellColorSum = hasColor ? new Float64Array(totalCells) : null;
+    const cellColorWeight = hasColor ? new Float64Array(totalCells) : null;
+    let rawColorSums: Float64Array | null = null;
+    let rawColorCounts: Uint32Array | null = null;
+    if (sumTbl) {
+        const sumChild = sumTbl.getChild('sum');
+        if (!sumChild) {
+            throw new Error("Invalid ArrowTiles v0.2 'area' sum piece schema");
+        }
+        rawColorSums = readTableF64Column(sumChild, nRows);
+        const sumNChild = sumTbl.getChild('n');
+        rawColorCounts = sumNChild ? readTableU32Column(sumNChild, nRows) : gridCounts;
+    }
+
+    for (let i = 0; i < nRows; i++) {
+        const c = cellIds[i];
+        if (c >= totalCells) {
+            throw new Error(`ArrowTiles v0.2 area cell index ${c} exceeds ${totalCells - 1}`);
+        }
+        cellN[c] += gridCounts[i];
+        if (cellColorSum && cellColorWeight && rawColorSums && rawColorCounts) {
+            cellColorSum[c] += rawColorSums[i];
+            cellColorWeight[c] += rawColorCounts[i];
+        }
+    }
+
+    const cellOffsets = new Uint32Array(totalCells + 1);
+    let nnz = 0;
+    for (let c = 0; c < totalCells; c++) {
+        cellOffsets[c] = nnz;
+        if (cellN[c] > 0) nnz++;
+    }
+    cellOffsets[totalCells] = nnz;
+
+    const n = new Uint32Array(nnz);
+    const flux = new Float64Array(nnz);
+    const colorFlux = new Float64Array(hasColor ? nnz : 0);
+    const colorWeight = new Float64Array(hasColor ? nnz : 0);
+    let wIdx = 0;
+    for (let c = 0; c < totalCells; c++) {
+        const cnt = cellN[c];
+        if (cnt === 0) continue;
+        n[wIdx] = cnt;
+        flux[wIdx] = cnt;
+        if (cellColorSum && cellColorWeight) {
+            colorFlux[wIdx] = cellColorSum[c];
+            colorWeight[wIdx] = cellColorWeight[c];
+        }
+        wIdx++;
+    }
+
+    return {
+        cells,
+        hasColorWeight: hasColor,
+        cellOffsets,
+        binRanges: new Int16Array(nnz),
+        n,
+        flux,
+        colorFlux,
+        colorWeight,
+        byteLength:
+            cellOffsets.byteLength +
+            nnz * 14 +
+            colorFlux.byteLength +
+            colorWeight.byteLength,
+    };
+}
+
 export interface Mode0SplitFluxEvalParams {
     cells: number;
     splitColumn: string;
     splitStep: number;
     pow10: number;
+    gainMode?: false | 'tile' | 'local';
+    gainRegions?: ReadonlyArray<{
+        cellBaseIndex: number;
+        qx0: number;
+        qx1: number;
+        qy0: number;
+        qy1: number;
+    }>;
+    linearPalette?: boolean;
     colorColumn: string;
     colorMin: number;
     colorMax: number;
@@ -4240,14 +4509,14 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
 
     const M = distinctAreaTiles.length;
     const cellsSq = cells * cells;
-    if (M === 0 || cellsSq <= 0 || !(splitStep > 0)) {
+    if (M === 0 || cellsSq <= 0) {
         return new Float32Array(0);
     }
 
     const q = 31 - Math.clz32(cells);
     const maskC = cells - 1;
     const invC = 1.0 / cells;
-    const invStep = 1.0 / splitStep;
+    const invStep = splitStep > 0 ? 1.0 / splitStep : 0.0;
     const COORD_STRIDE = 2_097_152;
 
     // Allocate per-tile subtraction arrays sized strictly to each decoded grid's CSR `nnz`!
@@ -4333,12 +4602,14 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
         const rKey = renderedTileKeys[rIdx];
         const rows = tileRowsMap.get(rKey);
         if (!rows || !rows.xyU32 || rows.numRows <= 0) continue;
-        const sizeVals = rows.cols.get(splitColumn);
-        if (!sizeVals) continue;
+        const sizeVals = splitColumn ? (rows.cols.get(splitColumn) ?? null) : null;
+        if (splitColumn && !sizeVals) continue;
         const colorVals = colorColumn ? (rows.cols.get(colorColumn) ?? null) : null;
 
         const { z, tx, ty, xyU32 } = rows;
-        const nRows = Math.min(rows.numRows, xyU32.length, sizeVals.length);
+        const nRows = sizeVals
+            ? Math.min(rows.numRows, xyU32.length, sizeVals.length)
+            : Math.min(rows.numRows, xyU32.length);
         if (nRows <= 0) continue;
 
         for (const [areaZ, bucket] of byZoom.entries()) {
@@ -4358,10 +4629,10 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                     const gy = Math.floor(ty / div);
                     const cellIdx = ((gy & maskC) << q) | (gx & maskC);
                     for (let i = 0; i < nRows; i++) {
-                        const sv = sizeVals[i];
+                        const sv = sizeVals ? sizeVals[i] : 1.0;
                         if (!Number.isFinite(sv)) continue;
-                        const rBin = Math.floor(sv * invStep);
-                        const fVal = 10.0 ** (pow10 * sv);
+                        const rBin = invStep > 0 ? Math.floor(sv * invStep) : 0;
+                        const fVal = pow10 === 0 ? sv : 10.0 ** (pow10 * sv);
                         const cv = colorVals && i < colorVals.length ? colorVals[i] : NaN;
                         addRowToTileCell(
                             singleTileIdx,
@@ -4378,7 +4649,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                     const baseGx = tx * twoPowE;
                     const baseGy = ty * twoPowE;
                     for (let i = 0; i < nRows; i++) {
-                        const sv = sizeVals[i];
+                        const sv = sizeVals ? sizeVals[i] : 1.0;
                         if (!Number.isFinite(sv)) continue;
                         const xy = xyU32[i];
                         const u = xy & 0xffff;
@@ -4386,8 +4657,8 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                         const gx = baseGx + Math.min(maxInside, Math.floor((u * twoPowE) / 65535));
                         const gy = baseGy + Math.min(maxInside, Math.floor((v * twoPowE) / 65535));
                         const cellIdx = ((gy & maskC) << q) | (gx & maskC);
-                        const rBin = Math.floor(sv * invStep);
-                        const fVal = 10.0 ** (pow10 * sv);
+                        const rBin = invStep > 0 ? Math.floor(sv * invStep) : 0;
+                        const fVal = pow10 === 0 ? sv : 10.0 ** (pow10 * sv);
                         const cv = colorVals && i < colorVals.length ? colorVals[i] : NaN;
                         addRowToTileCell(
                             singleTileIdx,
@@ -4422,7 +4693,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
             const baseGx = tx * twoPowE;
             const baseGy = ty * twoPowE;
             for (let i = 0; i < nRows; i++) {
-                const sv = sizeVals[i];
+                const sv = sizeVals ? sizeVals[i] : 1.0;
                 if (!Number.isFinite(sv)) continue;
                 const xy = xyU32[i];
                 const u = xy & 0xffff;
@@ -4438,8 +4709,8 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                 const tIdx = zoomMap.get(ay * COORD_STRIDE + ax);
                 if (tIdx === undefined || !subByTile[tIdx]) continue;
                 const cellIdx = (cy << q) | cx;
-                const rBin = Math.floor(sv * invStep);
-                const fVal = 10.0 ** (pow10 * sv);
+                const rBin = invStep > 0 ? Math.floor(sv * invStep) : 0;
+                const fVal = pow10 === 0 ? sv : 10.0 ** (pow10 * sv);
                 const cv = colorVals && i < colorVals.length ? colorVals[i] : NaN;
                 addRowToTileCell(tIdx, cellIdx, rBin, fVal, Number.isFinite(cv), cv);
             }
@@ -4447,7 +4718,90 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
     }
 
     const outCells = new Float32Array(M * cellsSq * 4);
-    const invKneeFlux = 1.0 / Math.max(1e-300, 10.0 ** (pow10 * cap));
+    if (params.gainMode && params.gainRegions) {
+        for (const reg of params.gainRegions) {
+            const st = subByTile[reg.cellBaseIndex];
+            if (!st) continue;
+            const x0 = Math.max(0, Math.min(cells, Math.round(reg.qx0 * cells)));
+            const x1 = Math.max(x0, Math.min(cells, Math.round(reg.qx1 * cells)));
+            const y0 = Math.max(0, Math.min(cells, Math.round(reg.qy0 * cells)));
+            const y1 = Math.max(y0, Math.min(cells, Math.round(reg.qy1 * cells)));
+            if (x1 <= x0 || y1 <= y0) continue;
+            let all = 0;
+            let loaded = 0;
+            let loadedN = 0;
+            for (let y = y0; y < y1; y++) {
+                const kStart = st.grid.cellOffsets[y * cells + x0];
+                const kEnd = st.grid.cellOffsets[y * cells + x1];
+                for (let k = kStart; k < kEnd; k++) {
+                    all += st.grid.flux[k];
+                    loaded += st.subF[k];
+                    loadedN += st.subN[k];
+                }
+            }
+            const gain = loaded > 0 ? Math.max(1.0, all / loaded) : 1.0;
+            if (params.gainMode === 'local') {
+                const w = x1 - x0;
+                const h = y1 - y0;
+                const allCell = new Float64Array(w * h);
+                const ldCell = new Float64Array(w * h);
+                for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) {
+                        const c = (y0 + y) * cells + x0 + x;
+                        for (let k = st.grid.cellOffsets[c]; k < st.grid.cellOffsets[c + 1]; k++) {
+                            allCell[y * w + x] += st.grid.flux[k];
+                            ldCell[y * w + x] += st.subF[k];
+                        }
+                    }
+                }
+                const meanRowWeight = loadedN > 0 && loaded > 0 ? loaded / loadedN : 1.0;
+                const priorWeight = 20.0 * meanRowWeight;
+                const cellGain = new Float64Array(w * h);
+                let scaledSum = 0.0;
+                const R = 2;
+                for (let y = 0; y < h; y++) {
+                    const j0 = Math.max(0, y - R);
+                    const j1 = Math.min(h - 1, y + R);
+                    for (let x = 0; x < w; x++) {
+                        const i0 = Math.max(0, x - R);
+                        const i1 = Math.min(w - 1, x + R);
+                        let winAll = 0.0;
+                        let winLd = 0.0;
+                        for (let j = j0; j <= j1; j++) {
+                            for (let i = i0; i <= i1; i++) {
+                                winAll += allCell[j * w + i];
+                                winLd += ldCell[j * w + i];
+                            }
+                        }
+                        const gLocal = (winAll + priorWeight * gain) / (winLd + priorWeight);
+                        const gClamped = Math.max(1.0, gLocal);
+                        cellGain[y * w + x] = gClamped;
+                        scaledSum += gClamped * ldCell[y * w + x];
+                    }
+                }
+                const exactTotalFix = scaledSum > 0 ? all / scaledSum : 1.0;
+                for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) {
+                        const o = (reg.cellBaseIndex * cellsSq + (y0 + y) * cells + x0 + x) * 4;
+                        outCells[o] = cellGain[y * w + x] * exactTotalFix;
+                        outCells[o + 3] = -1.0;
+                    }
+                }
+                continue;
+            }
+            for (let y = y0; y < y1; y++) {
+                for (let x = x0; x < x1; x++) {
+                    const o = (reg.cellBaseIndex * cellsSq + y * cells + x) * 4;
+                    outCells[o] = gain;
+                    outCells[o + 3] = -1.0;
+                }
+            }
+        }
+        return outCells;
+    }
+
+    const useLinPal = Boolean(params.linearPalette);
+    const invKneeFlux = 1.0 / Math.max(1e-300, pow10 === 0 ? cap : 10.0 ** (pow10 * cap));
     const safeS0 = Math.max(0.2, baseSigma);
     const safeMaxSig = Math.max(safeS0, maxSigma ?? 4.0);
     const baseSigG = Math.min(safeS0 + Math.max(0.0, deepSigmaAdd) * g, safeMaxSig);
@@ -4494,7 +4848,12 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                 }
                 let tCol = Math.max(0.0, Math.min(1.0, (cBar - colorMin) / cSpan));
                 if (invertColorScale) tCol = 1.0 - tCol;
-                const [cr, cg, cb] = evaluateWorkerColorRampRgb(tCol, colorScale);
+                let [cr, cg, cb] = evaluateWorkerColorRampRgb(tCol, colorScale);
+                if (useLinPal) {
+                    cr = srgbChannelToLinear(cr);
+                    cg = srgbChannelToLinear(cg);
+                    cb = srgbChannelToLinear(cb);
+                }
                 cellR += binFlux * cr;
                 cellG += binFlux * cg;
                 cellB += binFlux * cb;

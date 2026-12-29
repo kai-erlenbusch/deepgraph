@@ -456,9 +456,15 @@ function installInProcessCodecWorker(): () => void {
                         if (Array.isArray(data.newPieces)) {
                             for (const item of data.newPieces) {
                                 try {
+                                    const gBuf = Array.isArray(item.buffers)
+                                        ? item.buffers[0]
+                                        : item.gridBuffer;
+                                    const sBuf = Array.isArray(item.buffers)
+                                        ? item.buffers[1]
+                                        : item.sumBuffer;
                                     const decoded = parseAreaGridAndSumTables(
-                                        item.gridBuffer,
-                                        item.sumBuffer,
+                                        gBuf,
+                                        sBuf,
                                         gridLane,
                                         sumLane,
                                         cells,
@@ -2883,6 +2889,196 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                     fs.closeSync(fd);
                 }
             }
+        } finally {
+            globalThis.setTimeout = origSetTimeout;
+            globalThis.clearTimeout = origClearTimeout;
+            console.warn = origWarn;
+            restoreWorker();
+        }
+    });
+
+    it('automatically self-heals exhausted 4-try areaBackoffByPair entries after 15s cooldown with zero user interaction', async () => {
+        const localGaiaSample = path.resolve(
+            __dirname,
+            '../../logs/assets/v02_test_files/p_gaia_sample.arrowtiles'
+        );
+        if (!fs.existsSync(localGaiaSample)) return;
+
+        const restoreWorker = installInProcessCodecWorker();
+        const origWarn = console.warn;
+        console.warn = () => {};
+        const origSetTimeout = globalThis.setTimeout;
+        const origClearTimeout = globalThis.clearTimeout;
+        type CapturedTimer = {
+            handle: { __earlyTimer: true; idx: number };
+            delay: number;
+            cb: () => void;
+            cleared: boolean;
+        };
+        const capturedTimers: CapturedTimer[] = [];
+        let nextIdx = 1;
+        (globalThis as any).setTimeout = (
+            cb: (...args: any[]) => void,
+            ms?: number,
+            ...args: any[]
+        ) => {
+            const delay = Number(ms ?? 0);
+            if (delay >= 500 && delay <= 16_000) {
+                const rec = {
+                    handle: { __earlyTimer: true as const, idx: nextIdx++ },
+                    delay,
+                    cb: () => cb(...args),
+                    cleared: false,
+                };
+                capturedTimers.push(rec);
+                return rec.handle;
+            }
+            return origSetTimeout(cb, ms, ...args);
+        };
+        (globalThis as any).clearTimeout = (id: any) => {
+            if (id && id.__earlyTimer) {
+                const found = capturedTimers.find((t) => t.handle === id);
+                if (found) found.cleared = true;
+                return;
+            }
+            return origClearTimeout(id);
+        };
+
+        try {
+            const sampleBuf = fs.readFileSync(localGaiaSample);
+            const sampleAb = sampleBuf.buffer.slice(
+                sampleBuf.byteOffset,
+                sampleBuf.byteOffset + sampleBuf.byteLength
+            );
+            const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                if (comp === Compression.None || (comp as number) === 1) return ab;
+                if (comp === Compression.Gzip || (comp as number) === 2) {
+                    const out = zlib.gunzipSync(new Uint8Array(ab));
+                    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+                }
+                const out = zlibAny.zstdDecompressSync(new Uint8Array(ab));
+                return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+            };
+            const probeSrc = {
+                getKey: () => 'probe_auto_recover',
+                getBytes: async (o: number, l: number) => ({ data: sampleAb.slice(o, o + l) }),
+            };
+            const probeCache = new SharedPromiseCache(64, true, decomp);
+            const probePm = new PMTiles(probeSrc, probeCache, decomp);
+            const sHdr = await probePm.getHeader();
+            const sMeta: any = await probePm.getMetadata();
+            const sInsp = inspectArchiveMetadata(sMeta, undefined, {});
+            const rootEntries = await probeCache.getDirectory(
+                probeSrc,
+                sHdr.rootDirectoryOffset,
+                sHdr.rootDirectoryLength,
+                sHdr
+            );
+            const areaMatch = sInsp.v02Catalog!.mode2AreaMatches['teff_gspphot']!;
+            const z3AreaSpans: { start: number; end: number }[] = [];
+            for (const e of rootEntries) {
+                if (e.runLength <= 0) continue;
+                const lIdx = Math.floor(e.tileId / V02_LANE_STEP);
+                const tId = e.tileId - lIdx * V02_LANE_STEP;
+                if (
+                    (lIdx === areaMatch.gridLane || lIdx === areaMatch.sumLane) &&
+                    tId >= 21 &&
+                    tId <= 84
+                ) {
+                    z3AreaSpans.push({
+                        start: sHdr.tileDataOffset + e.offset,
+                        end: sHdr.tileDataOffset + e.offset + e.length,
+                    });
+                }
+            }
+
+            let failZ3Area = false;
+            const client = new PMTilesClient(
+                {
+                    key: 'v02_area_15s_auto_recover',
+                    getBytes: async (off, len) => {
+                        const end = off + len;
+                        if (failZ3Area && z3AreaSpans.some((s) => off < s.end && s.start < end)) {
+                            throw new Error('HTTP 500 6s Outage');
+                        }
+                        return { data: sampleAb.slice(off, end) };
+                    },
+                },
+                [],
+                { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+            );
+            await client.getHeaderAndMetadata();
+            client.configureV02Lanes({
+                lanes: sInsp.v02Catalog!.lanes,
+                columnToLane: sInsp.v02Catalog!.columnToLane,
+                placeLaneIndex: sInsp.v02Catalog!.placeLaneIndex,
+                rowIdLaneIndex: sInsp.v02Catalog!.rowIdLaneIndex,
+                groupsColumnToLane: sInsp.v02Catalog!.groupsColumnToLane,
+                mode2AreaMatches: sInsp.v02Catalog!.mode2AreaMatches,
+                archiveMaxZoom: sHdr.maxZoom,
+                rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+            });
+            const fullBox = { minX: -1, maxX: 1, minY: -1, maxY: 1 };
+            client.setRequestedColumns(['xy_u16', 'teff_gspphot']);
+            client.getVisibleTiles(fullBox, 0, false, true, true);
+            while ((client as any).loadingTiles.size > 0) {
+                await new Promise((r) => origSetTimeout(r, 2));
+            }
+
+            // Start 6s outage: exhaust all 4 tries (initial + 500 + 1000 + 2000 = 3.5s < 6s):
+            failZ3Area = true;
+            capturedTimers.length = 0;
+            const qNorm = { minU: 0.45, maxU: 0.55, minV: 0.45, maxV: 0.55 };
+            client.syncMode2AreaGrids({
+                colorField: 'teff_gspphot',
+                colOrigin: 0,
+                normBounds: qNorm,
+                targetAreaZ: 3,
+                renderedPointKeys: ['0/0/0'],
+            });
+            const waitAreaIdle = async () => {
+                while (
+                    (client as any).areaFetchInflight.size > 0 ||
+                    (client as any).areaResolveInFlight ||
+                    Boolean((client as any).areaQueuedJob)
+                ) {
+                    await new Promise((r) => origSetTimeout(r, 2));
+                }
+            };
+            await waitAreaIdle();
+            for (const _attempt of [2, 3, 4]) {
+                const retryBatch = capturedTimers.filter((t) => !t.cleared && t.delay < 15_000);
+                assert.ok(retryBatch.length > 0);
+                for (const t of retryBatch) {
+                    t.cleared = true;
+                    t.cb();
+                }
+                await waitAreaIdle();
+            }
+            // All 4 tries exhausted -> fallback is Z=2, and >=15s recovery timers are scheduled:
+            const fallbackRegions: any[] = (client as any).areaResolvedData?.regions ?? [];
+            assert.equal(
+                fallbackRegions.every((r) => r.z <= 2),
+                true,
+                'during outage after 4 tries, regions must hold coarse Z<=2 fallback'
+            );
+            const recBatch = capturedTimers.filter((t) => !t.cleared && t.delay >= 15_000);
+            assert.ok(recBatch.length > 0, 'expected >=15s automatic recovery timers on exhausted area pieces');
+
+            // Outage ends before 15s! Fire ONLY the 15s recovery timers with ZERO user clicks / syncMode2AreaGrids calls!
+            failZ3Area = false;
+            for (const t of recBatch) {
+                t.cleared = true;
+                t.cb();
+            }
+            await waitAreaIdle();
+            const healedRegions: any[] = (client as any).areaResolvedData?.regions ?? [];
+            assert.equal(
+                healedRegions.length > 0 && healedRegions.every((r) => r.z === 3),
+                true,
+                `expected automatic self-heal to fine Z=3 regions with 0 user clicks, got ${JSON.stringify(healedRegions.map((r) => r.z))}`
+            );
+            client.destroy();
         } finally {
             globalThis.setTimeout = origSetTimeout;
             globalThis.clearTimeout = origClearTimeout;

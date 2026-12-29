@@ -286,14 +286,32 @@ export interface ZoomRevealConfig {
 export type ZoomRevealSpec = [number, number] | ZoomRevealConfig;
 
 /**
- * Physical linear-flux point & split-`"area"` emission model for `pipeline: 'optical'`.
- * Maps active `size` channel values `v` to linear flux `10^(pow10 * v)` (`SPEC.md §7.5.4`),
- * optional zoom-dependent bright-point knee compression, and energy-conserving Gaussian PSF splatting.
+ * Physical linear-flux point & `"area"` emission model for `pipeline: 'optical'`.
+ * Maps active `size` channel values `v` to linear weight (`v` when `pow10` is omitted/`0`,
+ * `10^(pow10 * v)` when `pow10` is non-zero, or `1` per row when no `size` column is active;
+ * `SPEC.md §7.5.6`), with optional zoom-dependent bright-point knee compression and
+ * energy-conserving Gaussian spread splatting.
  */
 export interface OpticalFluxModel {
-    /** Base-10 exponent factor matching `.arrowtiles` `weight.pow10` (e.g. `-0.4` for inverse log scales, `1.0` for base-10 log values). */
-    pow10: number;
-    /** Whether to compress bright-point linear flux above the zoom-dependent knee (`true` default). */
+    /**
+     * Base-10 exponent factor matching `.arrowtiles` `weight.pow10` (e.g. `-0.4` for inverse log scales,
+     * `1.0` for base-10 log values). When omitted or `0`, the value itself is the linear weight (`SPEC.md §7.5.6`),
+     * and without a `size` column every row counts `1`.
+     */
+    pow10?: number;
+    /**
+     * Plain linear weights only (`pow10` omitted or `0`): positive reference value mapped to unit display flux (`1.0`).
+     * Controls fixed-point `u32` accumulation precision without changing auto-exposed appearance; derived automatically
+     * from `stats` and `totalRows` when omitted.
+     */
+    unit?: number;
+    /**
+     * Plain linear weights only (`pow10` omitted or `0`): scale loaded points to represent unloaded rows in their cell/tile
+     * instead of drawing smooth filled cells. When omitted, defaults automatically to `'local'` on random-order archives
+     * (`metadata.priority.kind === 'random'`) and `false` on column-ordered archives.
+     */
+    sampleGain?: boolean | 'tile' | 'local';
+    /** Whether to compress bright-point linear flux above the zoom-dependent knee (`true` default when `pow10` is non-zero). */
     brightCompression?: boolean;
     /** Optional zoom-dependent bright-point knee in `size` column units (`cap = clamp(base + log10ZoomSlope * log10(relZoom), limit)`). */
     brightKnee?: {
@@ -304,8 +322,8 @@ export interface OpticalFluxModel {
         deepZoomLog10Range?: [number, number];
         minGate?: number;
     };
-    /** Gaussian point-spread function (`sigma` in backing pixels). */
-    psf?: {
+    /** Energy-conserving Gaussian point-spread kernel (`sigma` in backing pixels). */
+    spread?: {
         baseSigma?: number;
         deepSigmaAdd?: number;
         brightGrow?: number;
@@ -320,9 +338,15 @@ export interface OpticalFluxModel {
 export interface OpticalArcsinhStretch {
     /** Post-`arcsinh` contrast gamma (`2.1` default when `arcsinhStretch` is active). */
     gamma?: number;
-    /** Luminance-preserving chromaticity power (`2.7` default; `1.0` = neutral linear ratios). */
+    /** Luminance-preserving chromaticity power (`1.0` default = exact linear colour ratios). */
     saturation?: number;
-    /** Multiplier on the 4th-percentile sky background luminance `lo` (`0.8` default). */
+    /**
+     * Convert sRGB palette & colour-ramp values to linear light before additive flux accumulation
+     * (`true` default so `saturation = 1.0` reproduces exact legend sRGB colours; set `false` to
+     * accumulate raw palette RGB channels directly).
+     */
+    linearPalette?: boolean;
+    /** Multiplier on the 4th-percentile scene background luminance `lo` (`0.8` default). */
     blackPoint?: number;
     /** Minimum white-point dynamic range in multiples of `(median - lo)` (`4.0` default). */
     whiteRange?: number;
@@ -342,7 +366,7 @@ export interface OpticalArcsinhStretch {
  * Optional high-dynamic-range contrast & zoom-exposure transfer profile for `pipeline: 'optical'`.
  * All `t` thresholds are normalized `[0..1]` positions within `size.domain`.
  * When `fluxModel` is provided, activates physical `3 × atomic<u32>` linear-flux accumulation,
- * split `"area"` grid rendering (`v0.2`), and live GPU screen-percentile Lupton `arcsinh` stretch.
+ * `"area"` grid rendering (`v0.2`), and live GPU screen-percentile Lupton `arcsinh` stretch.
  * When `fluxModel` is omitted, `'optical'` mode runs the `v0.1` 16-bit ACES additive pipeline.
  */
 export interface OpticalToneMapping {
@@ -369,7 +393,7 @@ export interface OpticalToneMapping {
             power?: number;
         }>;
     };
-    /** Optional physical linear-flux & PSF emission model (`Mode 0` True-Light + `v0.2` split `"area"` grids). */
+    /** Optional physical linear-flux & Gaussian spread emission model (`Mode 0` linear light + `v0.2` `"area"` grids). */
     fluxModel?: OpticalFluxModel | null;
     /** Optional Lupton `arcsinh` tone-stretch & live GPU screen auto-exposure parameters when `fluxModel` is set. */
     arcsinhStretch?: OpticalArcsinhStretch | null;

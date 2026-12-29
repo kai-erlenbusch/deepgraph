@@ -519,14 +519,16 @@ export class ViewState {
                 domain: [this.colorMin, this.colorMax],
                 invert: this.invertScale,
             },
-            size: {
-                field: this.sizeField,
-                domain: [this.sizeMin, this.sizeMax],
-                range: [this.sizeRange[0], this.sizeRange[1]],
-                ...(this.sizeZoomReveal
-                    ? { zoomReveal: cloneZoomReveal(this.sizeZoomReveal) }
-                    : {}),
-            },
+            size: this.sizeField
+                ? {
+                      field: this.sizeField,
+                      domain: [this.sizeMin, this.sizeMax],
+                      range: [this.sizeRange[0], this.sizeRange[1]],
+                      ...(this.sizeZoomReveal
+                          ? { zoomReveal: cloneZoomReveal(this.sizeZoomReveal) }
+                          : {}),
+                  }
+                : null,
             ...(this.pipeline === 'cartesian' ? { aggregation: this.aggregation } : {}),
             ...(this.opticalTone ? { opticalTone: cloneOpticalTone(this.opticalTone) } : {}),
         };
@@ -598,6 +600,18 @@ export class ViewState {
         const mapped = this.resolveAxisMapping(session);
         const origins = session.colOrigins ?? {};
         tileStore.colOrigins = { ...origins };
+        const numStats: Record<string, { min: number; max: number }> = {};
+        for (const [k, st] of Object.entries(session.summary.stats)) {
+            if (st && st.type !== 'categorical' && Number.isFinite(st.min) && Number.isFinite(st.max)) {
+                numStats[k] = { min: st.min, max: st.max };
+            }
+        }
+        tileStore.numericStats = numStats;
+        tileStore.archiveTotalRows = session.summary.totalRows ?? 0;
+        const rawPrio = (session.summary.rawMetadata as Record<string, any> | undefined)?.priority;
+        tileStore.isRandomPriority = Boolean(
+            rawPrio && typeof rawPrio === 'object' && rawPrio.kind === 'random'
+        );
         const orig = (f: string): number =>
             f !== 'x_u16' && f !== 'y_u16' ? (origins[f] ?? 0) : 0;
         const xOrig = orig(mapped.internalXField);

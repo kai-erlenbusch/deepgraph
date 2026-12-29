@@ -251,73 +251,34 @@ export function projectDataToWorld64(
     clampLinearChart = false
 ): { worldX: number; worldY: number } {
     const { xAxis, yAxis, rootBounds: rb, dataBounds: db, effectiveFlipY, colOrigins } = ctx;
-
-    const mapSpatialNorm = (dataVal: number, fieldName: string): number => {
-        if (fieldName === 'y_u16') {
-            if (db) {
-                const span = Math.max(1e-12, db.max_y - db.min_y);
-                return (db.max_y - dataVal) / span;
+    const projectAxis = (dataVal: number, ax: InternalAxisConfig): number => {
+        let v: number;
+        if (ax.field === 'x_u16' || ax.field === 'y_u16') {
+            if (ax.field === 'y_u16') {
+                v = db
+                    ? (db.max_y - dataVal) / Math.max(1e-12, db.max_y - db.min_y)
+                    : (effectiveFlipY ? dataVal - rb.minY : rb.maxY - dataVal) /
+                      Math.max(1e-12, rb.maxY - rb.minY);
+            } else {
+                v = db
+                    ? (dataVal - db.min_x) / Math.max(1e-12, db.max_x - db.min_x)
+                    : (dataVal - rb.minX) / Math.max(1e-12, rb.maxX - rb.minX);
             }
-            const span = Math.max(1e-12, rb.maxY - rb.minY);
-            return effectiveFlipY ? (dataVal - rb.minY) / span : (rb.maxY - dataVal) / span;
+        } else {
+            const rawShifted = dataVal - (colOrigins[ax.field] ?? 0);
+            v =
+                clampLinearChart && ax.transform !== 'literal'
+                    ? Math.max(
+                          Math.min(ax.domain[0], ax.domain[1]),
+                          Math.min(Math.max(ax.domain[0], ax.domain[1]), rawShifted)
+                      )
+                    : rawShifted;
         }
-        if (db && fieldName === 'x_u16') {
-            const span = Math.max(1e-12, db.max_x - db.min_x);
-            return (dataVal - db.min_x) / span;
-        }
-        const span = Math.max(1e-12, rb.maxX - rb.minX);
-        return (dataVal - rb.minX) / span;
+        const domSpan = ax.domain[1] - ax.domain[0];
+        const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
+        return ax.range[0] + ((v - ax.domain[0]) / safeDom) * (ax.range[1] - ax.range[0]);
     };
-
-    let worldX: number;
-    if (xAxis.field === 'x_u16' || xAxis.field === 'y_u16') {
-        const norm = mapSpatialNorm(dataX, xAxis.field);
-        const domSpan = xAxis.domain[1] - xAxis.domain[0];
-        const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
-        worldX =
-            xAxis.range[0] +
-            ((norm - xAxis.domain[0]) / safeDom) * (xAxis.range[1] - xAxis.range[0]);
-    } else {
-        const rawShifted = dataX - (colOrigins[xAxis.field] ?? 0);
-        const shifted =
-            clampLinearChart && xAxis.transform !== 'literal'
-                ? Math.max(
-                      Math.min(xAxis.domain[0], xAxis.domain[1]),
-                      Math.min(Math.max(xAxis.domain[0], xAxis.domain[1]), rawShifted)
-                  )
-                : rawShifted;
-        const domSpan = xAxis.domain[1] - xAxis.domain[0];
-        const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
-        worldX =
-            xAxis.range[0] +
-            ((shifted - xAxis.domain[0]) / safeDom) * (xAxis.range[1] - xAxis.range[0]);
-    }
-
-    let worldY: number;
-    if (yAxis.field === 'y_u16' || yAxis.field === 'x_u16') {
-        const norm = mapSpatialNorm(dataY, yAxis.field);
-        const domSpan = yAxis.domain[1] - yAxis.domain[0];
-        const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
-        worldY =
-            yAxis.range[0] +
-            ((norm - yAxis.domain[0]) / safeDom) * (yAxis.range[1] - yAxis.range[0]);
-    } else {
-        const rawShifted = dataY - (colOrigins[yAxis.field] ?? 0);
-        const shifted =
-            clampLinearChart && yAxis.transform !== 'literal'
-                ? Math.max(
-                      Math.min(yAxis.domain[0], yAxis.domain[1]),
-                      Math.min(Math.max(yAxis.domain[0], yAxis.domain[1]), rawShifted)
-                  )
-                : rawShifted;
-        const domSpan = yAxis.domain[1] - yAxis.domain[0];
-        const safeDom = Math.abs(domSpan) < 1e-12 ? 1.0 : domSpan;
-        worldY =
-            yAxis.range[0] +
-            ((shifted - yAxis.domain[0]) / safeDom) * (yAxis.range[1] - yAxis.range[0]);
-    }
-
-    return { worldX, worldY };
+    return { worldX: projectAxis(dataX, xAxis), worldY: projectAxis(dataY, yAxis) };
 }
 
 /** Unprojects a CSS pixel `(cssX, cssY)` on the canvas into active-axis **data coordinates** `(dataX, dataY)` in Float64. */
@@ -329,58 +290,30 @@ export function unprojectCssToData64(
     camera: Camera2D,
     ctx: AxisProjectionContext
 ): { dataX: number; dataY: number } {
-    const safeW = Math.max(1, cssWidth);
-    const safeH = Math.max(1, cssHeight);
     const camLeft = camera.position.x + camera.left / camera.zoom;
     const camRight = camera.position.x + camera.right / camera.zoom;
     const camBottom = camera.position.y + camera.bottom / camera.zoom;
     const camTop = camera.position.y + camera.top / camera.zoom;
-
-    const worldX = camLeft + (cssX / safeW) * (camRight - camLeft);
-    const worldY = camTop - (cssY / safeH) * (camTop - camBottom);
-
+    const worldX = camLeft + (cssX / Math.max(1, cssWidth)) * (camRight - camLeft);
+    const worldY = camTop - (cssY / Math.max(1, cssHeight)) * (camTop - camBottom);
     const { xAxis, yAxis, rootBounds: rb, dataBounds: db, effectiveFlipY, colOrigins } = ctx;
-
-    const unmapSpatialNorm = (norm: number, fieldName: string): number => {
-        if (fieldName === 'y_u16') {
-            if (db) {
-                return db.max_y - norm * (db.max_y - db.min_y);
-            }
-            return effectiveFlipY
-                ? rb.minY + norm * (rb.maxY - rb.minY)
-                : rb.maxY - norm * (rb.maxY - rb.minY);
+    const unprojectAxis = (w: number, ax: InternalAxisConfig): number => {
+        const rangeSpan = ax.range[1] - ax.range[0];
+        const t = Math.abs(rangeSpan) < 1e-12 ? 0.0 : (w - ax.range[0]) / rangeSpan;
+        const v = ax.domain[0] + t * (ax.domain[1] - ax.domain[0]);
+        if (ax.field === 'y_u16') {
+            return db
+                ? db.max_y - v * (db.max_y - db.min_y)
+                : effectiveFlipY
+                  ? rb.minY + v * (rb.maxY - rb.minY)
+                  : rb.maxY - v * (rb.maxY - rb.minY);
         }
-        if (db) {
-            return db.min_x + norm * (db.max_x - db.min_x);
+        if (ax.field === 'x_u16') {
+            return db ? db.min_x + v * (db.max_x - db.min_x) : rb.minX + v * (rb.maxX - rb.minX);
         }
-        return rb.minX + norm * (rb.maxX - rb.minX);
+        return v + (colOrigins[ax.field] ?? 0);
     };
-
-    let dataX: number;
-    {
-        const rangeSpan = xAxis.range[1] - xAxis.range[0];
-        const t = Math.abs(rangeSpan) < 1e-12 ? 0.0 : (worldX - xAxis.range[0]) / rangeSpan;
-        const shiftedOrNorm = xAxis.domain[0] + t * (xAxis.domain[1] - xAxis.domain[0]);
-        if (xAxis.field === 'x_u16' || xAxis.field === 'y_u16') {
-            dataX = unmapSpatialNorm(shiftedOrNorm, xAxis.field);
-        } else {
-            dataX = shiftedOrNorm + (colOrigins[xAxis.field] ?? 0);
-        }
-    }
-
-    let dataY: number;
-    {
-        const rangeSpan = yAxis.range[1] - yAxis.range[0];
-        const t = Math.abs(rangeSpan) < 1e-12 ? 0.0 : (worldY - yAxis.range[0]) / rangeSpan;
-        const shiftedOrNorm = yAxis.domain[0] + t * (yAxis.domain[1] - yAxis.domain[0]);
-        if (yAxis.field === 'y_u16' || yAxis.field === 'x_u16') {
-            dataY = unmapSpatialNorm(shiftedOrNorm, yAxis.field);
-        } else {
-            dataY = shiftedOrNorm + (colOrigins[yAxis.field] ?? 0);
-        }
-    }
-
-    return { dataX, dataY };
+    return { dataX: unprojectAxis(worldX, xAxis), dataY: unprojectAxis(worldY, yAxis) };
 }
 
 /**
@@ -442,19 +375,21 @@ export function planGpuFilterExecution(
         hasActive = true;
     }
 
+    const fail = (reason: string, hasActivePredicates = true): GpuFilterPlan => ({
+        supported: false,
+        hasActivePredicates,
+        extraFilterField1: '',
+        extraFilterField2: '',
+        reason,
+    });
+
     if (filter.ranges) {
         for (const [col, pair] of Object.entries(filter.ranges)) {
             if (!pair || pair.length < 2) continue;
             if (!Number.isFinite(pair[0]) || !Number.isFinite(pair[1])) continue;
             hasActive = true;
             if (!requireGpuColumn(col)) {
-                return {
-                    supported: false,
-                    hasActivePredicates: true,
-                    extraFilterField1: '',
-                    extraFilterField2: '',
-                    reason: `Column '${col}' is not resident in archive schemaFields`,
-                };
+                return fail(`Column '${col}' is not resident in archive schemaFields`);
             }
         }
     }
@@ -464,65 +399,30 @@ export function planGpuFilterExecution(
             ([, vals]) => Array.isArray(vals)
         );
         if (catEntries.length > 2) {
-            return {
-                supported: false,
-                hasActivePredicates: true,
-                extraFilterField1: '',
-                extraFilterField2: '',
-                reason: 'More than 2 simultaneous categorical column filters',
-            };
+            return fail('More than 2 simultaneous categorical column filters');
         }
         for (const [col, vals] of catEntries) {
             hasActive = true;
             if (col === 'x_u16' || col === 'y_u16' || !requireGpuColumn(col)) {
-                return {
-                    supported: false,
-                    hasActivePredicates: true,
-                    extraFilterField1: '',
-                    extraFilterField2: '',
-                    reason: `Categorical column '${col}' is not GPU-resident`,
-                };
+                return fail(`Categorical column '${col}' is not GPU-resident`);
             }
             const dict = ctx.categories[col];
             if (dict && dict.length > MAX_GPU_CATEGORY_CODES) {
-                return {
-                    supported: false,
-                    hasActivePredicates: true,
-                    extraFilterField1: '',
-                    extraFilterField2: '',
-                    reason: `Categorical column '${col}' has ${dict.length} > ${MAX_GPU_CATEGORY_CODES} categories`,
-                };
+                return fail(
+                    `Categorical column '${col}' has ${dict.length} > ${MAX_GPU_CATEGORY_CODES} categories`
+                );
             }
             for (const v of vals) {
                 if (typeof v === 'number') {
                     if (!Number.isInteger(v) || v < 0 || v >= MAX_GPU_CATEGORY_CODES) {
-                        return {
-                            supported: false,
-                            hasActivePredicates: true,
-                            extraFilterField1: '',
-                            extraFilterField2: '',
-                            reason: `Category code '${v}' out of [0, ${MAX_GPU_CATEGORY_CODES - 1}]`,
-                        };
+                        return fail(`Category code '${v}' out of [0, ${MAX_GPU_CATEGORY_CODES - 1}]`);
                     }
                 } else if (typeof v === 'string') {
                     if (!dict) {
-                        return {
-                            supported: false,
-                            hasActivePredicates: true,
-                            extraFilterField1: '',
-                            extraFilterField2: '',
-                            reason: `Missing dictionary for categorical column '${col}'`,
-                        };
+                        return fail(`Missing dictionary for categorical column '${col}'`);
                     }
-                    const code = dict.indexOf(v);
-                    if (code >= MAX_GPU_CATEGORY_CODES) {
-                        return {
-                            supported: false,
-                            hasActivePredicates: true,
-                            extraFilterField1: '',
-                            extraFilterField2: '',
-                            reason: `Category '${v}' exceeds 512-code GPU fast-path cap`,
-                        };
+                    if (dict.indexOf(v) >= MAX_GPU_CATEGORY_CODES) {
+                        return fail(`Category '${v}' exceeds 512-code GPU fast-path cap`);
                     }
                 }
             }
@@ -534,13 +434,10 @@ export function planGpuFilterExecution(
     const freeCount = (slot1Free ? 1 : 0) + (slot2Free ? 1 : 0);
 
     if (neededExtraCols.length > freeCount) {
-        return {
-            supported: false,
-            hasActivePredicates: hasActive,
-            extraFilterField1: '',
-            extraFilterField2: '',
-            reason: `Filter needs ${neededExtraCols.length} extra GPU columns, only ${freeCount} idle axis slot(s) available`,
-        };
+        return fail(
+            `Filter needs ${neededExtraCols.length} extra GPU columns, only ${freeCount} idle axis slot(s) available`,
+            hasActive
+        );
     }
 
     let extraFilterField1 = '';
@@ -1085,6 +982,29 @@ fn project_non_spatial_rtc(
     }
     return (effVal - rtcAnchor) * rtcScale;
 }
+
+fn project_axis_val(
+    isSpatial: bool,
+    spCoord: f32,
+    hasBuf: bool,
+    bufVal: f32,
+    domMin: f32,
+    domMax: f32,
+    rtcBase: f32,
+    rtcStep: f32,
+    isLiteral: bool,
+    outPos: ptr<function, f32>
+) -> bool {
+    if (isSpatial) {
+        (*outPos) = rtcBase + spCoord * rtcStep;
+        return true;
+    }
+    if (!hasBuf || !(bufVal == bufVal)) {
+        return false;
+    }
+    (*outPos) = project_non_spatial_rtc(bufVal, domMin, domMax, rtcBase, rtcStep, isLiteral);
+    return true;
+}
 `;
 
 /**
@@ -1145,8 +1065,23 @@ fn eval_ego_slot_mask_selected(localMaskIdx: u32) -> bool {
     return ((w >> (localMaskIdx & 31u)) & 1u) != 0u;
 }
 
-fn eval_slot_mask_selected(localMaskIdx: u32) -> bool {
-    return eval_user_slot_mask_selected(localMaskIdx) && eval_ego_slot_mask_selected(localMaskIdx);
+fn eval_range_clause(mask: u32, idx: u32, val: f32, hasV: bool) -> bool {
+    if ((mask & (1u << idx)) == 0u) {
+        return true;
+    }
+    return hasV && (val == val) && val >= filterU.chanRanges[idx].x && val <= filterU.chanRanges[idx].y;
+}
+
+fn eval_cat_clause(ok: bool, cv: f32, slot: u32) -> bool {
+    if (!ok || !(cv == cv) || cv < -0.25 || cv >= 511.5) {
+        return false;
+    }
+    let code = u32(cv + 0.5);
+    if (abs(cv - f32(code)) > 0.05) {
+        return false;
+    }
+    let w = select(filterU.catMask1[code >> 7u][(code >> 5u) & 3u], filterU.catMask0[code >> 7u][(code >> 5u) & 3u], slot == 0u);
+    return ((w >> (code & 31u)) & 1u) != 0u;
 }
 
 fn eval_global_filter_clauses(
@@ -1173,82 +1108,34 @@ fn eval_global_filter_clauses(
 
     if ((activeFlags & 8u) != 0u) {
         if (targetRelX < filterU.lassoRelAabb.x || targetRelX > filterU.lassoRelAabb.y ||
-            targetFromTopY < filterU.lassoRelAabb.z || targetFromTopY > filterU.lassoRelAabb.w) {
-            return false;
-        }
-        if (!eval_lasso_contains(targetRelX, targetFromTopY, filterU.header.y)) {
+            targetFromTopY < filterU.lassoRelAabb.z || targetFromTopY > filterU.lassoRelAabb.w ||
+            !eval_lasso_contains(targetRelX, targetFromTopY, filterU.header.y)) {
             return false;
         }
     }
 
     let rangeMask = filterU.header.z;
     if (rangeMask != 0u) {
-        if ((rangeMask & 1u) != 0u) {
-            if (!hasC || !(cVal == cVal) || cVal < filterU.chanRanges[0].x || cVal > filterU.chanRanges[0].y) {
-                return false;
-            }
-        }
-        if ((rangeMask & 2u) != 0u) {
-            if (!hasS || !(sVal == sVal) || sVal < filterU.chanRanges[1].x || sVal > filterU.chanRanges[1].y) {
-                return false;
-            }
-        }
-        if ((rangeMask & 4u) != 0u) {
-            if (!hasX || !(xVal == xVal) || xVal < filterU.chanRanges[2].x || xVal > filterU.chanRanges[2].y) {
-                return false;
-            }
-        }
-        if ((rangeMask & 8u) != 0u) {
-            if (!hasY || !(yVal == yVal) || yVal < filterU.chanRanges[3].x || yVal > filterU.chanRanges[3].y) {
-                return false;
-            }
-        }
-        if ((rangeMask & 16u) != 0u) {
-            if (globalX < filterU.chanRanges[4].x || globalX > filterU.chanRanges[4].y) {
-                return false;
-            }
-        }
-        if ((rangeMask & 32u) != 0u) {
-            if (globalY < filterU.chanRanges[5].x || globalY > filterU.chanRanges[5].y) {
-                return false;
-            }
+        if (!eval_range_clause(rangeMask, 0u, cVal, hasC) ||
+            !eval_range_clause(rangeMask, 1u, sVal, hasS) ||
+            !eval_range_clause(rangeMask, 2u, xVal, hasX) ||
+            !eval_range_clause(rangeMask, 3u, yVal, hasY) ||
+            !eval_range_clause(rangeMask, 4u, globalX, true) ||
+            !eval_range_clause(rangeMask, 5u, globalY, true)) {
+            return false;
         }
     }
 
     if ((activeFlags & 16u) != 0u) {
         var cv0 = 0.0;
-        let ok0 = eval_cat_channel_val(
-            filterU.header.w & 0xFFu,
-            cVal, hasC, sVal, hasS, xVal, hasX, yVal, hasY, &cv0
-        );
-        if (!ok0 || !(cv0 == cv0) || cv0 < -0.25 || cv0 >= 511.5) {
-            return false;
-        }
-        let code0 = u32(cv0 + 0.5);
-        if (abs(cv0 - f32(code0)) > 0.05) {
-            return false;
-        }
-        let w0 = filterU.catMask0[code0 >> 7u][(code0 >> 5u) & 3u];
-        if (((w0 >> (code0 & 31u)) & 1u) == 0u) {
+        if (!eval_cat_clause(eval_cat_channel_val(filterU.header.w & 0xFFu, cVal, hasC, sVal, hasS, xVal, hasX, yVal, hasY, &cv0), cv0, 0u)) {
             return false;
         }
     }
 
     if ((activeFlags & 32u) != 0u) {
         var cv1 = 0.0;
-        let ok1 = eval_cat_channel_val(
-            (filterU.header.w >> 8u) & 0xFFu,
-            cVal, hasC, sVal, hasS, xVal, hasX, yVal, hasY, &cv1
-        );
-        if (!ok1 || !(cv1 == cv1) || cv1 < -0.25 || cv1 >= 511.5) {
-            return false;
-        }
-        let code1 = u32(cv1 + 0.5);
-        if (abs(cv1 - f32(code1)) > 0.05) {
-            return false;
-        }
-        let w1 = filterU.catMask1[code1 >> 7u][(code1 >> 5u) & 3u];
-        if (((w1 >> (code1 & 31u)) & 1u) == 0u) {
+        if (!eval_cat_clause(eval_cat_channel_val((filterU.header.w >> 8u) & 0xFFu, cVal, hasC, sVal, hasS, xVal, hasX, yVal, hasY, &cv1), cv1, 1u)) {
             return false;
         }
     }
@@ -1271,33 +1158,6 @@ fn eval_user_filter_selected(
         return false;
     }
     return eval_global_filter_clauses(
-        targetRelX,
-        targetFromTopY,
-        globalX,
-        globalY,
-        cVal, hasC,
-        sVal, hasS,
-        xVal, hasX,
-        yVal, hasY
-    );
-}
-
-fn eval_filter_selected(
-    localMaskIdx: u32,
-    targetRelX: f32,
-    targetFromTopY: f32,
-    globalX: f32,
-    globalY: f32,
-    cVal: f32, hasC: bool,
-    sVal: f32, hasS: bool,
-    xVal: f32, hasX: bool,
-    yVal: f32, hasY: bool
-) -> bool {
-    if (!eval_ego_slot_mask_selected(localMaskIdx)) {
-        return false;
-    }
-    return eval_user_filter_selected(
-        localMaskIdx,
         targetRelX,
         targetFromTopY,
         globalX,

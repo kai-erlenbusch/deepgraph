@@ -159,7 +159,10 @@ interface DeepgraphOptions {
 - **Multiscale Zoom-Adaptive Density & Optical RGB / Log-Density Resolve (`Phase 8b`):**
   - **Optical Additive RGB (`pipeline: 'optical'`):** Supports two data-agnostic accumulation & tone-mapping paths:
     - **Baseline 16-bit ACES Optical (`opticalTone.fluxModel` omitted):** Evaluates per-point RGB from any `ColorScaleName` (including `'turbo'`) or `CustomColorStops` (`2..16` `0xRRGGBB` stops) + signed `size.domain` (`[min, max]` ascending or `[max, min]` reversed, with optional `size.zoomReveal`), applies `three_aces_filmic` + `linear_to_srgb`, and accumulates 16-bit integer channels (`word0 = R16 | (G16 << 16)`, `word1 = B16 | (fluxTickets16 << 16)`, scale `1.0 = 1024.0`, flux-proportional atomic ticket `ceil(max(rU, gU, bU) / 16) <= 3,840`) resolved via `min(ch, 1024u) / 1024.0` (`0.0000%` stationary shimmer).
-    - **Physical Linear-Flux + Lupton `arcsinh` + Split-`"area"` Residual (`opticalTone.fluxModel` set):** Maps `size` values `v` to physical linear flux `10^(pow10 * v)` with optional zoom-dependent bright-point knee compression and energy-conserving Gaussian PSF splatting into `3 × atomic<u32>` (`12 B/px`) storage buffers. On `.arrowtiles v0.2` archives with matching `grid.split` `"area"` lanes (`SPEC.md §7.5.4`), Worker 0 subtracts rendered overlapping tile rows per bin (`Float64`, nullable `range: Int16` guard) and dispatches `32×32` linear-RGB residual cells with single-frame `subtractedTileKeys` handover (`fadeAlpha = 1.0`, `0` double-counting, synchronous auto-disable on chart axes, transitions, and non-spatial filters). A single-encoder GPU compute pass solves screen log-luminance `[4%, 50%, 99.7%]` percentiles `(lo, k, w)` with `0` `mapAsync` stalls and resolves luminance-preserving Lupton `arcsinh` + `gamma` + `saturation` + soft highlight knee (`> 0.8`) + `sRGB`.
+    - **Physical Linear-Flux + Lupton `arcsinh` + `"area"` Residual / Sample Gain (`opticalTone.fluxModel` set):** Accumulates additive linear light into `3 × atomic<u32>` (`12 B/px`) storage buffers with energy-conserving Gaussian spread splatting and self-computed live GPU screen-percentile Lupton `arcsinh` stretch (`[4%, 50%, 99.7%]` `(lo, k, w)`, `0` `mapAsync` stalls, `linearPalette: true` sRGB-to-linear palette conversion by default so `saturation = 1.0` matches category legend swatches). Supports three light weighting modes (`SPEC.md §7.5.6`):
+      1. **Every row counts `1` (`size: null`):** Reuses row counts (`n`) and colour sums from any `.arrowtiles v0.2` `"area"` grid — works out of the box with every archive built with `--area auto`.
+      2. **Plain numeric weight (`size` column, `pow10` omitted or `0`, requires `stats[size].min >= 0`):** Linear weight equals the column value itself (`unit` auto-derived from `stats` and `totalRows` when omitted). *Archive requirement:* light from a numeric column requires stored sums of that column in `"area"` (`--area auto` only adds the default colour column). On random-order archives (`metadata.priority.kind === 'random'`), `sampleGain` defaults to `'local'` (5×5 smoothed per-cell gain rescaled to exact region totals so categorical and numeric views keep crisp point grain with zero overview squares).
+      3. **Logarithmic weight (`size` column and non-zero `pow10`):** Maps `v` to `10^(pow10 * v)` with optional zoom-dependent bright-point knee compression and `grid.split` `"area"` residual subtraction (`Float64`, nullable `range: Int16` guard, atomic `subtractedTileKeys` handover).
   - **Log-Density Points (`'points'` / `D10`):** Both categorical and generic numeric `'points'` modes accumulate into the same `2 × u32` compute buffer and resolve via `log2(1 + count)` brightness with a continuous zoom-adaptive `refCount` (`96 → 1.15` across `Z=0..12+`): categorical Mode 1 packs `word0 = rSum_u16 | (wRgbSum_u16 << 16)` and `word1 = gSum_u16 | (bSum_u16 << 16)` (`Q = 12.0`, `64/64` unique palette colors, `wRgbSum < 5,120` = `2,560` center hits with `0.0000%` shimmer), while numeric Mode 1 accumulates an order-independent `1,024`-level normalized value sum (`word1 = Σ(tU * wVal)`, `prevW < 1,048,576`) and evaluates the colormap on the exact mean scalar in Resolve (`0.0000%` stationary shimmer, `1,024` levels, preventing dense cores from saturating to white).
   - **Continuous Log-Zoom Point Sizing & `'auto'` Exposure/Opacity Semantics:** Rendered point diameter scales smoothly past `zoom = 64` via `pointSize` (`1.0` default) and `zoomBalance` (`0.22` default). When `exposure: 'auto'` or `pointOpacity: 'auto'` is active, gain follows a deterministic `log2(zoom)` curve — preserving the baseline optical exposure/opacity across `Z=0..7` (`zoom <= 36`) and ramping exposure smoothly above `zoom > 36` so deep-zoom starfields (`Z >= 8`) and faint extragalactic overdensities remain crisp without pan-induced brightness pumping.
 
@@ -231,7 +234,9 @@ interface DeepgraphEncoding {
 }
 
 interface OpticalFluxModel {
-  pow10: number;
+  pow10?: number;
+  unit?: number;
+  sampleGain?: boolean | 'tile' | 'local';
   brightCompression?: boolean;
   brightKnee?: {
     base: number;
@@ -241,7 +246,7 @@ interface OpticalFluxModel {
     deepZoomLog10Range?: [number, number];
     minGate?: number;
   };
-  psf?: {
+  spread?: {
     baseSigma?: number;
     deepSigmaAdd?: number;
     brightGrow?: number;
@@ -252,6 +257,7 @@ interface OpticalFluxModel {
 interface OpticalArcsinhStretch {
   gamma?: number;
   saturation?: number;
+  linearPalette?: boolean;
   blackPoint?: number;
   whiteRange?: number;
   peakWeight?: number;

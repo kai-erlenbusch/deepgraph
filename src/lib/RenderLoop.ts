@@ -58,6 +58,11 @@ export class RenderLoop {
     private drewLastTick = false;
     private framesInFlight = 0;
     private occlusionTimer: ReturnType<typeof setInterval> | null = null;
+    private hasDrawnCam = false;
+    private lastDrawnX = 0;
+    private lastDrawnY = 0;
+    private lastDrawnZoom = 1;
+    private areaJumpHoldFrames = 0;
     private perfAccum = {
         frames: 0,
         getVisibleTiles: 0,
@@ -126,7 +131,7 @@ export class RenderLoop {
         currentZ: number,
         currentZoom: number,
         activeFilter: DeepgraphFilter | null
-    ): void {
+    ): boolean {
         const store = this.tileStore;
         const cfg = store.currentConfig;
         const xf = cfg?.x?.field ?? '';
@@ -160,14 +165,14 @@ export class RenderLoop {
         const eligibleMode0Split =
             baseSpatialEligible &&
             fluxParams !== null &&
-            !isCategorical &&
-            Boolean(session.getMode0SplitAreaMatch?.(sf, fluxParams.pow10));
+            (!isCategorical || (fluxParams.pow10 === 0 && Boolean(fluxParams.sampleGain))) &&
+            Boolean(session.getMode0SplitAreaMatch?.(sf, fluxParams.pow10, cf));
 
         if (!eligibleMode2 && !eligibleMode0Split) {
             session.clearMode2AreaActiveResult?.();
             this.computeRasterizer.clearAreaGridData?.();
             store.applyAreaHandoverVisibility?.(null, false);
-            return;
+            return false;
         }
 
         const camLeft = cam.position.x + cam.left / cam.zoom;
@@ -199,40 +204,33 @@ export class RenderLoop {
         const expKind = eligibleMode0Split && fluxParams ? 'mode0_split' : 'mode2';
         const expCol = expKind === 'mode0_split' ? sf : cf;
 
-        if (expKind === 'mode0_split' && fluxParams) {
-            session.syncMode2AreaGrids?.({
-                areaKind: 'mode0_split',
-                sizeField: sf,
-                reqPow10: fluxParams.pow10,
-                colorField: cf,
-                colorMin: cfg.color.domain[0] + cOrigin,
-                colorMax: cfg.color.domain[1] + cOrigin,
-                invertColorScale: Boolean(store.invertColorScale),
-                colorScale: Array.isArray(cfg.color.range)
-                    ? [...cfg.color.range]
-                    : cfg.color.range,
-                brightCompression: fluxParams.brightCompression,
-                cap: fluxParams.cap,
-                g: fluxParams.g,
-                ex: fluxParams.ex,
-                baseSigma: fluxParams.baseSigma,
-                deepSigmaAdd: fluxParams.deepSigmaAdd,
-                brightGrow: fluxParams.brightGrow,
-                maxSigma: fluxParams.maxSigma,
-                targetAreaZ,
-                normBounds,
-                renderedPointKeys: readyInViewKeys,
-            });
-        } else {
-            session.syncMode2AreaGrids?.({
-                areaKind: 'mode2',
-                colorField: cf,
-                colOrigin: cOrigin,
-                targetAreaZ,
-                normBounds,
-                renderedPointKeys: readyInViewKeys,
-            });
-        }
+        const sharedSpec = {
+            colorField: cf,
+            targetAreaZ,
+            normBounds,
+            renderedPointKeys: readyInViewKeys,
+        };
+        session.syncMode2AreaGrids?.(
+            expKind === 'mode0_split' && fluxParams
+                ? {
+                      ...fluxParams,
+                      ...sharedSpec,
+                      areaKind: 'mode0_split',
+                      sizeField: sf,
+                      reqPow10: fluxParams.pow10,
+                      colorMin: cfg.color.domain[0] + cOrigin,
+                      colorMax: cfg.color.domain[1] + cOrigin,
+                      invertColorScale: Boolean(store.invertColorScale),
+                      colorScale: Array.isArray(cfg.color.range)
+                          ? [...cfg.color.range]
+                          : cfg.color.range,
+                  }
+                : {
+                      ...sharedSpec,
+                      areaKind: 'mode2',
+                      colOrigin: cOrigin,
+                  }
+        );
         const activeArea = this.computeRasterizer.getActiveAreaData?.() ?? null;
         const matchedArea =
             activeArea &&
@@ -244,6 +242,16 @@ export class RenderLoop {
             this.computeRasterizer.clearAreaGridData?.();
         }
         store.applyAreaHandoverVisibility?.(matchedArea, true);
+        const hasOverlap = Boolean(
+            matchedArea?.regions.some(
+                (r) =>
+                    r.normX1 > normBounds.minU &&
+                    r.normX0 < normBounds.maxU &&
+                    r.normY1 > normBounds.minV &&
+                    r.normY0 < normBounds.maxV
+            )
+        );
+        return !hasOverlap;
     }
 
     public resetViewCache(): void {
@@ -253,6 +261,8 @@ export class RenderLoop {
         this.hasPendingUpdates = false;
         this.overlayDirty = true;
         this.currentZDisplay = 0;
+        this.hasDrawnCam = false;
+        this.areaJumpHoldFrames = 0;
     }
 
     /** Everything about the camera and canvas that affects the picture. */
@@ -476,7 +486,32 @@ export class RenderLoop {
                 );
                 const projContexts = this.getProjectionContexts(session);
                 const activeFilter = this.getActiveFilter();
-                this.syncMode2AreaState(session, cam, currentZ, currentZoom, activeFilter);
+                const needsAreaHold = this.syncMode2AreaState(
+                    session,
+                    cam,
+                    currentZ,
+                    currentZoom,
+                    activeFilter
+                );
+                if (needsAreaHold && this.hasDrawnCam && session.isAreaBoundsPending) {
+                    const spanX = Math.abs(cam.right - cam.left) / Math.max(1e-12, cam.zoom);
+                    const spanY = Math.abs(cam.top - cam.bottom) / Math.max(1e-12, cam.zoom);
+                    const zRatio = Math.max(
+                        cam.zoom / Math.max(1e-30, this.lastDrawnZoom),
+                        this.lastDrawnZoom / Math.max(1e-30, cam.zoom)
+                    );
+                    if (
+                        (zRatio > 1.5 ||
+                            Math.abs(cam.position.x - this.lastDrawnX) > 0.25 * spanX ||
+                            Math.abs(cam.position.y - this.lastDrawnY) > 0.25 * spanY) &&
+                        ++this.areaJumpHoldFrames <= 2
+                    ) {
+                        this.overlayDirty = true;
+                        this.drewLastTick = false;
+                        return;
+                    }
+                }
+                this.areaJumpHoldFrames = 0;
                 const t3 = performance.now();
 
                 // Render order (`Priority 2`):
@@ -532,6 +567,10 @@ export class RenderLoop {
                 );
 
                 if (drawn) {
+                    this.hasDrawnCam = true;
+                    this.lastDrawnX = cam.position.x;
+                    this.lastDrawnY = cam.position.y;
+                    this.lastDrawnZoom = cam.zoom;
                     this.trackSubmittedFrame();
                     this.labelOverlay?.updateFrame?.(
                         cam,

@@ -277,8 +277,16 @@ export class ControlsPanel {
 
         const vs = this.plot.getViewState();
         const schemaFields = summary.schemaFields;
+        const COUNT1_SIZE_OPTION = '(count = 1)';
         const colorSizeOptions =
             schemaFields.length > 0 ? schemaFields : [vs.colorField || 'x'];
+        const nonNegNumericFields = schemaFields.filter((f) => {
+            const st = summary.stats[f];
+            return st && st.type !== 'categorical' && Number.isFinite(st.min) && st.min >= 0;
+        });
+        const sizeFieldOptions = isGaia
+            ? colorSizeOptions
+            : [COUNT1_SIZE_OPTION, ...nonNegNumericFields];
         const xAxisOptions = [SPATIAL_X_OPTION, ...schemaFields];
         const yAxisOptions = [SPATIAL_Y_OPTION, ...schemaFields];
         const gaiaMagCol = schemaFields.includes('phot_g_mean_mag')
@@ -313,15 +321,16 @@ export class ControlsPanel {
             smoothingKernel: vs.smoothingKernel,
             xAxisLabel: vs.xField ?? SPATIAL_X_OPTION,
             yAxisLabel: vs.yField ?? SPATIAL_Y_OPTION,
-            sizeField: vs.sizeField,
+            sizeField: !isGaia && !vs.sizeField ? COUNT1_SIZE_OPTION : vs.sizeField,
             sizeMin: vs.sizeMin,
             sizeMax: vs.sizeMax,
             sizeZoomReveal: vs.sizeZoomReveal,
             opticalTone: vs.opticalTone,
             trueLightFlux: initTrueLight,
             contrastGamma: vs.opticalTone?.arcsinhStretch?.gamma ?? 2.1,
-            colorSaturation: vs.opticalTone?.arcsinhStretch?.saturation ?? 2.7,
-            brightStarCompression: vs.opticalTone?.fluxModel?.brightCompression ?? true,
+            colorSaturation:
+                vs.opticalTone?.arcsinhStretch?.saturation ?? (isGaia ? 2.7 : 1.0),
+            brightStarCompression: vs.opticalTone?.fluxModel?.brightCompression ?? isGaia,
             flipY: vs.flipY,
             pointSize: vs.pointSize,
             zoomBalance: vs.zoomBalance,
@@ -368,16 +377,15 @@ export class ControlsPanel {
                 const baseFm =
                     state.opticalTone?.fluxModel ??
                     savedTrueLightTone?.fluxModel ??
-                    GAIA_TRUE_LIGHT_OPTICAL_TONE.fluxModel!;
+                    (isGaia ? GAIA_TRUE_LIGHT_OPTICAL_TONE.fluxModel! : {});
                 const baseSt =
                     state.opticalTone?.arcsinhStretch ??
                     savedTrueLightTone?.arcsinhStretch ??
-                    GAIA_TRUE_LIGHT_OPTICAL_TONE.arcsinhStretch ??
-                    {};
+                    (isGaia ? GAIA_TRUE_LIGHT_OPTICAL_TONE.arcsinhStretch ?? {} : {});
                 const nextTone: OpticalToneMapping = {
                     fluxModel: {
                         ...baseFm,
-                        brightCompression: state.brightStarCompression,
+                        ...(baseFm.pow10 ? { brightCompression: state.brightStarCompression } : {}),
                     },
                     arcsinhStretch: {
                         ...baseSt,
@@ -400,15 +408,30 @@ export class ControlsPanel {
                 savedTrueLightTone = ot;
                 state.trueLightFlux = true;
                 state.contrastGamma = ot.arcsinhStretch?.gamma ?? 2.1;
-                state.colorSaturation = ot.arcsinhStretch?.saturation ?? 2.7;
-                state.brightStarCompression = ot.fluxModel.brightCompression ?? true;
+                state.colorSaturation =
+                    ot.arcsinhStretch?.saturation ?? (isGaia ? 2.7 : 1.0);
+                state.brightStarCompression =
+                    ot.fluxModel.brightCompression ?? Boolean(ot.fluxModel.pow10);
             } else if (ot) {
                 state.trueLightFlux = false;
             }
         };
 
         const pushStateToPlot = () => {
-            const isOpticalBaseline = state.mode === 'Gaia Baseline';
+            if (
+                state.trueLightFlux &&
+                !isGaia &&
+                state.sizeField !== COUNT1_SIZE_OPTION &&
+                !nonNegNumericFields.includes(state.sizeField)
+            ) {
+                state.sizeField = COUNT1_SIZE_OPTION;
+                if (this.gui) {
+                    this.gui.controllersRecursive().forEach((c: any) => c.updateDisplay());
+                }
+            }
+            const resolvedSizeField =
+                state.sizeField === COUNT1_SIZE_OPTION ? '' : state.sizeField;
+            const isOpticalBaseline = state.mode === 'Gaia Baseline' || state.trueLightFlux;
             const isCat = Boolean(this.plot.getCategories(state.colorField));
             const baseAgg: 'points' | 'mean_field' =
                 !isCat && state.aggregationMode === 'Mean Field (Per-Pixel Mean)'
@@ -432,7 +455,7 @@ export class ControlsPanel {
                 invertScale: state.invertScale,
                 lightBackground: state.lightBackground,
                 smoothingKernel: state.smoothingKernel,
-                sizeField: state.sizeField,
+                sizeField: resolvedSizeField,
                 sizeMin: state.sizeMin,
                 sizeMax: state.sizeMax,
                 sizeZoomReveal: isOpticalBaseline
@@ -740,7 +763,7 @@ export class ControlsPanel {
             };
         }
         chartFolder
-            .add(state, 'sizeField', colorSizeOptions)
+            .add(state, 'sizeField', sizeFieldOptions)
             .name('Size By')
             .onChange(handleSizeFieldChange);
         sizeMinCtrl = chartFolder
@@ -770,7 +793,7 @@ export class ControlsPanel {
                 }
                 pushStateToPlot();
             });
-        if (isGaia || initTrueLight) {
+        {
             const pushTrueLightTone = () => {
                 if (!state.trueLightFlux) {
                     state.trueLightFlux = true;
@@ -792,10 +815,12 @@ export class ControlsPanel {
                 .add(state, 'colorSaturation', 0.5, 4.0, 0.05)
                 .name('Color Saturation')
                 .onChange(pushTrueLightTone);
-            multiscaleFolder
-                .add(state, 'brightStarCompression')
-                .name('Bright-Star Compression')
-                .onChange(pushTrueLightTone);
+            if (isGaia || Boolean(vs.opticalTone?.fluxModel?.pow10)) {
+                multiscaleFolder
+                    .add(state, 'brightStarCompression')
+                    .name('Bright-Star Compression')
+                    .onChange(pushTrueLightTone);
+            }
         }
         multiscaleFolder
             .add(state, 'pointSize', 0.25, 3.0, 0.05)

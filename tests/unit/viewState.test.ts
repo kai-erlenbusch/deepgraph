@@ -1043,4 +1043,158 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             else (globalThis as any).GPUBufferUsage = prevUsage;
         }
     });
+
+    it('supports any-number-as-light: size:null idempotency, negative-min rejection, billion-row u32-safe unit derivation & sampleGain defaults', async () => {
+        const { ViewState } = await import('../../src/lib/ViewState.ts');
+        const { TileGpuStore, derivePlainFluxUnit } = await import('../../src/core/TileGpuStore.ts');
+
+        // 1. ViewState `size: null` idempotency across `applyEncoding` <-> `toEncoding` round-trips
+        const vs = new ViewState(0);
+        const mockSession: any = {
+            embeddedView: { xField: null, yField: null, colorField: 'clusters_14', sizeField: '' },
+            setRequestedColumns() {},
+            summary: {
+                totalRows: 2_835_490,
+                rawMetadata: { priority: { kind: 'random', seed: 42 } },
+                schemaFields: ['clusters_14', 'num_of_tokens', 'signed_metric'],
+                categories: { clusters_14: ['A', 'B', 'C'] },
+                stats: {
+                    num_of_tokens: { min: 1, max: 8113, p05: 5, p95: 800 },
+                    signed_metric: { min: -5.0, max: 100.0, p05: -2, p95: 80 },
+                },
+                rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+            },
+            colOrigins: { num_of_tokens: 0, signed_metric: 0 },
+            hasFlipYMetadata: false,
+            effectiveFlipY: false,
+            isLanesMode: true,
+            isRandomPriority: true,
+        };
+        vs.initFromSession(mockSession);
+        vs.applyEncoding(
+            {
+                pipeline: 'optical',
+                color: { field: 'clusters_14' },
+                size: null,
+                opticalTone: { fluxModel: {} },
+            },
+            mockSession
+        );
+        const enc1 = vs.toEncoding();
+        assert.equal(enc1.size, null, 'size: null must round-trip idempotently in toEncoding()');
+        vs.applyEncoding(enc1, mockSession);
+        assert.equal(vs.toEncoding().size, null);
+
+        // 2. Billion-row `derivePlainFluxUnit` overflow/underflow verification (`10^9` rows, `[1, 8113]`):
+        const uLmsys = derivePlainFluxUnit({ min: 1, max: 8113 }, 2_835_490, 1.0);
+        assert.ok(uLmsys > 89 && uLmsys < 91, `expected ~90.07 unit for LMSys tokens, got ${uLmsys}`);
+        const uCount1 = derivePlainFluxUnit(undefined, 2_835_490, 1.0);
+        assert.equal(uCount1, 1.0);
+
+        const uBillion = derivePlainFluxUnit({ min: 1, max: 8113 }, 1_000_000_000, 1.0);
+        // At 10^9 rows (`25,000` loaded -> gain = 40,000):
+        // - Even if 0.1% of 10^9 rows (`1,000,000` rows * mean weight `90`) hit a single pixel,
+        //   fixed-point sum `flux / uBillion * 65536` MUST stay strictly `< 3,758,096,384` (no u32 overflow)!
+        const peakPixelU32 = ((1_000_000 * 90) / uBillion) * 65_536;
+        assert.ok(
+            peakPixelU32 < 3_758_096_384,
+            `Billion-row peak pixel u32=${peakPixelU32} must stay < LINEAR_FLUX_MAX_ACCUM`
+        );
+        // - CRITICAL: Stage-1 `splat_linear_flux_point` quantizes un-gained points to `u32` BEFORE
+        //   `area_impl` multiplies by `gain` (`40,000`), so a single 1-token dot's pre-gain 2x2 bilinear
+        //   tap (`0.25 * 65536 / uBillion`) MUST already register `>= 5u` (`> 0u` even on 0.19 linear sRGB channels)!
+        const preGainBilinearTapU32 = Math.round(((1.0 / uBillion) * 65_536) * 0.25);
+        assert.ok(
+            preGainBilinearTapU32 >= 5,
+            `Billion-row pre-gain 1-token bilinear tap u32=${preGainBilinearTapU32} must not underflow before gain`
+        );
+        const singleOneTokenU32 = ((1.0 * 40_000) / uBillion) * 65_536;
+        assert.ok(
+            singleOneTokenU32 >= 512,
+            `Billion-row post-gain 1-token dot u32=${singleOneTokenU32} must not underflow`
+        );
+
+        // Zero-anchored power-law / outlier columns (`min === 0`, e.g. citations `0..500,000` or bytes `0..10,000,000`)
+        // must preserve non-zero Stage-1 `u32` counts on small positive rows (`w = 1..10`) up to 10^9 rows without overflowing `sMax`!
+        for (const totalRows of [1_000_000, 1_000_000_000]) {
+            for (const sMax of [500_000, 10_000_000]) {
+                const uSkew = derivePlainFluxUnit({ min: 0, max: sMax }, totalRows, 1.0);
+                const tap1 = Math.round(((1.0 / uSkew) * 65_536) * 0.25);
+                const tap10Dark = Math.round(((10.0 / uSkew) * 65_536) * 0.0762 * 0.25);
+                const maxOutlierU32 = (sMax / uSkew) * 65_536;
+                assert.ok(tap1 >= 4, `rows=${totalRows} min=0 max=${sMax}: w=1 bilinear tap=${tap1} must not underflow`);
+                assert.ok(tap10Dark >= 2, `rows=${totalRows} min=0 max=${sMax}: w=10 dark channel tap=${tap10Dark} must not underflow`);
+                assert.ok(maxOutlierU32 < 3_758_096_384 * 0.25, `rows=${totalRows} min=0 max=${sMax}: max outlier u32=${maxOutlierU32} must not overflow`);
+            }
+        }
+
+        // 3. `TileGpuStore.isLinearFluxMode0` & `evaluateLinearFluxZoomParams`:
+        const mockDevice: any = {
+            createBuffer: ({ size }: any) => ({ size, destroy() {} }),
+            queue: { writeBuffer: () => {} },
+        };
+        const store = new TileGpuStore(mockDevice, { minX: -1, maxX: 1, minY: -1, maxY: 1 }, 16);
+        store.categoricalDictionaries.clusters_14 = ['A', 'B', 'C'];
+        vs.syncToTileStore(store, mockSession, false);
+        assert.equal(store.isLinearFluxMode0, true, 'count-1 (size: null) must enable linear-light Mode 0');
+        const zpRandom = store.evaluateLinearFluxZoomParams(1.0)!;
+        assert.ok(zpRandom);
+        assert.equal(zpRandom.pow10, 0);
+        assert.equal(zpRandom.sampleGain, 'local', 'random-priority archive defaults sampleGain to "local"');
+        assert.equal(zpRandom.linearPalette, true, 'linearPalette defaults to true');
+
+        // Column-sorted archive (`isRandomPriority = false`) defaults `sampleGain` to `false`:
+        store.isRandomPriority = false;
+        assert.equal(store.evaluateLinearFluxZoomParams(1.0)!.sampleGain, false);
+        store.isRandomPriority = true;
+
+        // Positive numeric column (`num_of_tokens`) enables linear-light Mode 0 with auto-derived `cap`:
+        vs.applyEncoding({ size: { field: 'num_of_tokens' } }, mockSession);
+        vs.syncToTileStore(store, mockSession, false);
+        assert.equal(store.isLinearFluxMode0, true);
+        assert.ok(Math.abs(store.evaluateLinearFluxZoomParams(1.0)!.cap - uLmsys) < 1e-6);
+
+        // Negative-min column (`signed_metric`, `min = -5.0 < 0`) MUST reject linear-light Mode 0!
+        vs.applyEncoding({ size: { field: 'signed_metric' } }, mockSession);
+        vs.syncToTileStore(store, mockSession, false);
+        assert.equal(
+            store.isLinearFluxMode0,
+            false,
+            'columns with stats.min < 0 must reject linear-light Mode 0'
+        );
+
+        // Categorical column (`clusters_14`) in `size` MUST reject linear-light Mode 0!
+        vs.applyEncoding({ size: { field: 'clusters_14' } }, mockSession);
+        vs.syncToTileStore(store, mockSession, false);
+        assert.equal(
+            store.isLinearFluxMode0,
+            false,
+            'categorical size columns must reject linear-light Mode 0'
+        );
+
+        // Deep-zoom `absLogKnee > 6.8` uses `fluxToU32Scale === 262_144.0`, and `spread` neutral config works:
+        vs.applyEncoding(
+            {
+                size: { field: 'num_of_tokens' },
+                opticalTone: {
+                    fluxModel: {
+                        pow10: -0.4,
+                        brightKnee: { base: 13.0, log10ZoomSlope: 2.0, limit: 22.0 },
+                        spread: { baseSigma: 0.5, deepSigmaAdd: 0.2, brightGrow: 0.08, maxSigma: 1.1 },
+                    },
+                    arcsinhStretch: { linearPalette: false, saturation: 2.7 },
+                },
+            },
+            mockSession
+        );
+        vs.syncToTileStore(store, mockSession, false);
+        const zpDeep = store.evaluateLinearFluxZoomParams(10 ** 4)!; // log10(relZoom)=4 -> cap = 13 + 8 = 21 -> |(-0.4)*21| = 8.4 > 6.8
+        assert.ok(zpDeep);
+        assert.equal(zpDeep.fluxToU32Scale, 262_144);
+        assert.equal(zpDeep.linearPalette, false);
+        assert.equal(zpDeep.baseSigma, 0.5);
+        assert.equal(zpDeep.brightGrow, 0.08);
+        assert.equal(zpDeep.maxSigma, 1.1);
+        store.dispose();
+    });
 });

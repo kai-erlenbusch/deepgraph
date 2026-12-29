@@ -138,6 +138,28 @@ function packRgb24BgrShift8(hex: number): number {
     return ((r | (g << 8) | (b << 16)) << 8) >>> 0;
 }
 
+function readBatchRowIdPair(
+    b: ColumnarEdgeBatch,
+    i: number
+): [bigint | null, bigint | null, number | bigint | undefined, number | bigint | undefined] {
+    const ep = b.endpointFlags;
+    const hasSrc = ep
+        ? (ep[i] & EP_BATCH_HAS_SRC_ID) !== 0 && Boolean(b.sourceRowIds)
+        : Boolean(b.sourceRowIds && i < b.sourceRowIds.length);
+    const hasDst = ep
+        ? (ep[i] & EP_BATCH_HAS_DST_ID) !== 0 && Boolean(b.targetRowIds)
+        : Boolean(b.targetRowIds && i < b.targetRowIds.length);
+    const sRaw = hasSrc && b.sourceRowIds ? b.sourceRowIds[i] : undefined;
+    const tRaw = hasDst && b.targetRowIds ? b.targetRowIds[i] : undefined;
+    const toU64 = (v: number | bigint | undefined): bigint | null =>
+        v !== undefined
+            ? typeof v === 'bigint'
+                ? BigInt.asUintN(64, v)
+                : BigInt(v >>> 0)
+            : null;
+    return [toU64(sRaw), toU64(tRaw), sRaw, tRaw];
+}
+
 function estimateColumnarBatchCpuBytes(batch: ColumnarEdgeBatch | null): number {
     if (!batch) return 0;
     const seen = new Set<ArrayBufferLike>();
@@ -177,6 +199,27 @@ function estimateColumnarBatchCpuBytes(batch: ColumnarEdgeBatch | null): number 
  *   freehand lasso cross-filters execute at `180 FPS` directly in WGSL in target world space
  *   prior to 2-second axis transition `mix(...)`.
  */
+function makeEdgeStyle(
+    width: number | [number, number],
+    opacity: number,
+    colorHex: number
+): Required<EdgeStyleOptions> {
+    return {
+        width,
+        weightDomain: [0.0, 1.0],
+        curvature: 0.18,
+        opacity,
+        colorHex,
+        directed: true,
+        animatePulse: false,
+        filterMode: 'auto',
+        layer: 'auto',
+        colorMode: 'uniform',
+        lengthFade: null,
+        lengthFadeMinAlpha: 0.15,
+    };
+}
+
 export class EdgeOverlay {
     private rendererWrapper: Renderer;
     private filterResources: FilterGpuResources;
@@ -198,50 +241,9 @@ export class EdgeOverlay {
         return this.pinnedEgoLayer;
     }
 
-    private staticStyle: Required<EdgeStyleOptions> = {
-        width: 1.35,
-        weightDomain: [0.0, 1.0],
-        curvature: 0.18,
-        opacity: 0.40,
-        colorHex: 0x8a94a6,
-        directed: true,
-        animatePulse: false,
-        filterMode: 'auto',
-        layer: 'auto',
-        colorMode: 'uniform',
-        lengthFade: null,
-        lengthFadeMinAlpha: 0.15,
-    };
-
-    private pinnedStyle: Required<EdgeStyleOptions> = {
-        width: [1.15, 2.6],
-        weightDomain: [0.0, 1.0],
-        curvature: 0.18,
-        opacity: 0.86,
-        colorHex: 0xfbbf24,
-        directed: true,
-        animatePulse: false,
-        filterMode: 'auto',
-        layer: 'auto',
-        colorMode: 'uniform',
-        lengthFade: null,
-        lengthFadeMinAlpha: 0.15,
-    };
-
-    private hoverStyle: Required<EdgeStyleOptions> = {
-        width: 1.35,
-        weightDomain: [0.0, 1.0],
-        curvature: 0.18,
-        opacity: 0.80,
-        colorHex: 0x7dd3fc,
-        directed: true,
-        animatePulse: false,
-        filterMode: 'auto',
-        layer: 'auto',
-        colorMode: 'uniform',
-        lengthFade: null,
-        lengthFadeMinAlpha: 0.15,
-    };
+    private staticStyle: Required<EdgeStyleOptions> = makeEdgeStyle(1.35, 0.40, 0x8a94a6);
+    private pinnedStyle: Required<EdgeStyleOptions> = makeEdgeStyle([1.15, 2.6], 0.86, 0xfbbf24);
+    private hoverStyle: Required<EdgeStyleOptions> = makeEdgeStyle(1.35, 0.80, 0x7dd3fc);
 
     private pinnedExplicitKeys = new Set<keyof EdgeStyleOptions>();
     private hoverExplicitKeys = new Set<keyof EdgeStyleOptions>();
@@ -457,26 +459,26 @@ export class EdgeOverlay {
         propagate(this.pinnedStyle, this.pinnedExplicitKeys, this.pinnedEgoLayer);
     }
 
-    public setHoverStyle(patch: EdgeStyleOptions): void {
+    private applyExplicitStyle(
+        patch: EdgeStyleOptions,
+        explicit: Set<keyof EdgeStyleOptions>,
+        style: Required<EdgeStyleOptions>,
+        layer: PackedEdgeLayer
+    ): void {
         for (const k of Object.keys(patch) as (keyof EdgeStyleOptions)[]) {
-            if (patch[k] !== undefined) {
-                this.hoverExplicitKeys.add(k);
-            }
+            if (patch[k] !== undefined) explicit.add(k);
         }
-        if (this.applyStylePatch(this.hoverStyle, patch)) {
-            this.invalidateLayerPacking(this.hoverEgoLayer);
+        if (this.applyStylePatch(style, patch)) {
+            this.invalidateLayerPacking(layer);
         }
     }
 
+    public setHoverStyle(patch: EdgeStyleOptions): void {
+        this.applyExplicitStyle(patch, this.hoverExplicitKeys, this.hoverStyle, this.hoverEgoLayer);
+    }
+
     public setPinnedStyle(patch: EdgeStyleOptions): void {
-        for (const k of Object.keys(patch) as (keyof EdgeStyleOptions)[]) {
-            if (patch[k] !== undefined) {
-                this.pinnedExplicitKeys.add(k);
-            }
-        }
-        if (this.applyStylePatch(this.pinnedStyle, patch)) {
-            this.invalidateLayerPacking(this.pinnedEgoLayer);
-        }
+        this.applyExplicitStyle(patch, this.pinnedExplicitKeys, this.pinnedStyle, this.pinnedEgoLayer);
     }
 
     private assignLayerInput(
@@ -614,50 +616,14 @@ export class EdgeOverlay {
         const epPresence = new Uint8Array(N);
         let idCount = 0;
 
-        if (layer.batch) {
-            const b = layer.batch;
-            const epFlags = b.endpointFlags;
-            for (let i = 0; i < N; i++) {
-                const hasSrc = epFlags
-                    ? (epFlags[i] & EP_BATCH_HAS_SRC_ID) !== 0 && Boolean(b.sourceRowIds)
-                    : Boolean(b.sourceRowIds && i < b.sourceRowIds.length);
-                const hasDst = epFlags
-                    ? (epFlags[i] & EP_BATCH_HAS_DST_ID) !== 0 && Boolean(b.targetRowIds)
-                    : Boolean(b.targetRowIds && i < b.targetRowIds.length);
-                let mask = 0;
-                if (hasSrc) {
-                    mask |= 1;
-                    idCount++;
-                }
-                if (hasDst) {
-                    mask |= 2;
-                    idCount++;
-                }
-                epPresence[i] = mask;
-            }
-            const probeIds = new BigUint64Array(idCount);
-            let cursor = 0;
-            for (let i = 0; i < N; i++) {
-                const m = epPresence[i];
-                if ((m & 1) !== 0 && b.sourceRowIds) {
-                    const v = b.sourceRowIds[i];
-                    probeIds[cursor++] =
-                        typeof v === 'bigint' ? BigInt.asUintN(64, v) : BigInt(v >>> 0);
-                }
-                if ((m & 2) !== 0 && b.targetRowIds) {
-                    const v = b.targetRowIds[i];
-                    probeIds[cursor++] =
-                        typeof v === 'bigint' ? BigInt.asUintN(64, v) : BigInt(v >>> 0);
-                }
-            }
-            return { dataGen: layer.dataGen, rawCount: N, epPresence, probeIds };
-        }
-
         const tempIds = new BigUint64Array(N * 2);
         for (let i = 0; i < N; i++) {
-            const e = layer.specs[i];
-            const sId = parseOptionalRowId64(e.sourceRowId);
-            const tId = parseOptionalRowId64(e.targetRowId);
+            const [sId, tId] = layer.batch
+                ? readBatchRowIdPair(layer.batch, i)
+                : [
+                      parseOptionalRowId64(layer.specs[i].sourceRowId),
+                      parseOptionalRowId64(layer.specs[i].targetRowId),
+                  ];
             let mask = 0;
             if (sId !== null) {
                 mask |= 1;
@@ -1206,16 +1172,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
         if (layer.batch) {
             const b = layer.batch;
-            const ep = b.endpointFlags ? b.endpointFlags[rawIdx] : 0;
-            if (b.endpointFlags) {
-                hasSrcId = (ep & EP_BATCH_HAS_SRC_ID) !== 0 && Boolean(b.sourceRowIds);
-                hasDstId = (ep & EP_BATCH_HAS_DST_ID) !== 0 && Boolean(b.targetRowIds);
-                if ((ep & EP_BATCH_HAS_DIR_OVERRIDE) !== 0) {
-                    isDir = (ep & EP_BATCH_DIR_VALUE) !== 0;
-                }
-            } else {
-                hasSrcId = Boolean(b.sourceRowIds && rawIdx < b.sourceRowIds.length);
-                hasDstId = Boolean(b.targetRowIds && rawIdx < b.targetRowIds.length);
+            const [sId, tId] = readBatchRowIdPair(b, rawIdx);
+            hasSrcId = sId !== null;
+            hasDstId = tId !== null;
+            if (b.endpointFlags && (b.endpointFlags[rawIdx] & EP_BATCH_HAS_DIR_OVERRIDE) !== 0) {
+                isDir = (b.endpointFlags[rawIdx] & EP_BATCH_DIR_VALUE) !== 0;
             }
             if (modeCode !== 0) {
                 const sSpatialX = b.sourceXY[2 * rawIdx];
@@ -1459,158 +1420,46 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             }
         }
 
-        let validCount = 0;
-        for (let i = 0; i < nMax; i++) {
+        const projectEdgeEndpoints = (
+            p: AxisProjectionContext,
+            idx: number
+        ): [{ worldX: number; worldY: number }, { worldX: number; worldY: number }] | null => {
+            const xf = p.xAxis.field;
+            const yf = p.yAxis.field;
             let sx: number | null;
             let sy: number | null;
             let tx: number | null;
             let ty: number | null;
-
             if (batch) {
-                sx = this.resolveColumnarEndpointCoord(
-                    projCtx.xAxis.field,
-                    batch.sourceXY,
-                    batch.sourceAttributes,
-                    i,
-                    false,
-                    cats
-                );
-                sy = this.resolveColumnarEndpointCoord(
-                    projCtx.yAxis.field,
-                    batch.sourceXY,
-                    batch.sourceAttributes,
-                    i,
-                    true,
-                    cats
-                );
-                tx = this.resolveColumnarEndpointCoord(
-                    projCtx.xAxis.field,
-                    batch.targetXY,
-                    batch.targetAttributes,
-                    i,
-                    false,
-                    cats
-                );
-                ty = this.resolveColumnarEndpointCoord(
-                    projCtx.yAxis.field,
-                    batch.targetXY,
-                    batch.targetAttributes,
-                    i,
-                    true,
-                    cats
-                );
+                sx = this.resolveColumnarEndpointCoord(xf, batch.sourceXY, batch.sourceAttributes, idx, false, cats);
+                sy = this.resolveColumnarEndpointCoord(yf, batch.sourceXY, batch.sourceAttributes, idx, true, cats);
+                tx = this.resolveColumnarEndpointCoord(xf, batch.targetXY, batch.targetAttributes, idx, false, cats);
+                ty = this.resolveColumnarEndpointCoord(yf, batch.targetXY, batch.targetAttributes, idx, true, cats);
             } else {
-                const e = layer.specs[i];
-                sx = this.resolveSpecEndpointCoord(
-                    projCtx.xAxis.field,
-                    e.source,
-                    e.sourceAttributes,
-                    false,
-                    cats
-                );
-                sy = this.resolveSpecEndpointCoord(
-                    projCtx.yAxis.field,
-                    e.source,
-                    e.sourceAttributes,
-                    true,
-                    cats
-                );
-                tx = this.resolveSpecEndpointCoord(
-                    projCtx.xAxis.field,
-                    e.target,
-                    e.targetAttributes,
-                    false,
-                    cats
-                );
-                ty = this.resolveSpecEndpointCoord(
-                    projCtx.yAxis.field,
-                    e.target,
-                    e.targetAttributes,
-                    true,
-                    cats
-                );
+                const e = layer.specs[idx];
+                sx = this.resolveSpecEndpointCoord(xf, e.source, e.sourceAttributes, false, cats);
+                sy = this.resolveSpecEndpointCoord(yf, e.source, e.sourceAttributes, true, cats);
+                tx = this.resolveSpecEndpointCoord(xf, e.target, e.targetAttributes, false, cats);
+                ty = this.resolveSpecEndpointCoord(yf, e.target, e.targetAttributes, true, cats);
             }
-            if (sx === null || sy === null || tx === null || ty === null) continue;
+            return sx === null || sy === null || tx === null || ty === null
+                ? null
+                : [projectDataToWorld64(sx, sy, p, true), projectDataToWorld64(tx, ty, p, true)];
+        };
+        const evalEpCol = (v: unknown, x?: number, y?: number) =>
+            this.evaluateEndpointColorHex(v, x, y, tileStore, projCtx, catColorMap);
 
-            const curS = projectDataToWorld64(sx, sy, projCtx, true);
-            const curT = projectDataToWorld64(tx, ty, projCtx, true);
-
+        let validCount = 0;
+        for (let i = 0; i < nMax; i++) {
+            const curPair = projectEdgeEndpoints(projCtx, i);
+            if (!curPair) continue;
+            const [curS, curT] = curPair;
             let prevS = curS;
             let prevT = curT;
             if (prevProjCtx) {
-                let psx: number | null;
-                let psy: number | null;
-                let ptx: number | null;
-                let pty: number | null;
-                if (batch) {
-                    psx = this.resolveColumnarEndpointCoord(
-                        prevProjCtx.xAxis.field,
-                        batch.sourceXY,
-                        batch.sourceAttributes,
-                        i,
-                        false,
-                        cats
-                    );
-                    psy = this.resolveColumnarEndpointCoord(
-                        prevProjCtx.yAxis.field,
-                        batch.sourceXY,
-                        batch.sourceAttributes,
-                        i,
-                        true,
-                        cats
-                    );
-                    ptx = this.resolveColumnarEndpointCoord(
-                        prevProjCtx.xAxis.field,
-                        batch.targetXY,
-                        batch.targetAttributes,
-                        i,
-                        false,
-                        cats
-                    );
-                    pty = this.resolveColumnarEndpointCoord(
-                        prevProjCtx.yAxis.field,
-                        batch.targetXY,
-                        batch.targetAttributes,
-                        i,
-                        true,
-                        cats
-                    );
-                } else {
-                    const e = layer.specs[i];
-                    psx = this.resolveSpecEndpointCoord(
-                        prevProjCtx.xAxis.field,
-                        e.source,
-                        e.sourceAttributes,
-                        false,
-                        cats
-                    );
-                    psy = this.resolveSpecEndpointCoord(
-                        prevProjCtx.yAxis.field,
-                        e.source,
-                        e.sourceAttributes,
-                        true,
-                        cats
-                    );
-                    ptx = this.resolveSpecEndpointCoord(
-                        prevProjCtx.xAxis.field,
-                        e.target,
-                        e.targetAttributes,
-                        false,
-                        cats
-                    );
-                    pty = this.resolveSpecEndpointCoord(
-                        prevProjCtx.yAxis.field,
-                        e.target,
-                        e.targetAttributes,
-                        true,
-                        cats
-                    );
-                }
-                if (psx === null || psy === null || ptx === null || pty === null) {
-                    continue;
-                }
-                prevS = projectDataToWorld64(psx, psy, prevProjCtx, true);
-                prevT = projectDataToWorld64(ptx, pty, prevProjCtx, true);
+                const prevPair = projectEdgeEndpoints(prevProjCtx, i);
+                if (!prevPair) continue;
+                [prevS, prevT] = prevPair;
             }
 
             if (!anchorSet) {
@@ -1687,36 +1536,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 }
 
                 if (colorMode === 'source' || colorMode === 'gradient') {
-                    const evalS = this.evaluateEndpointColorHex(
-                        rawSrcColorVal,
-                        sSpatialX,
-                        sSpatialY,
-                        tileStore,
-                        projCtx,
-                        catColorMap
-                    );
+                    const evalS = evalEpCol(rawSrcColorVal, sSpatialX, sSpatialY);
                     if (evalS !== null) srcHex = evalS;
                 }
                 if (colorMode === 'target') {
-                    const evalT = this.evaluateEndpointColorHex(
-                        rawDstColorVal,
-                        tSpatialX,
-                        tSpatialY,
-                        tileStore,
-                        projCtx,
-                        catColorMap
-                    );
+                    const evalT = evalEpCol(rawDstColorVal, tSpatialX, tSpatialY);
                     srcHex = evalT !== null ? evalT : fallbackHex;
                     dstHex = srcHex;
                 } else if (colorMode === 'gradient') {
-                    const evalT = this.evaluateEndpointColorHex(
-                        rawDstColorVal,
-                        tSpatialX,
-                        tSpatialY,
-                        tileStore,
-                        projCtx,
-                        catColorMap
-                    );
+                    const evalT = evalEpCol(rawDstColorVal, tSpatialX, tSpatialY);
                     dstHex = evalT !== null ? evalT : srcHex;
                 } else {
                     dstHex = srcHex;
@@ -1873,21 +1701,28 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             : 'above';
     }
 
+    private layerMatchesPlacement(
+        layer: PackedEdgeLayer,
+        style: Required<EdgeStyleOptions>,
+        placement: 'all' | 'below' | 'above',
+        tileStore: TileGpuStore
+    ): boolean {
+        return (
+            layer.rawCount > 0 &&
+            (placement === 'all' || this.resolveEffectivePlacement(style, tileStore) === placement)
+        );
+    }
+
     public hasLayersForPlacement(
         placement: 'below' | 'above',
         tileStore: TileGpuStore
     ): boolean {
-        if (this.disposed) return false;
-        const staticMatches =
-            this.staticLayer.rawCount > 0 &&
-            this.resolveEffectivePlacement(this.staticStyle, tileStore) === placement;
-        const pinnedMatches =
-            this.pinnedEgoLayer.rawCount > 0 &&
-            this.resolveEffectivePlacement(this.pinnedStyle, tileStore) === placement;
-        const hoverMatches =
-            this.hoverEgoLayer.rawCount > 0 &&
-            this.resolveEffectivePlacement(this.hoverStyle, tileStore) === placement;
-        return staticMatches || pinnedMatches || hoverMatches;
+        return (
+            !this.disposed &&
+            (this.layerMatchesPlacement(this.staticLayer, this.staticStyle, placement, tileStore) ||
+                this.layerMatchesPlacement(this.pinnedEgoLayer, this.pinnedStyle, placement, tileStore) ||
+                this.layerMatchesPlacement(this.hoverEgoLayer, this.hoverStyle, placement, tileStore))
+        );
     }
 
     public encodePass(
@@ -1900,18 +1735,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         placement: 'all' | 'below' | 'above' = 'all'
     ): void {
         if (this.disposed) return;
-        const wantStatic =
-            this.staticLayer.rawCount > 0 &&
-            (placement === 'all' ||
-                this.resolveEffectivePlacement(this.staticStyle, tileStore) === placement);
-        const wantPinned =
-            this.pinnedEgoLayer.rawCount > 0 &&
-            (placement === 'all' ||
-                this.resolveEffectivePlacement(this.pinnedStyle, tileStore) === placement);
-        const wantHover =
-            this.hoverEgoLayer.rawCount > 0 &&
-            (placement === 'all' ||
-                this.resolveEffectivePlacement(this.hoverStyle, tileStore) === placement);
+        const wantStatic = this.layerMatchesPlacement(this.staticLayer, this.staticStyle, placement, tileStore);
+        const wantPinned = this.layerMatchesPlacement(this.pinnedEgoLayer, this.pinnedStyle, placement, tileStore);
+        const wantHover = this.layerMatchesPlacement(this.hoverEgoLayer, this.hoverStyle, placement, tileStore);
         if (!wantStatic && !wantPinned && !wantHover) return;
         if (!this.init() || !this.uniformBuffer || !this.bindGroup) return;
 
@@ -1922,30 +1748,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
         const db = projCtx.dataBounds;
         const rb = projCtx.rootBounds;
-        const xOrig = projCtx.colOrigins?.[projCtx.xAxis.field] ?? 0;
-        const yOrig = projCtx.colOrigins?.[projCtx.yAxis.field] ?? 0;
-        const baseAxisKey = [
-            projCtx.xAxis.field,
-            projCtx.xAxis.transform,
-            projCtx.xAxis.domain[0],
-            projCtx.xAxis.domain[1],
-            projCtx.xAxis.range[0],
-            projCtx.xAxis.range[1],
-            xOrig,
-            projCtx.yAxis.field,
-            projCtx.yAxis.transform,
-            projCtx.yAxis.domain[0],
-            projCtx.yAxis.domain[1],
-            projCtx.yAxis.range[0],
-            projCtx.yAxis.range[1],
-            yOrig,
-            projCtx.effectiveFlipY ? 1 : 0,
-            db ? `${db.min_x},${db.max_x},${db.min_y},${db.max_y}` : 'nodb',
-            `${rb.minX},${rb.maxX},${rb.minY},${rb.maxY}`,
-            effPrevCtx
-                ? `${effPrevCtx.xAxis.field}:${effPrevCtx.xAxis.transform}:${effPrevCtx.xAxis.domain[0]}:${effPrevCtx.xAxis.domain[1]}:${effPrevCtx.xAxis.range[0]}:${effPrevCtx.xAxis.range[1]}:${effPrevCtx.yAxis.field}:${effPrevCtx.yAxis.transform}:${effPrevCtx.yAxis.domain[0]}:${effPrevCtx.yAxis.domain[1]}:${effPrevCtx.yAxis.range[0]}:${effPrevCtx.yAxis.range[1]}:${effPrevCtx.effectiveFlipY ? 1 : 0}`
-                : 'static',
-        ].join('|');
+        const fmtAx = (c: AxisProjectionContext) =>
+            `${c.xAxis.field}:${c.xAxis.transform}:${c.xAxis.domain[0]}:${c.xAxis.domain[1]}:${c.xAxis.range[0]}:${c.xAxis.range[1]}:${c.yAxis.field}:${c.yAxis.transform}:${c.yAxis.domain[0]}:${c.yAxis.domain[1]}:${c.yAxis.range[0]}:${c.yAxis.range[1]}:${c.effectiveFlipY ? 1 : 0}`;
+        const baseAxisKey = `${fmtAx(projCtx)}|${projCtx.colOrigins?.[projCtx.xAxis.field] ?? 0}|${projCtx.colOrigins?.[projCtx.yAxis.field] ?? 0}|${db ? `${db.min_x},${db.max_x},${db.min_y},${db.max_y}` : 'nodb'}|${rb.minX},${rb.maxX},${rb.minY},${rb.maxY}|${effPrevCtx ? fmtAx(effPrevCtx) : 'static'}`;
 
         const colorCfg = tileStore.currentConfig.color;
         const colorOrigin = tileStore.colOrigins[colorCfg.field] ?? 0;
@@ -2030,41 +1835,23 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             const b = layer.batch;
             const ep = b.endpointFlags;
             if (!b.sourceRowIds && !b.targetRowIds) return [];
+            const copyAttrs = (
+                src: ColumnarEdgeBatch['sourceAttributes'],
+                idx: number
+            ): Record<string, unknown> => {
+                const bag: Record<string, unknown> = {};
+                if (src) {
+                    for (const [col, arr] of Object.entries(src)) {
+                        if (arr && idx < arr.length) bag[col] = arr[idx];
+                    }
+                }
+                return bag;
+            };
             for (let i = 0; i < layer.rawCount && out.length < maxEdges; i++) {
-                const hasSrc = ep
-                    ? (ep[i] & EP_BATCH_HAS_SRC_ID) !== 0 && Boolean(b.sourceRowIds)
-                    : Boolean(b.sourceRowIds && i < b.sourceRowIds.length);
-                const hasDst = ep
-                    ? (ep[i] & EP_BATCH_HAS_DST_ID) !== 0 && Boolean(b.targetRowIds)
-                    : Boolean(b.targetRowIds && i < b.targetRowIds.length);
-                const sRaw = hasSrc && b.sourceRowIds ? b.sourceRowIds[i] : undefined;
-                const tRaw = hasDst && b.targetRowIds ? b.targetRowIds[i] : undefined;
-                const sId =
-                    sRaw !== undefined
-                        ? typeof sRaw === 'bigint'
-                            ? BigInt.asUintN(64, sRaw)
-                            : BigInt(sRaw >>> 0)
-                        : null;
-                const tId =
-                    tRaw !== undefined
-                        ? typeof tRaw === 'bigint'
-                            ? BigInt.asUintN(64, tRaw)
-                            : BigInt(tRaw >>> 0)
-                        : null;
+                const [sId, tId, sRaw, tRaw] = readBatchRowIdPair(b, i);
                 if (sId !== hubId64 && tId !== hubId64) continue;
-
-                const sAttrs: Record<string, unknown> = {};
-                const tAttrs: Record<string, unknown> = {};
-                if (b.sourceAttributes) {
-                    for (const [col, arr] of Object.entries(b.sourceAttributes)) {
-                        if (arr && i < arr.length) sAttrs[col] = arr[i];
-                    }
-                }
-                if (b.targetAttributes) {
-                    for (const [col, arr] of Object.entries(b.targetAttributes)) {
-                        if (arr && i < arr.length) tAttrs[col] = arr[i];
-                    }
-                }
+                const sAttrs = copyAttrs(b.sourceAttributes, i);
+                const tAttrs = copyAttrs(b.targetAttributes, i);
                 let colorHex: number | undefined;
                 if (b.colorHexes && i < b.colorHexes.length) {
                     const useOverride = ep ? (ep[i] & EP_BATCH_HAS_COLOR_OVERRIDE) !== 0 : true;

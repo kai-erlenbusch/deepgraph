@@ -73,6 +73,16 @@ function arrowtilesFastRangePlugin(): Plugin {
       const siblingSamplesRoot = fs.existsSync(preferredSamplesRoot)
         ? preferredSamplesRoot
         : path.resolve(workspaceRoot, '..', 'duckdb-arrowtiles', 'samples');
+      const preferredSiblingAssetsRoot = path.resolve(
+        workspaceRoot,
+        '..',
+        'arrowtiles',
+        'logs',
+        'assets'
+      );
+      const siblingAssetsRoot = fs.existsSync(preferredSiblingAssetsRoot)
+        ? preferredSiblingAssetsRoot
+        : path.resolve(workspaceRoot, '..', 'duckdb-arrowtiles', 'logs', 'assets');
 
       server.httpServer?.on('close', () => {
         for (const entry of fdCache.values()) {
@@ -139,6 +149,15 @@ function arrowtilesFastRangePlugin(): Plugin {
           const subRel = relPath.slice('samples/'.length);
           const cand = path.resolve(siblingSamplesRoot, subRel);
           if (isContainedIn(siblingSamplesRoot, cand)) {
+            samplesCandidate = cand;
+          }
+        } else if (
+          relPath.startsWith('logs/assets/') &&
+          !relPath.slice('logs/assets/'.length).includes('..')
+        ) {
+          const subRel = relPath.slice('logs/assets/'.length);
+          const cand = path.resolve(siblingAssetsRoot, subRel);
+          if (isContainedIn(siblingAssetsRoot, cand)) {
             samplesCandidate = cand;
           }
         }

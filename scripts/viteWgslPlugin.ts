@@ -28,23 +28,10 @@ const WGSL_PROTECTED_NAMES = new Set([
     'ae_hist',
     'ae_solve',
     'pick_main',
-    // Cross-module WGSL structs, bindings & helpers (FilterGpuResources <-> ComputeRasterizer / PickingLayer)
-    'SlotUniforms',
-    'GlobalFilterUniforms',
-    'SlotVisibilityMask',
-    'filterU',
-    'rowMaskU',
-    'egoRowMaskU',
-    'slotMask',
-    'egoSlotMask',
+    // Cross-module WGSL helpers compacted via `globalIdentMap` below; keep dynamically generated tokens protected
     'scaleId',
     'ramp5',
     'pcg_hash',
-    'project_non_spatial_rtc',
-    'eval_lasso_contains',
-    'eval_point_selected',
-    'eval_user_filter_selected',
-    'eval_ego_slot_mask_selected',
     // WGSL builtins, types, address spaces & stdlib
     'position',
     'front_facing',
@@ -161,6 +148,22 @@ const WGSL_PROTECTED_NAMES = new Set([
 ]);
 
 export function compactWgslTemplates(): Plugin {
+    const globalIdentMap = new Map<string, string>([
+        ['SlotUniforms', 'g0'],
+        ['GlobalFilterUniforms', 'g1'],
+        ['SlotVisibilityMask', 'g2'],
+        ['filterU', 'g3'],
+        ['rowMaskU', 'g4'],
+        ['egoRowMaskU', 'g5'],
+        ['slotMask', 'g6'],
+        ['egoSlotMask', 'g7'],
+        ['project_non_spatial_rtc', 'g8'],
+        ['eval_lasso_contains', 'g9'],
+        ['eval_point_selected', 'ga'],
+        ['eval_user_filter_selected', 'gb'],
+        ['eval_ego_slot_mask_selected', 'gc'],
+        ['project_axis_val', 'gd'],
+    ]);
     const globalFieldMap = new Map<string, string>([
         ['header', 'f0'],
         ['rectRelBounds', 'f1'],
@@ -173,7 +176,10 @@ export function compactWgslTemplates(): Plugin {
         ['words', 'f8'],
     ]);
     let nextFieldIdx = 9;
-    const allWgslTokens = new Set<string>(WGSL_PROTECTED_NAMES);
+    const allWgslTokens = new Set<string>([
+        ...WGSL_PROTECTED_NAMES,
+        ...globalIdentMap.values(),
+    ]);
     const coreDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/core');
     for (const fn of fs.readdirSync(coreDir)) {
         if (!fn.endsWith('.ts')) continue;
@@ -194,7 +200,7 @@ export function compactWgslTemplates(): Plugin {
             if (!cleanId.endsWith('.ts')) return null;
 
             let out = code.replace(
-                /\blabel\s*:\s*(?:'(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore|TileSlot|EdgeLayer|Highlight|Selection|Filter|Pick)[^']*'|`(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore|TileSlot|EdgeLayer|Highlight|Selection|Filter|Pick)[^`]*`)\s*,?/g,
+                /\blabel\s*:\s*(?:'(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore|TileSlot|EdgeLayer|Highlight|Selection|Filter|Pick|Splat)[^']*'|`(?:ComputeRasterizer|PickingLayer|HighlightOverlay|EdgeOverlay|SelectionOverlay|FilterGpuResources|LabelOverlay|TileGpuStore|TileSlot|EdgeLayer|Highlight|Selection|Filter|Pick|Splat|\$\{this\.label\}_)[^`]*`)\s*,?/g,
                 ''
             );
 
@@ -250,6 +256,9 @@ export function compactWgslTemplates(): Plugin {
             let nextVarIdx = 0;
             const localUsed = new Set<string>(allWgslTokens);
             const renameMap = new Map<string, string>();
+            for (const [k, v] of globalIdentMap.entries()) {
+                if (existingTokens.has(k)) renameMap.set(k, v);
+            }
             const addIdent = (ident: string | undefined) => {
                 if (
                     !ident ||
@@ -314,6 +323,7 @@ export function compactWgslTemplates(): Plugin {
                             .replace(/\bvec([234])<f32>/g, 'vec$1f')
                             .replace(/\bvec([234])<u32>/g, 'vec$1u')
                             .replace(/\bvec([234])<i32>/g, 'vec$1i')
+                            .replace(/\bmat([234])x([234])<f32>/g, 'mat$1x$2f')
                             .replace(/(?<![.\w])(\d+)\.0(?![0-9eEfFhH_A-Za-z])/g, '$1.')
                             .replace(/(?<![.\w])0\.(\d)/g, '.$1');
                         chunk = chunk.replace(

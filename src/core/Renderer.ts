@@ -92,15 +92,7 @@ export class Renderer {
     private maxPointerTravelPx = 0;
     private lastPointerX = 0;
     private lastPointerY = 0;
-
-    private boundResize: () => void;
-    private boundWheel: (event: WheelEvent) => void;
-    private boundPointerDown: (event: PointerEvent) => void;
-    private boundPointerMove: (event: PointerEvent) => void;
-    private boundPointerUp: (event: PointerEvent) => void;
-    private boundPointerCancel: (event: PointerEvent) => void;
-    private boundPointerLeave: () => void;
-    private boundContextMenu: (event: MouseEvent) => void;
+    private listenerAbort = new AbortController();
 
     constructor(
         container: HTMLElement,
@@ -110,9 +102,7 @@ export class Renderer {
         this.powerPreference = powerPreference;
 
         const canvas = document.createElement('canvas');
-        canvas.style.display = 'block';
-        canvas.style.touchAction = 'none';
-        canvas.style.userSelect = 'none';
+        canvas.style.cssText = 'display:block;touch-action:none;user-select:none;';
         this.canvas = canvas;
         container.appendChild(canvas);
 
@@ -142,33 +132,30 @@ export class Renderer {
 
         this.syncCanvasDimensions(width, height);
 
-        this.boundResize = () => this.onResize();
-        this.boundWheel = (e) => this.onWheel(e);
-        this.boundPointerDown = (e) => this.onPointerDown(e);
-        this.boundPointerMove = (e) => this.onPointerMove(e);
-        this.boundPointerUp = (e) => this.onPointerUp(e, true);
-        this.boundPointerCancel = (e) => this.onPointerUp(e, false);
-        this.boundPointerLeave = () => {
-            if (!this.disposed && this.activePointerId === null) {
-                this.onCanvasPointerLeave?.();
-            }
-        };
-        this.boundContextMenu = (e) => e.preventDefault();
-
-        window.addEventListener('resize', this.boundResize);
+        const sig = this.listenerAbort.signal;
+        window.addEventListener('resize', () => this.onResize(), { signal: sig });
         if (typeof ResizeObserver !== 'undefined') {
             this.resizeObserver = new ResizeObserver(() => this.onResize());
             this.resizeObserver.observe(container);
         }
 
-        canvas.addEventListener('wheel', this.boundWheel, { passive: false });
-        canvas.addEventListener('pointerdown', this.boundPointerDown);
-        canvas.addEventListener('pointermove', this.boundPointerMove);
-        canvas.addEventListener('pointerup', this.boundPointerUp);
-        canvas.addEventListener('pointercancel', this.boundPointerCancel);
-        canvas.addEventListener('lostpointercapture', this.boundPointerCancel);
-        canvas.addEventListener('pointerleave', this.boundPointerLeave);
-        canvas.addEventListener('contextmenu', this.boundContextMenu);
+        const onCancel = (e: PointerEvent) => this.onPointerUp(e, false);
+        canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false, signal: sig });
+        canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e), { signal: sig });
+        canvas.addEventListener('pointermove', (e) => this.onPointerMove(e), { signal: sig });
+        canvas.addEventListener('pointerup', (e) => this.onPointerUp(e, true), { signal: sig });
+        canvas.addEventListener('pointercancel', onCancel, { signal: sig });
+        canvas.addEventListener('lostpointercapture', onCancel, { signal: sig });
+        canvas.addEventListener(
+            'pointerleave',
+            () => {
+                if (!this.disposed && this.activePointerId === null) {
+                    this.onCanvasPointerLeave?.();
+                }
+            },
+            { signal: sig }
+        );
+        canvas.addEventListener('contextmenu', (e) => e.preventDefault(), { signal: sig });
     }
 
     public async init(): Promise<void> {
@@ -188,20 +175,14 @@ export class Renderer {
         const requiredLimits: Record<string, number> = {};
         const lim = adapter.limits;
         if (lim) {
-            if (lim.maxStorageBufferBindingSize) {
-                requiredLimits.maxStorageBufferBindingSize = lim.maxStorageBufferBindingSize;
-            }
-            if (lim.maxComputeWorkgroupStorageSize) {
-                requiredLimits.maxComputeWorkgroupStorageSize = lim.maxComputeWorkgroupStorageSize;
-            }
-            if (lim.maxStorageBuffersPerShaderStage) {
-                requiredLimits.maxStorageBuffersPerShaderStage = lim.maxStorageBuffersPerShaderStage;
-            }
-            if (lim.maxBufferSize) {
-                requiredLimits.maxBufferSize = lim.maxBufferSize;
-            }
-            if (lim.maxTextureDimension2D) {
-                requiredLimits.maxTextureDimension2D = lim.maxTextureDimension2D;
+            for (const k of [
+                'maxStorageBufferBindingSize',
+                'maxComputeWorkgroupStorageSize',
+                'maxStorageBuffersPerShaderStage',
+                'maxBufferSize',
+                'maxTextureDimension2D',
+            ] as const) {
+                if (lim[k]) requiredLimits[k] = lim[k];
             }
         }
 
@@ -510,20 +491,11 @@ export class Renderer {
         this.disposed = true;
         this.setAnimationLoop(null);
 
-        window.removeEventListener('resize', this.boundResize);
+        this.listenerAbort.abort();
         if (this.resizeObserver) {
             this.resizeObserver.disconnect();
             this.resizeObserver = null;
         }
-
-        this.canvas.removeEventListener('wheel', this.boundWheel);
-        this.canvas.removeEventListener('pointerdown', this.boundPointerDown);
-        this.canvas.removeEventListener('pointermove', this.boundPointerMove);
-        this.canvas.removeEventListener('pointerup', this.boundPointerUp);
-        this.canvas.removeEventListener('pointercancel', this.boundPointerCancel);
-        this.canvas.removeEventListener('lostpointercapture', this.boundPointerCancel);
-        this.canvas.removeEventListener('pointerleave', this.boundPointerLeave);
-        this.canvas.removeEventListener('contextmenu', this.boundContextMenu);
 
         if (this.context) {
             try {

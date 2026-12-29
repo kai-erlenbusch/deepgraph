@@ -916,49 +916,21 @@ export class LabelOverlay {
                     Object.prototype.hasOwnProperty.call(attrs, col) &&
                     attrs[col] !== undefined &&
                     attrs[col] !== null);
-
-            let nextRanges = filter.ranges;
-            if (filter.ranges) {
-                let keptRanges: Record<string, readonly [number, number]> | undefined;
-                let omittedAny = false;
-                for (const [col, bounds] of Object.entries(filter.ranges)) {
-                    if (hasAttr(col)) {
-                        if (!keptRanges) keptRanges = {};
-                        keptRanges[col] = bounds;
-                    } else {
-                        omittedAny = true;
-                    }
+            const pruneDict = <T>(src: Record<string, T> | undefined): Record<string, T> | undefined => {
+                if (!src) return src;
+                let kept: Record<string, T> | undefined;
+                let omitted = false;
+                for (const [col, v] of Object.entries(src)) {
+                    if (hasAttr(col)) (kept ??= {})[col] = v;
+                    else omitted = true;
                 }
-                if (omittedAny) {
-                    nextRanges = keptRanges;
-                }
-            }
-
-            let nextCategories = filter.categories;
-            if (filter.categories) {
-                let keptCats: Record<string, ReadonlyArray<string | number>> | undefined;
-                let omittedAny = false;
-                for (const [col, allowed] of Object.entries(filter.categories)) {
-                    if (hasAttr(col)) {
-                        if (!keptCats) keptCats = {};
-                        keptCats[col] = allowed;
-                    } else {
-                        omittedAny = true;
-                    }
-                }
-                if (omittedAny) {
-                    nextCategories = keptCats;
-                }
-            }
-
-            if (nextRanges === filter.ranges && nextCategories === filter.categories) {
-                return filter;
-            }
-            return {
-                ...filter,
-                ranges: nextRanges,
-                categories: nextCategories,
+                return omitted ? kept : src;
             };
+            const nextRanges = pruneDict(filter.ranges);
+            const nextCategories = pruneDict(filter.categories);
+            return nextRanges === filter.ranges && nextCategories === filter.categories
+                ? filter
+                : { ...filter, ranges: nextRanges, categories: nextCategories };
         };
 
         const matchesUserFilter = (spec: LabelSpec, id64: bigint | null): boolean => {
@@ -998,22 +970,27 @@ export class LabelOverlay {
         const candidates: LabelCandidateInput[] = [];
         const emittedFocusIds = new Set<bigint>();
         let orderIdx = 0;
+        const pushCand = (
+            s: LabelSpec,
+            tier: 0 | 1 | 2,
+            dimmed: boolean,
+            fallbackHex: number | null = null
+        ) => {
+            const autoHex = resolveAutoPillColorHex(s, tileStore) ?? fallbackHex;
+            candidates.push({
+                spec: autoHex !== null && s.colorHex === undefined ? { ...s, colorHex: autoHex } : s,
+                tier,
+                orderIndex: orderIdx++,
+                ...(dimmed ? { dimmed: true } : {}),
+            });
+        };
 
         if (this.focusHubSpec) {
             const hId = parseOptionalRowId64(this.focusHubSpec.id);
             if (hId !== null) emittedFocusIds.add(hId);
             const userOk = matchesUserFilter(this.focusHubSpec, hId);
             if (userOk || !hideUserRejected) {
-                const autoHex = resolveAutoPillColorHex(this.focusHubSpec, tileStore);
-                candidates.push({
-                    spec:
-                        autoHex !== null && this.focusHubSpec.colorHex === undefined
-                            ? { ...this.focusHubSpec, colorHex: autoHex }
-                            : this.focusHubSpec,
-                    tier: 2,
-                    orderIndex: orderIdx++,
-                    ...(!userOk ? { dimmed: true } : {}),
-                });
+                pushCand(this.focusHubSpec, 2, !userOk);
             }
         }
         for (let i = 0; i < this.focusNeighborSpecs.length; i++) {
@@ -1021,62 +998,28 @@ export class LabelOverlay {
             const nId = parseOptionalRowId64(nb.id);
             if (nId !== null) emittedFocusIds.add(nId);
             const userOk = matchesUserFilter(nb, nId);
-            if (!userOk && hideUserRejected) {
-                continue;
+            if (userOk || !hideUserRejected) {
+                pushCand(nb, 1, !userOk, this.focusNeighborEdgeColors.get(nb) ?? null);
             }
-            const autoHex =
-                resolveAutoPillColorHex(nb, tileStore) ??
-                this.focusNeighborEdgeColors.get(nb) ??
-                null;
-            candidates.push({
-                spec: autoHex !== null && nb.colorHex === undefined ? { ...nb, colorHex: autoHex } : nb,
-                tier: 1,
-                orderIndex: orderIdx++,
-                ...(!userOk ? { dimmed: true } : {}),
-            });
         }
 
+        const isoActive = egoIsolationActive && this.focusIdSet.size > 0;
         for (let i = 0; i < this.userSpecs.length; i++) {
             const rawU = this.userSpecs[i];
             const uId = rawU.kind !== 'cluster' ? parseOptionalRowId64(rawU.id) : null;
-            if (uId !== null && emittedFocusIds.has(uId)) {
-                continue;
-            }
+            if (uId !== null && emittedFocusIds.has(uId)) continue;
             const userOk = matchesUserFilter(rawU, uId);
-            if (!userOk && hideUserRejected) {
-                continue;
-            }
-            const autoHex = resolveAutoPillColorHex(rawU, tileStore);
-            const u =
-                autoHex !== null && rawU.colorHex === undefined
-                    ? { ...rawU, colorHex: autoHex }
-                    : rawU;
-            if (egoIsolationActive && this.focusIdSet.size > 0) {
-                if (u.kind === 'node') {
-                    if (uId === null || !this.focusIdSet.has(uId)) {
-                        continue;
+            if (!userOk && hideUserRejected) continue;
+            if (isoActive) {
+                if (rawU.kind === 'node') {
+                    if (uId !== null && this.focusIdSet.has(uId)) {
+                        pushCand(rawU, 1, !userOk);
                     }
-                    candidates.push({
-                        spec: u,
-                        tier: 1,
-                        orderIndex: orderIdx++,
-                        ...(!userOk ? { dimmed: true } : {}),
-                    });
-                    continue;
+                } else {
+                    pushCand(rawU, 0, true);
                 }
-                candidates.push({
-                    spec: u,
-                    tier: 0,
-                    orderIndex: orderIdx++,
-                    dimmed: true,
-                });
             } else {
-                candidates.push({
-                    spec: u,
-                    tier: 0,
-                    orderIndex: orderIdx++,
-                    ...(!userOk ? { dimmed: true } : {}),
-                });
+                pushCand(rawU, 0, !userOk);
             }
         }
 
@@ -1102,64 +1045,57 @@ export class LabelOverlay {
         for (let i = 0; i < culled.length; i++) {
             const pill = culled[i];
             const slot = this.ensurePoolSlot(i);
-            const root = slot.root;
+            const rs = slot.root.style;
             const isHub = pill.tier === 2;
             const isCluster = pill.kind === 'cluster';
+            const hexCss = pill.colorHex !== null ? formatHexRgbCss(pill.colorHex) : null;
 
-            root.style.display = 'flex';
-            root.style.left = `${pill.left}px`;
-            root.style.top = `${pill.top}px`;
-            root.style.width = `${pill.width}px`;
-            root.style.height = `${pill.height}px`;
-            root.style.padding = isCluster ? '0 8px' : '0 7px';
-            root.style.fontSize = `${this.fontSizePx}px`;
-            root.style.fontWeight = isHub || isCluster ? '600' : '500';
-            root.style.opacity = pill.dimmed ? '0.32' : '1';
-            root.style.zIndex = isHub ? '3' : pill.tier === 1 ? '2' : '1';
+            rs.display = 'flex';
+            rs.left = `${pill.left}px`;
+            rs.top = `${pill.top}px`;
+            rs.width = `${pill.width}px`;
+            rs.height = `${pill.height}px`;
+            rs.padding = isCluster ? '0 8px' : '0 7px';
+            rs.fontSize = `${this.fontSizePx}px`;
+            rs.fontWeight = isHub || isCluster ? '600' : '500';
+            rs.opacity = pill.dimmed ? '0.32' : '1';
+            rs.zIndex = isHub ? '3' : pill.tier === 1 ? '2' : '1';
 
-            if (isLightBg) {
-                if (isHub) {
-                    root.style.background = 'rgba(15,23,42,0.94)';
-                    root.style.color = '#ffffff';
-                    root.style.border = `1.5px solid ${
-                        pill.colorHex !== null ? formatHexRgbCss(pill.colorHex) : '#0f172a'
-                    }`;
-                    root.style.boxShadow = '0 3px 10px rgba(15,23,42,0.20)';
-                } else {
-                    root.style.background = 'rgba(255,255,255,0.92)';
-                    root.style.color = '#0f172a';
-                    root.style.border = `1px solid ${
-                        pill.colorHex !== null
-                            ? formatRgbaCss(pill.colorHex, 0.48)
-                            : 'rgba(15,23,42,0.18)'
-                    }`;
-                    root.style.boxShadow = '0 2px 6px rgba(15,23,42,0.10)';
-                }
-            } else if (isHub) {
-                root.style.background = 'rgba(15,23,42,0.95)';
-                root.style.color = '#f8fafc';
-                root.style.border = `1.5px solid ${
-                    pill.colorHex !== null
-                        ? formatHexRgbCss(pill.colorHex)
-                        : 'rgba(248,250,252,0.88)'
-                }`;
-                root.style.boxShadow = '0 3px 10px rgba(0,0,0,0.55)';
-            } else {
-                root.style.background = isCluster
-                    ? 'rgba(15,19,30,0.86)'
-                    : 'rgba(17,23,36,0.90)';
-                root.style.color = isCluster ? '#f1f5f9' : '#e2e8f0';
-                root.style.border = `1px solid ${
-                    pill.colorHex !== null
-                        ? formatRgbaCss(pill.colorHex, 0.52)
-                        : 'rgba(148,163,184,0.30)'
-                }`;
-                root.style.boxShadow = '0 2px 7px rgba(0,0,0,0.42)';
-            }
+            const [bg, fg, bdr, shd] = isLightBg
+                ? isHub
+                    ? [
+                          'rgba(15,23,42,0.94)',
+                          '#ffffff',
+                          `1.5px solid ${hexCss ?? '#0f172a'}`,
+                          '0 3px 10px rgba(15,23,42,0.20)',
+                      ]
+                    : [
+                          'rgba(255,255,255,0.92)',
+                          '#0f172a',
+                          `1px solid ${pill.colorHex !== null ? formatRgbaCss(pill.colorHex, 0.48) : 'rgba(15,23,42,0.18)'}`,
+                          '0 2px 6px rgba(15,23,42,0.10)',
+                      ]
+                : isHub
+                  ? [
+                        'rgba(15,23,42,0.95)',
+                        '#f8fafc',
+                        `1.5px solid ${hexCss ?? 'rgba(248,250,252,0.88)'}`,
+                        '0 3px 10px rgba(0,0,0,0.55)',
+                    ]
+                  : [
+                        isCluster ? 'rgba(15,19,30,0.86)' : 'rgba(17,23,36,0.90)',
+                        isCluster ? '#f1f5f9' : '#e2e8f0',
+                        `1px solid ${pill.colorHex !== null ? formatRgbaCss(pill.colorHex, 0.52) : 'rgba(148,163,184,0.30)'}`,
+                        '0 2px 7px rgba(0,0,0,0.42)',
+                    ];
+            rs.background = bg;
+            rs.color = fg;
+            rs.border = bdr;
+            rs.boxShadow = shd;
 
-            if (pill.colorHex !== null) {
+            if (hexCss) {
                 slot.swatch.style.display = 'inline-block';
-                slot.swatch.style.background = formatHexRgbCss(pill.colorHex);
+                slot.swatch.style.background = hexCss;
             } else {
                 slot.swatch.style.display = 'none';
             }
