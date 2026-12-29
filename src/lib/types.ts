@@ -365,7 +365,7 @@ export interface OpticalArcsinhStretch {
 /**
  * Optional high-dynamic-range contrast & zoom-exposure transfer profile for `pipeline: 'optical'`.
  * All `t` thresholds are normalized `[0..1]` positions within `size.domain`.
- * When `fluxModel` is provided, activates physical `3 × atomic<u32>` linear-flux accumulation,
+ * When `fluxModel` is provided, activates physical `4 × atomic<u32>` linear-flux accumulation,
  * `"area"` grid rendering (`v0.2`), and live GPU screen-percentile Lupton `arcsinh` stretch.
  * When `fluxModel` is omitted, `'optical'` mode runs the `v0.1` 16-bit ACES additive pipeline.
  */
@@ -789,12 +789,37 @@ export interface ViewportState {
     zoom: number;
 }
 
+/** Accuracy tier of the currently rendered density / aggregation picture (`plot.getDensityInfo()`). */
+export type DensityAccuracy = 'exact' | 'estimate' | 'loaded_only';
+
+/** Machine-readable reason explaining the active `DensityAccuracy` tier. */
+export type DensityReason =
+    | 'area_counts_and_sums'
+    | 'row_filter'
+    | 'missing_column_sums'
+    | 'no_dataset'
+    | 'non_spatial_axes'
+    | 'no_area_summaries'
+    | 'points_mode'
+    | 'row_filter_uncorrected'
+    | 'missing_summary_lane';
+
+/** Summary of how accurately the current picture represents all rows in the archive (`plot.getDensityInfo()` & `'density'` event). */
+export interface DensityInfo {
+    kind: DensityAccuracy;
+    reason: DensityReason;
+    message: string;
+    loadedRows: number;
+    totalRows: number | null;
+}
+
 export interface DeepgraphEventMap {
     click: PointHitEvent | null;
     hover: PointHitEvent | null;
     select: PointSelectEvent;
     brush: SelectionGeometryClause;
     telemetry: TelemetrySnapshot;
+    density: DensityInfo;
     load: DatasetMetadataSummary;
     error: Error;
 }
@@ -805,6 +830,8 @@ export interface DeepgraphPlot {
     getEncoding(): DeepgraphEncoding;
     setViewOptions(patch: ViewOptionsPatch): void;
     getViewState(): ViewStateSnapshot;
+    /** Reports whether the current picture uses exact archive area counts/sums, a count-scaled estimate, or loaded rows only. */
+    getDensityInfo(): DensityInfo;
     getMetadata(): DatasetMetadataSummary | null;
     getCategories(field: string): string[] | undefined;
     getCategoryCounts(field: string): Promise<CategoryCountsSummary | null>;

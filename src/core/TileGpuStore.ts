@@ -611,19 +611,74 @@ export class TileGpuStore {
     public archiveTotalRows = 0;
     public isRandomPriority = false;
 
-    public get isLinearFluxMode0(): boolean {
-        const fm = this.opticalTone?.fluxModel;
-        if (this.computeMode !== 0 || !fm) return false;
+    private isLinearFluxEligibleFor(
+        computeMode: number,
+        opticalTone: OpticalToneMapping | null | undefined,
+        sizeField: string
+    ): boolean {
+        const fm = opticalTone?.fluxModel;
+        if (computeMode !== 0 || !fm) return false;
         const pow10 = Number.isFinite(fm.pow10) ? fm.pow10! : 0.0;
-        if (pow10 === 0) {
-            const sf = this.currentConfig.size.field;
-            if (sf) {
-                if (this.categoricalDictionaries[sf]?.length) return false;
-                const st = this.numericStats[sf];
-                if (st && Number.isFinite(st.min) && st.min < 0) return false;
-            }
+        if (pow10 === 0 && sizeField) {
+            if (this.categoricalDictionaries[sizeField]?.length) return false;
+            const st = this.numericStats[sizeField];
+            if (st && Number.isFinite(st.min) && st.min < 0) return false;
         }
         return true;
+    }
+
+    public get isLinearFluxMode0(): boolean {
+        return this.isLinearFluxEligibleFor(
+            this.computeMode,
+            this.opticalTone,
+            this.currentConfig.size.field ?? ''
+        );
+    }
+
+    public getEffectiveDensityTargetState(): {
+        config: InternalEncodingConfig;
+        drawnConfig: InternalEncodingConfig;
+        computeMode: number;
+        isOpticalPipeline: boolean;
+        hasFluxModelConfig: boolean;
+        fluxParams: { pow10: number; sampleGain: false | 'tile' | 'local' } | null;
+    } {
+        const p = this.pendingLanes;
+        const cfg = p?.targetConfig ?? this.currentConfig;
+        const vp = p?.visualPatch ?? null;
+        const computeMode =
+            vp && typeof vp.computeMode === 'number' ? vp.computeMode : this.computeMode;
+        const isOpticalPipeline =
+            vp && typeof vp.isOpticalPipeline === 'boolean'
+                ? vp.isOpticalPipeline
+                : this.isOpticalPipeline;
+        const opticalTone: OpticalToneMapping | null =
+            vp && 'opticalTone' in vp ? (vp.opticalTone ?? null) : this.opticalTone;
+        const fm = opticalTone?.fluxModel;
+        const sf = cfg.size.field ?? '';
+        let fluxParams: { pow10: number; sampleGain: false | 'tile' | 'local' } | null = null;
+        if (fm && this.isLinearFluxEligibleFor(computeMode, opticalTone, sf)) {
+            const pow10 = Number.isFinite(fm.pow10) ? fm.pow10! : 0.0;
+            const sampleGain: false | 'tile' | 'local' =
+                pow10 !== 0 || fm.sampleGain === false
+                    ? false
+                    : fm.sampleGain === 'tile'
+                      ? 'tile'
+                      : fm.sampleGain === true || fm.sampleGain === 'local'
+                        ? 'local'
+                        : this.isRandomPriority
+                          ? 'local'
+                          : false;
+            fluxParams = { pow10, sampleGain };
+        }
+        return {
+            config: cfg,
+            drawnConfig: this.currentConfig,
+            computeMode,
+            isOpticalPipeline,
+            hasFluxModelConfig: Boolean(fm),
+            fluxParams,
+        };
     }
 
     public evaluateLinearFluxZoomParams(relZoom: number): {

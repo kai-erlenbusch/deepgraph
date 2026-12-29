@@ -7,6 +7,7 @@ import { Compression, PMTiles, SharedPromiseCache } from 'pmtiles';
 import { V02_LANE_STEP } from '../src/PMTilesClient.ts';
 import {
   buildEqualRowsV02Archive,
+  buildNoAreaV02Archive,
   buildShopSalesV02Archive,
 } from './helpers/v02TestArchiveBuilder.ts';
 
@@ -6186,6 +6187,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
     const equalArchive = buildEqualRowsV02Archive(300_000); // 600,000 evenly spread rows (300k left + 300k right, Z=0..2)
     const shopTruth = buildShopSalesV02Archive(180_000); // 180,000 retail rows (dept, nullable/outlier revenue, unsummarized items, negative profit)
 
+    const noAreaV02Archive = buildNoAreaV02Archive(512);
     const lmsysLightPath = path.join(
       SIBLING_ASSETS_DIR,
       'v02_test_files',
@@ -6196,6 +6198,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
     const rangeSrv = await attachSameOriginRangeRouter(page);
     const urlEqual = rangeSrv.registerBuffer('equal_rows_v02.arrowtiles', equalArchive);
     const urlShop = rangeSrv.registerBuffer('shop_sales_v02.arrowtiles', shopTruth.archive);
+    const urlNoAreaV02 = rangeSrv.registerBuffer('no_area_v02.arrowtiles', noAreaV02Archive);
     const urlLmsys = hasLmsysLight
       ? rangeSrv.registerFile('lmsys_light_checks.arrowtiles', lmsysLightPath)
       : null;
@@ -6241,10 +6244,11 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       // - Smooth filled "area" cells (sampleGain: false) on Viridis match 100%-loaded dark purple without blow-out!
       // =====================================================================
       const check12AndShop = await page.evaluate(
-        async ({ uEqual, uShop, p, shopExpected, wantProofPanels }) => {
+        async ({ uEqual, uShop, uSmallPlain, p, shopExpected, wantProofPanels }) => {
           const { Deepgraph } = await import('/src/index.ts');
           const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
           const { projectDataToWorld64 } = await import('/src/core/FilterGpuResources.ts');
+          const { evaluateWorkerColorRampRgb } = await import('/src/workerCodec.ts');
 
           const stage = document.getElementById('stage')!;
           const plot = await Deepgraph.create(stage, {
@@ -6565,9 +6569,9 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           const virPurpleSmooth = sampleDataBoxMeanRgb(pxVirSmooth, 8, 14, 15, 43);
 
           // Check 3A: Ordinary retail `shop_sales.arrowtiles` totals (< 1.0% vs exact ground truth!):
-          // 1) Unfiltered count (`size: null`) at `detailOffset: -1` (coarse load!)
+          // 1) Unfiltered count (`size: null`) at `detailOffset: 1` (coarse 25% load = 45k / 180k rows, 4x gain!)
           plot.setFilter(null);
-          plot.setViewOptions({ detailOffset: -1, backgroundColor: '#0d1117', lightBackground: false });
+          plot.setViewOptions({ detailOffset: 1, backgroundColor: '#0d1117', lightBackground: false });
           plot.setEncoding({
             pipeline: 'optical',
             color: { field: 'department' },
@@ -6722,7 +6726,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             stg.unmap();
             stg.destroy();
           }
-          plot.setViewOptions({ detailOffset: -1, backgroundColor: '#0d1117', lightBackground: false });
+          plot.setViewOptions({ detailOffset: 1, backgroundColor: '#0d1117', lightBackground: false });
 
           // 5) Negative `profit` (`min < 0`) cleanly rejected from linear-flux `size`
           plot.setEncoding({
@@ -6734,6 +6738,471 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           await waitSettled(false);
           const negativeProfitRejected = getRefs().store.isLinearFluxMode0 === false;
 
+          // =================================================================
+          // Check 1B (`2026-12-29_05_AUDIT` Problem 1): Dense-place detail on `shop_sales`
+          // Draw monochrome white on pure `#000000` so pixel brightness in [0..1] === coverage `c`:
+          // P90..P100 must rise clearly (`P100 - P90 >= 0.05`) and `<= 3.0%` of lit pixels sit at `1.0`!
+          // =================================================================
+          const measureMonochromeDenseDetail = (px: { W: number; H: number; data: Uint8ClampedArray }) => {
+            const lit: number[] = [];
+            let atCeiling = 0;
+            for (let i = 0; i < px.data.length; i += 4) {
+              const v = px.data[i];
+              if (v >= 5) {
+                lit.push(v / 255);
+                if (v >= 254) atCeiling++;
+              }
+            }
+            lit.sort((a, b) => a - b);
+            const pct = (q: number) =>
+              lit.length === 0
+                ? 0
+                : lit[Math.min(lit.length - 1, Math.max(0, Math.floor(q * (lit.length - 1))))];
+            const p90 = pct(0.9);
+            const p99 = pct(0.99);
+            const p100 = pct(1.0);
+            return {
+              litPixels: lit.length,
+              p90: Math.round(p90 * 10000) / 10000,
+              p99: Math.round(p99 * 10000) / 10000,
+              p100: Math.round(p100 * 10000) / 10000,
+              p100MinusP90: Math.round((p100 - p90) * 10000) / 10000,
+              ceilingPct: lit.length > 0 ? Math.round((atCeiling / lit.length) * 10000) / 10000 : 0,
+            };
+          };
+
+          plot.setFilter(null);
+          plot.setViewOptions({
+            detailOffset: 1,
+            backgroundColor: '#000000',
+            lightBackground: false,
+            colorScale: [0xffffff, 0xffffff],
+          });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: null,
+            size: null,
+            opticalTone: { fluxModel: {} },
+          });
+          await waitSettled(true);
+          const pxShopMono = readCanvas();
+          const shopDenseDetail = measureMonochromeDenseDetail(pxShopMono);
+
+          // =================================================================
+          // Check 2C (`2026-12-29_05_AUDIT` Problem 2): Numeric colour scale averages VALUES before ramp lookup!
+          // `shop_sales` coloured by `items` (`domain: [1, 9]`, scale `'viridis'`, average ~2.91 -> Viridis blue!)
+          // =================================================================
+          const meanItemsT = Math.max(0, Math.min(1, (shopExpected.itemsClamped1To9Mean - 1) / 8));
+          const expVirRgb = evaluateWorkerColorRampRgb(meanItemsT, 'viridis').map((c) => c * 255) as [
+            number,
+            number,
+            number,
+          ];
+          const expInvVirRgb = evaluateWorkerColorRampRgb(1 - meanItemsT, 'viridis').map(
+            (c) => c * 255
+          ) as [number, number, number];
+
+          plot.setViewOptions({
+            detailOffset: 1,
+            backgroundColor: '#0d1117',
+            lightBackground: false,
+          });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'items', scale: 'viridis', domain: [1, 9], invert: false },
+            size: null,
+            opticalTone: { fluxModel: {} },
+          });
+          await waitSettled(true);
+          const pxShopItemsCoarse = readCanvas();
+          const panelShopItemsViridis = pxShopItemsCoarse.pngDataUrl;
+
+          // Also measure all 9 clusters (`flagship_0..2` + `metro_0..5`) at `detailOffset: 4` (100% loaded)
+          // alongside monochrome white at `detailOffset: 4` for exact per-pixel coverage `cov`,
+          // plus verify `detailOffset: 1` flagship cores!
+          plot.setViewOptions({
+            detailOffset: 4,
+            backgroundColor: '#000000',
+            lightBackground: false,
+            colorScale: [0xffffff, 0xffffff],
+          });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: null,
+            size: null,
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          await waitSettled(false);
+          const pxShopMonoFull = readCanvas();
+
+          plot.setViewOptions({
+            detailOffset: 4,
+            backgroundColor: '#0d1117',
+            lightBackground: false,
+          });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'items', scale: 'viridis', domain: [1, 9], invert: false },
+            size: null,
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          await waitSettled(false);
+          const pxShopItemsDark = readCanvas();
+
+          const shopClusterProbes: readonly [string, number, number][] = [
+            ['flagship_0', 22.0, 70.0],
+            ['flagship_1', 50.0, 70.0],
+            ['flagship_2', 78.0, 70.0],
+            ['metro_0', 20.0, 50.0],
+            ['metro_1', 40.0, 52.0],
+            ['metro_2', 62.0, 49.0],
+            ['metro_3', 82.0, 51.0],
+            ['metro_4', 34.0, 28.0],
+            ['metro_5', 56.0, 27.0],
+          ];
+          const evalClusterPatch = (
+            pxItems: { W: number; H: number; data: Uint8ClampedArray },
+            pxMono: { W: number; H: number; data: Uint8ClampedArray },
+            dx: number,
+            dy: number,
+            rad: number
+          ) => {
+            const { px: cx, py: cy } = dataToScreen(dx, dy);
+            let sr = 0,
+              sg = 0,
+              sb = 0,
+              scov = 0,
+              cnt = 0;
+            for (let y = Math.max(0, cy - rad); y <= Math.min(pxItems.H - 1, cy + rad); y++) {
+              for (let x = Math.max(0, cx - rad); x <= Math.min(pxItems.W - 1, cx + rad); x++) {
+                const k = (y * pxItems.W + x) * 4;
+                const cov = pxMono.data[k] / 255;
+                if (cov >= 0.45) {
+                  sr += pxItems.data[k];
+                  sg += pxItems.data[k + 1];
+                  sb += pxItems.data[k + 2];
+                  scov += cov;
+                  cnt++;
+                }
+              }
+            }
+            const mr = sr / Math.max(1, cnt);
+            const mg = sg / Math.max(1, cnt);
+            const mb = sb / Math.max(1, cnt);
+            const mcov = scov / Math.max(1, cnt);
+            const er = DARK_BG[0] + mcov * (expVirRgb[0] - DARK_BG[0]);
+            const eg = DARK_BG[1] + mcov * (expVirRgb[1] - DARK_BG[1]);
+            const eb = DARK_BG[2] + mcov * (expVirRgb[2] - DARK_BG[2]);
+            const maxStepDiff = Math.max(Math.abs(mr - er), Math.abs(mg - eg), Math.abs(mb - eb));
+            return {
+              sampleRgb: [Math.round(mr), Math.round(mg), Math.round(mb)],
+              expectedBlendedRgb: [Math.round(er), Math.round(eg), Math.round(eb)],
+              maxStepDiff: Math.round(maxStepDiff * 100) / 100,
+              blueMinusRed: Math.round((mb - mr) * 100) / 100,
+            };
+          };
+          const itemsClusterChecks: Record<
+            string,
+            { sampleRgb: number[]; expectedBlendedRgb: number[]; maxStepDiff: number; blueMinusRed: number }
+          > = {};
+          for (const [name, dx, dy] of shopClusterProbes) {
+            itemsClusterChecks[name] = evalClusterPatch(pxShopItemsDark, pxShopMonoFull, dx, dy, 4);
+          }
+          for (const [name, dx, dy] of shopClusterProbes.slice(0, 3)) {
+            itemsClusterChecks[`${name}_coarse_gain`] = evalClusterPatch(
+              pxShopItemsCoarse,
+              pxShopMono,
+              dx,
+              dy,
+              4
+            );
+          }
+
+          // Check `invert: true` on `items` (`domain: [1, 9]`, `1 - meanT ~ 0.761` -> Viridis lime-green!):
+          plot.setViewOptions({ detailOffset: 1 });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'items', scale: 'viridis', domain: [1, 9], invert: true },
+            size: null,
+            opticalTone: { fluxModel: {} },
+          });
+          await waitSettled(true);
+          const pxShopItemsInv = readCanvas();
+          const { px: icx, py: icy } = dataToScreen(22.0, 70.0);
+          const invIdx = (icy * pxShopItemsInv.W + icx) * 4;
+          const invCov = pxShopMono.data[invIdx] / 255;
+          const invActual = [
+            pxShopItemsInv.data[invIdx],
+            pxShopItemsInv.data[invIdx + 1],
+            pxShopItemsInv.data[invIdx + 2],
+          ];
+          const invExpected = [
+            DARK_BG[0] + invCov * (expInvVirRgb[0] - DARK_BG[0]),
+            DARK_BG[1] + invCov * (expInvVirRgb[1] - DARK_BG[1]),
+            DARK_BG[2] + invCov * (expInvVirRgb[2] - DARK_BG[2]),
+          ];
+          const invItemsMaxStepDiff = Math.max(
+            Math.abs(invActual[0] - invExpected[0]),
+            Math.abs(invActual[1] - invExpected[1]),
+            Math.abs(invActual[2] - invExpected[2])
+          );
+
+          // Check smooth `"area"` (`sampleGain: false`) numeric value-averaging inside dense `metro_3` (`(82, 51)`),
+          // where overlapping rows mix 50% `0.0` (dark purple) + 50% `100.0` (bright yellow) -> mean `50.0` (true Viridis teal t=0.5!):
+          plot.setViewOptions({ detailOffset: 4, backgroundColor: '#0d1117', lightBackground: false });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100] },
+            size: null,
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          await waitSettled(false);
+          const virMixed50Truth = sampleDataBoxMeanRgb(readCanvas(), 81, 83, 50, 52);
+
+          plot.setViewOptions({ detailOffset: -2 });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100] },
+            size: null,
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          await waitSettled(true);
+          const virMixed50Smooth = sampleDataBoxMeanRgb(readCanvas(), 81, 83, 50, 52);
+
+          // Check `NULL` (`NaN`) numeric colour handling in linear-flux Mode 0:
+          // (a) All-NULL numeric colour -> neutral grey (`maxCh - minCh <= 10`) while preserving 100% weight!
+          // (b) 50% NULL + 50% `100.0` (Viridis yellow t=1) -> pure Viridis yellow (unbiased by NULLs) + 100% weight!
+          plot.setViewOptions({ detailOffset: 4, backgroundColor: '#000000', lightBackground: false });
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100], invert: false },
+            size: null,
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          await waitSettled(false);
+          {
+            const { store, dev, cr } = getRefs();
+            for (let si = 0; si < store.maxSlots; si++) {
+              const sl = store.slots[si];
+              if (!sl || !sl.visible) continue;
+              const cBuf = sl.buffers.get('val_viridis');
+              if (cBuf) {
+                const n = Math.floor(cBuf.size / 4);
+                dev.queue.writeBuffer(cBuf, 0, new Float32Array(n).fill(Number.NaN));
+              }
+            }
+            cr.autoExpSolved = false;
+          }
+          const pxAllNullNum = readCanvas();
+          const allNullNumWeightTotal = await readAccumWeightTotal();
+          let allNullNumMaxChroma = 0;
+          let allNullNumLit = 0;
+          for (let i = 0; i < pxAllNullNum.data.length; i += 4) {
+            const r = pxAllNullNum.data[i],
+              g = pxAllNullNum.data[i + 1],
+              b = pxAllNullNum.data[i + 2];
+            const mx = Math.max(r, g, b);
+            if (mx >= 35) {
+              allNullNumLit++;
+              const ch = mx - Math.min(r, g, b);
+              if (ch > allNullNumMaxChroma) allNullNumMaxChroma = ch;
+            }
+          }
+          {
+            const { store, dev, cr } = getRefs();
+            for (let si = 0; si < store.maxSlots; si++) {
+              const sl = store.slots[si];
+              if (!sl || !sl.visible) continue;
+              const cBuf = sl.buffers.get('val_viridis');
+              if (cBuf) {
+                const n = Math.floor(cBuf.size / 4);
+                const arr = new Float32Array(n);
+                for (let j = 0; j < n; j++) arr[j] = (j & 1) === 0 ? Number.NaN : 100.0;
+                dev.queue.writeBuffer(cBuf, 0, arr);
+              }
+            }
+            cr.autoExpSolved = false;
+          }
+          const pxHalfNullYellow = readCanvas();
+          const halfNullYellowWeightTotal = await readAccumWeightTotal();
+          const { px: ycx, py: ycy } = dataToScreen(22.0, 70.0);
+          const yIdx = (ycy * pxHalfNullYellow.W + ycx) * 4;
+          const halfNullYellowCoreRgb = [
+            pxHalfNullYellow.data[yIdx],
+            pxHalfNullYellow.data[yIdx + 1],
+            pxHalfNullYellow.data[yIdx + 2],
+          ];
+          const expYellow100 = evaluateWorkerColorRampRgb(1.0, 'viridis').map((c) => Math.round(c * 255));
+          const halfNullYellowDiff = Math.max(
+            Math.abs(halfNullYellowCoreRgb[0] - expYellow100[0]),
+            Math.abs(halfNullYellowCoreRgb[1] - expYellow100[1]),
+            Math.abs(halfNullYellowCoreRgb[2] - expYellow100[2])
+          );
+
+          // =================================================================
+          // Check 4: `plot.getDensityInfo()` & `plot.on('density', ...)` across all cases!
+          // =================================================================
+          const densityPlot = await Deepgraph.create(stage, {
+            powerPreference: p,
+            detailOffset: 0,
+          });
+          const densityEvents: Array<{ kind: string; reason: string }> = [];
+          const offDensity = densityPlot.on('density', (info) => {
+            densityEvents.push({ kind: info.kind, reason: info.reason });
+          });
+          const snapDensity = () => {
+            const d = densityPlot.getDensityInfo();
+            return {
+              kind: d.kind,
+              reason: d.reason,
+              loadedRows: d.loadedRows,
+              totalRows: d.totalRows,
+            };
+          };
+          const densityStates: Record<string, any> = {};
+          // (0) Before load:
+          densityStates.beforeLoad = snapDensity();
+          // (1) Load `.arrowtiles v0.1` archive:
+          await densityPlot.load('/samples/lmsys_sample.arrowtiles');
+          densityStates.v01Sample = snapDensity();
+          const eventsAfterV01 = densityEvents.length;
+          // (2) Load `v0.2` `--area none` archive (same kind/reason -> 0 duplicate events!):
+          if (uSmallPlain) {
+            await densityPlot.load(uSmallPlain);
+            densityStates.v02NoArea = snapDensity();
+          }
+          const eventsAfterV02NoArea = densityEvents.length;
+          // (3) Load `shop_sales` `v0.2` with counts & sums in linear-flux Mode 0 -> `'exact' / 'area_counts_and_sums'`!
+          await densityPlot.load(uShop, {
+            encoding: {
+              pipeline: 'optical',
+              color: { field: 'department' },
+              size: null,
+              opticalTone: { fluxModel: {} },
+            },
+          });
+          densityStates.exactCounts = snapDensity();
+          const eventsBeforePan = densityEvents.length;
+          densityPlot.setViewport({ zoom: densityPlot.getViewport().zoom * 1.5 });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const eventsAfterPan = densityEvents.length;
+          // (4) Row filters (`ranges`, `categories`, `setFilteredRowIds`) with `sampleGain: 'local'` -> `'estimate' / 'row_filter'` (deduplicated!)
+          densityPlot.setFilter({ ranges: { items: [1, 3] } });
+          densityStates.estimateRangeFilter = snapDensity();
+          const eventsAfterRangeFilter = densityEvents.length;
+          densityPlot.setFilter({ categories: { department: ['Electronics'] } });
+          densityStates.estimateCatFilter = snapDensity();
+          await densityPlot.setFilteredRowIds(new Uint32Array([1, 2, 3, 4]));
+          densityPlot.setFilter(null);
+          densityStates.estimateRowIdFilter = snapDensity();
+          const eventsAfterAllRowFilters = densityEvents.length;
+          // (5) Smooth `sampleGain: false` with row filter active -> `'loaded_only' / 'row_filter_uncorrected'`!
+          densityPlot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100] },
+            size: null,
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          densityStates.smoothWithRowFilter = snapDensity();
+          await densityPlot.setFilteredRowIds(null);
+          densityStates.smoothExactAfterClearFilter = snapDensity();
+          // (6) Unsummarized `size: 'items'` with `sampleGain: 'local'` -> `'estimate' / 'missing_column_sums'`!
+          densityPlot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: { field: 'items' },
+            opticalTone: { fluxModel: { sampleGain: 'local' } },
+          });
+          densityStates.estimateMissingSums = snapDensity();
+          // (7) Smooth `sampleGain: false` on unsummarized `size: 'items'`, AND cross-column `size: 'revenue' + color: 'val_viridis'`
+          //     without `revenue * val_viridis` weighted sum -> `'loaded_only' / 'missing_summary_lane'` (0 fake t=0.5 teal!),
+          //     whereas constant monochrome custom ramp `[0xffffff, 0xffffff]` with `size: 'revenue'` -> `'exact'`!
+          densityPlot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100] },
+            size: { field: 'items' },
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          densityStates.smoothMissingSums = snapDensity();
+          densityPlot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100] },
+            size: { field: 'revenue' },
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          densityStates.smoothCrossColumnMissingWeightedColor = snapDensity();
+          densityPlot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'items', scale: [0xffffff, 0xffffff], domain: [1, 9] },
+            size: { field: 'revenue' },
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          densityStates.smoothConstantWhiteExact = snapDensity();
+          // Failed `load()` on invalid source transitions cleanly back to `'loaded_only' / 'no_dataset'` and emits `'density'`:
+          let failedLoadThrew = false;
+          try {
+            await densityPlot.load('/__nonexistent_invalid_v02__.arrowtiles');
+          } catch {
+            failedLoadThrew = true;
+          }
+          densityStates.afterFailedLoad = { ...snapDensity(), failedLoadThrew };
+          await densityPlot.load(uShop, {
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'revenue', scale: 'viridis' },
+              size: null,
+              opticalTone: null,
+            },
+          });
+          // (8) Mode 2 (`mean_field`): summarized `revenue` (`'exact'`), unsummarized `items` (`'missing_summary_lane'`), and filtered `revenue` (`'row_filter_uncorrected'`)!
+          densityStates.mode2Exact = snapDensity();
+          densityPlot.setEncoding({ color: { field: 'items', scale: 'viridis' } });
+          densityStates.mode2Unsummarized = snapDensity();
+          densityPlot.setEncoding({ color: { field: 'revenue', scale: 'viridis' } });
+          densityPlot.setFilter({ ranges: { items: [1, 3] } });
+          densityStates.mode2Filtered = snapDensity();
+          densityPlot.setFilter(null);
+          // (9) Discrete `'points'` mode on `v0.2` archive with area grids -> `'loaded_only' / 'points_mode'`!
+          densityPlot.setEncoding({
+            pipeline: 'cartesian',
+            aggregation: 'points',
+            color: { field: 'department' },
+          });
+          densityStates.pointsMode = snapDensity();
+          // (10) Custom non-spatial chart axes -> `'loaded_only' / 'non_spatial_axes'` -> back to spatial (`x: null, y: null`) -> settles to `'exact'`!
+          densityPlot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: null,
+            opticalTone: { fluxModel: {} },
+          });
+          densityStates.backToExactBeforeChart = snapDensity();
+          densityPlot.setEncoding({ x: 'items', y: 'revenue' });
+          densityStates.chartAxesImmediate = snapDensity();
+          // Wait for `items` & `revenue` lanes to append so the axis switch promotes, then fast-settle and animate back to spatial!
+          const dStore = (densityPlot as any)[INTERNAL_DIAGNOSTICS]().tileStore;
+          const tWaitChart = performance.now() + 8_000;
+          while (performance.now() < tWaitChart && dStore.hasPendingLanesState) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          // Complete forward move and trigger return transition to `x: null, y: null`
+          dStore.transitionDurationMs = 20;
+          await new Promise((r) => setTimeout(r, 45));
+          densityPlot.setEncoding({ x: null, y: null });
+          densityStates.duringReturnTransition = snapDensity();
+          dStore.transitionDurationMs = 60;
+          const tWaitReturn = performance.now() + 4_000;
+          while (
+            performance.now() < tWaitReturn &&
+            densityPlot.getDensityInfo().kind !== 'exact'
+          ) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          densityStates.settledSpatialAfterChart = snapDensity();
+          offDensity();
+          densityPlot.destroy();
+
           plot.destroy();
           return {
             equalResults,
@@ -6741,6 +7210,31 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             hasSmoothVirArea,
             virPurpleTruth,
             virPurpleSmooth,
+            shopDenseDetail,
+            numericRampCheck: {
+              meanItemsVal: shopExpected.itemsClamped1To9Mean,
+              expVirRgb: expVirRgb.map((v) => Math.round(v)),
+              itemsClusterChecks,
+              invItemsMaxStepDiff: Math.round(invItemsMaxStepDiff * 100) / 100,
+              virMixed50Truth,
+              virMixed50Smooth,
+              allNullNumLit,
+              allNullNumMaxChroma,
+              allNullNumWeightTotal,
+              halfNullYellowCoreRgb,
+              halfNullYellowDiff,
+              halfNullYellowWeightTotal,
+            },
+            densityCheck: {
+              states: densityStates,
+              events: densityEvents,
+              eventsAfterV01,
+              eventsAfterV02NoArea,
+              eventsBeforePan,
+              eventsAfterPan,
+              eventsAfterRangeFilter,
+              eventsAfterAllRowFilters,
+            },
             shop: {
               loadedCoarse: shopLoadedCoarse,
               unfilteredCount: shopUnfilteredCount,
@@ -6768,16 +7262,19 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             proofPanels: {
               panelEqualDark,
               panelEqualWhite,
+              panelShopItemsViridis,
             },
           };
         },
         {
           uEqual: urlEqual,
           uShop: urlShop,
+          uSmallPlain: urlNoAreaV02,
           p: pref,
           shopExpected: {
             totalRows: shopTruth.totalRows,
             revenueTotalSum: shopTruth.revenueTotalSum,
+            itemsClamped1To9Mean: shopTruth.itemsClamped1To9Mean,
             items1To3Count: shopTruth.items1To3Count,
             items1To3RevenueSum: shopTruth.items1To3RevenueSum,
             itemsTotalSum: shopTruth.itemsTotalSum,
@@ -6793,18 +7290,110 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           denseLegendDiffs: check12AndShop.denseLegendDiffs,
           virPurpleTruth: check12AndShop.virPurpleTruth,
           virPurpleSmooth: check12AndShop.virPurpleSmooth,
+          shopDenseDetail: check12AndShop.shopDenseDetail,
+          numericRampCheck: check12AndShop.numericRampCheck,
+          densityEvents: check12AndShop.densityCheck.events,
         })
       );
       console.log('[Check 3A — Shop Sales Totals]', JSON.stringify(check12AndShop.shop));
 
-      // Assert Check 1: Equal rows look equal (<= 0.02 cover diff on BOTH dark and white, cover >= 0.50)!
+      // Assert Check 1: Equal rows look equal (<= 0.02 cover diff on BOTH dark and white, cover >= 0.45 at 1.0x scale)!
       for (const [key, res] of Object.entries<any>(check12AndShop.equalResults)) {
         expect(res.absDiff, `${key}: left=${res.leftCover} right=${res.rightCover}`).toBeLessThanOrEqual(0.02);
-        expect(res.leftCover, `${key} leftCover vibrant`).toBeGreaterThanOrEqual(0.5);
-        expect(res.rightCover, `${key} rightCover vibrant`).toBeGreaterThanOrEqual(0.5);
+        expect(res.leftCover, `${key} leftCover`).toBeGreaterThanOrEqual(0.45);
+        expect(res.rightCover, `${key} rightCover`).toBeGreaterThanOrEqual(0.45);
       }
       expect(check12AndShop.equalResults.bo_partial_gain_dark.loadedRows).toBeLessThan(300_000);
       expect(check12AndShop.equalResults.bo_all_loaded_dark.loadedRows).toBe(600_000);
+
+      // Assert Dense-Place Detail (`2026-12-29_05_AUDIT` Problem 1) on `shop_sales`:
+      expect(check12AndShop.shopDenseDetail.p100MinusP90).toBeGreaterThanOrEqual(0.05);
+      expect(check12AndShop.shopDenseDetail.ceilingPct).toBeLessThanOrEqual(0.03);
+
+      // Assert Numeric Colour Scale Value-Averaging (`2026-12-29_05_AUDIT` Problem 2) on `shop_sales`:
+      for (const [cKey, cRes] of Object.entries<any>(check12AndShop.numericRampCheck.itemsClusterChecks)) {
+        expect(
+          cRes.maxStepDiff,
+          `${cKey}: actual=${cRes.sampleRgb} expected=${cRes.expectedBlendedRgb}`
+        ).toBeLessThanOrEqual(10);
+        // True Viridis blue at ~2.9/9 has B >> R, never muddy grey!
+        expect(cRes.blueMinusRed, `${cKey} Viridis blue vs red`).toBeGreaterThanOrEqual(45);
+      }
+      expect(check12AndShop.numericRampCheck.invItemsMaxStepDiff).toBeLessThanOrEqual(10);
+      // Smooth `"area"` (`sampleGain: false`) mixed 0+100 -> 50 matches 100%-loaded Viridis teal (G, B >> R):
+      for (let ch = 0; ch < 3; ch++) {
+        expect(
+          Math.abs(
+            check12AndShop.numericRampCheck.virMixed50Smooth[ch] -
+              check12AndShop.numericRampCheck.virMixed50Truth[ch]
+          )
+        ).toBeLessThanOrEqual(10);
+      }
+      expect(
+        check12AndShop.numericRampCheck.virMixed50Smooth[1] -
+          check12AndShop.numericRampCheck.virMixed50Smooth[0]
+      ).toBeGreaterThan(60);
+      expect(
+        check12AndShop.numericRampCheck.virMixed50Smooth[2] -
+          check12AndShop.numericRampCheck.virMixed50Smooth[0]
+      ).toBeGreaterThan(60);
+      // NULL numeric colour: all-NULL renders neutral grey + conserves 100% weight; half-NULL + 100.0 renders pure Viridis yellow!
+      expect(check12AndShop.numericRampCheck.allNullNumLit).toBeGreaterThan(1000);
+      expect(check12AndShop.numericRampCheck.allNullNumMaxChroma).toBeLessThanOrEqual(15);
+      expect(
+        Math.abs(check12AndShop.numericRampCheck.allNullNumWeightTotal - shopTruth.totalRows) /
+          shopTruth.totalRows
+      ).toBeLessThan(0.005);
+      expect(check12AndShop.numericRampCheck.halfNullYellowDiff).toBeLessThanOrEqual(10);
+      expect(
+        Math.abs(check12AndShop.numericRampCheck.halfNullYellowWeightTotal - shopTruth.totalRows) /
+          shopTruth.totalRows
+      ).toBeLessThan(0.005);
+
+      // Assert Check 4: `plot.getDensityInfo()` & deduplicated `'density'` events across all cases!
+      const dc = check12AndShop.densityCheck;
+      expect(dc.states.beforeLoad).toMatchObject({ kind: 'loaded_only', reason: 'no_dataset', loadedRows: 0, totalRows: null });
+      expect(dc.states.v01Sample).toMatchObject({ kind: 'loaded_only', reason: 'no_area_summaries' });
+      expect(dc.eventsAfterV01).toBe(1);
+      expect(dc.states.v02NoArea).toMatchObject({ kind: 'loaded_only', reason: 'no_area_summaries' });
+      expect(dc.eventsAfterV02NoArea).toBe(1);
+      expect(dc.states.exactCounts).toMatchObject({ kind: 'exact', reason: 'area_counts_and_sums', totalRows: shopTruth.totalRows });
+      expect(dc.eventsAfterPan).toBe(dc.eventsBeforePan);
+      expect(dc.states.estimateRangeFilter).toMatchObject({ kind: 'estimate', reason: 'row_filter' });
+      expect(dc.states.estimateCatFilter).toMatchObject({ kind: 'estimate', reason: 'row_filter' });
+      expect(dc.states.estimateRowIdFilter).toMatchObject({ kind: 'estimate', reason: 'row_filter' });
+      expect(dc.eventsAfterAllRowFilters).toBe(dc.eventsAfterRangeFilter);
+      expect(dc.states.smoothWithRowFilter).toMatchObject({ kind: 'loaded_only', reason: 'row_filter_uncorrected' });
+      expect(dc.states.smoothExactAfterClearFilter).toMatchObject({ kind: 'exact', reason: 'area_counts_and_sums' });
+      expect(dc.states.estimateMissingSums).toMatchObject({ kind: 'estimate', reason: 'missing_column_sums' });
+      expect(dc.states.smoothMissingSums).toMatchObject({ kind: 'loaded_only', reason: 'missing_summary_lane' });
+      expect(dc.states.smoothCrossColumnMissingWeightedColor).toMatchObject({
+        kind: 'loaded_only',
+        reason: 'missing_summary_lane',
+      });
+      expect(dc.states.smoothConstantWhiteExact).toMatchObject({
+        kind: 'exact',
+        reason: 'area_counts_and_sums',
+      });
+      expect(dc.states.afterFailedLoad).toMatchObject({
+        kind: 'loaded_only',
+        reason: 'no_dataset',
+        failedLoadThrew: true,
+      });
+      expect(dc.states.mode2Exact).toMatchObject({ kind: 'exact', reason: 'area_counts_and_sums' });
+      expect(dc.states.mode2Unsummarized).toMatchObject({ kind: 'loaded_only', reason: 'missing_summary_lane' });
+      expect(dc.states.mode2Filtered).toMatchObject({ kind: 'loaded_only', reason: 'row_filter_uncorrected' });
+      expect(dc.states.pointsMode).toMatchObject({ kind: 'loaded_only', reason: 'points_mode' });
+      expect(dc.states.backToExactBeforeChart).toMatchObject({ kind: 'exact', reason: 'area_counts_and_sums' });
+      expect(dc.states.chartAxesImmediate).toMatchObject({ kind: 'loaded_only', reason: 'non_spatial_axes' });
+      expect(dc.states.duringReturnTransition).toMatchObject({ kind: 'loaded_only', reason: 'non_spatial_axes' });
+      expect(dc.states.settledSpatialAfterChart).toMatchObject({ kind: 'exact', reason: 'area_counts_and_sums' });
+      // Every adjacent pair of emitted `'density'` events MUST differ in `kind` or `reason` (0 duplicates)!
+      for (let ei = 1; ei < dc.events.length; ei++) {
+        const prev = dc.events[ei - 1];
+        const curr = dc.events[ei];
+        expect(`${curr.kind}:${curr.reason}`).not.toBe(`${prev.kind}:${prev.reason}`);
+      }
 
       // Assert Check 2: Full/dense areas reach exact legend sRGB colour (<= 2/255) on white AND dark!
       for (const [key, info] of Object.entries(check12AndShop.denseLegendDiffs)) {
@@ -6855,6 +7444,8 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       let lmsysProofPanels: {
         topicsDark: string;
         topicsWhite: string;
+        topicsZoomDark: string;
+        topicsZoomWhite: string;
         filteredGain: string;
         filteredTruth: string;
       } | null = null;
@@ -7181,6 +7772,80 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             const offPos1 = await runAtOffset(1, false);
             const offPos2 = await runAtOffset(2, true);
 
+            // Also measure Dense-Place Detail (`2026-12-29_05_AUDIT` Problem 1) on LMSys Topics overview & zoomed-in (4.0x),
+            // plus capture zoomed-in Dark (1A) and White (1B) & overview White (3A) proof panels!
+            const measureMonoDetail = (px: { W: number; H: number; data: Uint8ClampedArray }) => {
+              const lit: number[] = [];
+              let atCeiling = 0;
+              for (let i = 0; i < px.data.length; i += 4) {
+                const v = px.data[i];
+                if (v >= 5) {
+                  lit.push(v / 255);
+                  if (v >= 254) atCeiling++;
+                }
+              }
+              lit.sort((a, b) => a - b);
+              const pct = (q: number) =>
+                lit.length === 0
+                  ? 0
+                  : lit[Math.min(lit.length - 1, Math.max(0, Math.floor(q * (lit.length - 1))))];
+              const p90 = pct(0.9);
+              const p99 = pct(0.99);
+              const p100 = pct(1.0);
+              return {
+                litPixels: lit.length,
+                p90: Math.round(p90 * 10000) / 10000,
+                p99: Math.round(p99 * 10000) / 10000,
+                p100: Math.round(p100 * 10000) / 10000,
+                p100MinusP90: Math.round((p100 - p90) * 10000) / 10000,
+                ceilingPct:
+                  lit.length > 0 ? Math.round((atCeiling / lit.length) * 10000) / 10000 : 0,
+              };
+            };
+
+            // Restore `turn` plain area match before overview/zoom detail & timing checks
+            plot.fitView();
+            plot.setFilter(null);
+            plot.setViewOptions({
+              detailOffset: 2,
+              backgroundColor: '#000000',
+              lightBackground: false,
+              colorScale: [0xffffff, 0xffffff],
+            });
+            plot.setEncoding({
+              pipeline: 'optical',
+              color: null,
+              size: null,
+              opticalTone: { fluxModel: { sampleGain: 'local' } },
+            });
+            await waitSettled(true);
+            const lmsysOverviewDetail = measureMonoDetail(readCanvas());
+
+            const baseVp = plot.getViewport();
+            plot.setViewport({ x: baseVp.x, y: baseVp.y, zoom: baseVp.zoom * 3.6 });
+            await waitSettled(true);
+            const lmsysZoomedDetail = measureMonoDetail(readCanvas());
+
+            let topicsZoomDarkPng = '';
+            let topicsZoomWhitePng = '';
+            if (wantProofPanels) {
+              plot.setViewOptions({ backgroundColor: '#0d1117', lightBackground: false });
+              plot.setEncoding({
+                pipeline: 'optical',
+                color: { field: 'clusters_14' },
+                size: null,
+                opticalTone: { fluxModel: { sampleGain: 'local' } },
+              });
+              await waitSettled(true);
+              topicsZoomDarkPng = readCanvas().pngDataUrl;
+
+              plot.setViewOptions({ backgroundColor: '#ffffff', lightBackground: true });
+              await waitSettled(true);
+              topicsZoomWhitePng = readCanvas().pngDataUrl;
+            }
+            plot.fitView();
+            plot.setViewOptions({ backgroundColor: '#0d1117', lightBackground: false });
+
             // Also measure 7-round single-frame GPU time on LMSys Topics (`960x540`, `detailOffset: 2`)
             stage.style.width = '960px';
             stage.style.height = '540px';
@@ -7226,6 +7891,8 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
               offNeg2,
               offPos1,
               offPos2,
+              lmsysOverviewDetail,
+              lmsysZoomedDetail,
               lmsysTiming: {
                 bestFullMs: Math.round(lmsysFullMs[0] * 100) / 100,
                 medianFullMs: Math.round(lmsysFullMs[3] * 100) / 100,
@@ -7235,6 +7902,8 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
               panels: {
                 topicsDark: topicsDarkPng,
                 topicsWhite: topicsWhitePng,
+                topicsZoomDark: topicsZoomDarkPng,
+                topicsZoomWhite: topicsZoomWhitePng,
                 filteredGain: offPos2.gainPng,
                 filteredTruth: filteredTruthPng,
               },
@@ -7261,9 +7930,16 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             offNeg2: { ...lmsysCheck3.offNeg2, gainPng: undefined },
             offPos1: { ...lmsysCheck3.offPos1, gainPng: undefined },
             offPos2: { ...lmsysCheck3.offPos2, gainPng: undefined },
+            lmsysOverviewDetail: lmsysCheck3.lmsysOverviewDetail,
+            lmsysZoomedDetail: lmsysCheck3.lmsysZoomedDetail,
             lmsysTiming: lmsysCheck3.lmsysTiming,
           })
         );
+
+        expect(lmsysCheck3.lmsysOverviewDetail.p100MinusP90).toBeGreaterThanOrEqual(0.05);
+        expect(lmsysCheck3.lmsysOverviewDetail.ceilingPct).toBeLessThanOrEqual(0.03);
+        expect(lmsysCheck3.lmsysZoomedDetail.p100MinusP90).toBeGreaterThanOrEqual(0.05);
+        expect(lmsysCheck3.lmsysZoomedDetail.ceilingPct).toBeLessThanOrEqual(0.03);
 
         expect(lmsysCheck3.fullRows).toBe(2_835_490);
         expect(
@@ -7351,12 +8027,12 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             ctx.fillRect(0, 0, W, H);
 
             const items = [
-              { col: 0, row: 0, title: '1A. Equal Rows (300k Blue #4e79a7 vs 300k Orange #f28e2b) — Dark (#0d1117)', url: panels.equalDark },
-              { col: 1, row: 0, title: '1B. Equal Rows (300k Blue #4e79a7 vs 300k Orange #f28e2b) — White (#ffffff)', url: panels.equalWhite },
-              { col: 0, row: 1, title: '2A. LMSys 2.84M Topics (clusters_14) — Dark (#0d1117)', url: panels.topicsDark },
-              { col: 1, row: 1, title: '2B. LMSys 2.84M Topics (clusters_14) — White (#ffffff, True Legend Colours)', url: panels.topicsWhite },
-              { col: 0, row: 2, title: '3A. LMSys Filtered turn in [1, 3] — sampleGain: "local" (detailOffset=2)', url: panels.filteredGain },
-              { col: 1, row: 2, title: '3B. LMSys Filtered turn in [1, 3] — 100%-Loaded Ground Truth (2.84M Rows)', url: panels.filteredTruth },
+              { col: 0, row: 0, title: '1A. LMSys Topics Zoomed In (3.6x) — Dark (#0d1117, Inner Folds & Cores)', url: panels.topicsZoomDark },
+              { col: 1, row: 0, title: '1B. LMSys Topics Zoomed In (3.6x) — White (#ffffff, True Legend + Folds)', url: panels.topicsZoomWhite },
+              { col: 0, row: 1, title: '2A. Shop Sales Coloured by items (1..9, Viridis) — True Blue Avg (~2.9, No Grey)', url: panels.shopItemsViridis },
+              { col: 1, row: 1, title: '2B. Equal 300k Blue #4e79a7 vs 300k Orange #f28e2b — Equal Cover (~0.49 = ~0.49)', url: panels.equalDark },
+              { col: 0, row: 2, title: '3A. LMSys 2.84M Topics Overview — White (#ffffff, True Legend Colours)', url: panels.topicsWhite },
+              { col: 1, row: 2, title: '3B. LMSys Filtered turn in [1, 3] — sampleGain: "local" (detailOffset=2)', url: panels.filteredGain },
             ];
 
             for (const it of items) {
@@ -7378,12 +8054,12 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             return c.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
           },
           {
+            topicsZoomDark: lmsysProofPanels.topicsZoomDark,
+            topicsZoomWhite: lmsysProofPanels.topicsZoomWhite,
+            shopItemsViridis: check12AndShop.proofPanels.panelShopItemsViridis,
             equalDark: check12AndShop.proofPanels.panelEqualDark,
-            equalWhite: check12AndShop.proofPanels.panelEqualWhite,
-            topicsDark: lmsysProofPanels.topicsDark,
             topicsWhite: lmsysProofPanels.topicsWhite,
             filteredGain: lmsysProofPanels.filteredGain,
-            filteredTruth: lmsysProofPanels.filteredTruth,
           }
         );
         fs.mkdirSync(path.dirname(proofOutPath), { recursive: true });

@@ -930,6 +930,11 @@ if (isWorkerScope) {
                         gainMode,
                         gainRegions: gainMode ? plan.regions : undefined,
                         linearPalette: data.linearPalette !== false,
+                        isCategoricalColor: Boolean(data.isCategoricalColor),
+                        hasColorField:
+                            data.hasColorField !== undefined
+                                ? Boolean(data.hasColorField)
+                                : Boolean(data.colorColumn),
                         colorColumn: String(data.colorColumn ?? ''),
                         colorMin: Number(data.colorMin ?? 0.0),
                         colorMax: Number(data.colorMax ?? 1.0),

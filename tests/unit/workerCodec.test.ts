@@ -2403,7 +2403,10 @@ describe('Any-Number-As-Light — Plain Weights, Count-1 Nullable Grids, Local S
                 `Expected exact 100.0% flux conservation at scale=${scaleMul}, relErr=${relErr}`
             );
 
-            // Smooth filled cells: `linearPalette: true` applies exact `srgbChannelToLinear` vs `linearPalette: false`:
+            // Smooth filled cells:
+            // - `linearPalette: false` -> raw sRGB `[cellR, cellG, cellB, remCount]`
+            // - `linearPalette: true, isCategoricalColor: true` -> linear RGB `[cellR_lin, cellG_lin, cellB_lin, cellFlux]`
+            // - `linearPalette: true` (numeric default) -> `[cellWT, cellWC, 0, cellFlux]` (`meanT = cellWT / cellWC`)
             const baseParams = {
                 cells,
                 splitColumn: 'w',
@@ -2426,43 +2429,57 @@ describe('Any-Number-As-Light — Plain Weights, Count-1 Nullable Grids, Local S
                 tileRowsMap,
             };
             const rawCells = computeMode0SplitAreaCells({ ...baseParams, linearPalette: false });
-            const linCells = computeMode0SplitAreaCells({ ...baseParams, linearPalette: true });
+            const linCatCells = computeMode0SplitAreaCells({
+                ...baseParams,
+                linearPalette: true,
+                isCategoricalColor: true,
+            });
+            const linNumCells = computeMode0SplitAreaCells({ ...baseParams, linearPalette: true });
             const sR = 0x44 / 255;
             const sG = 0x88 / 255;
             const sB = 0xcc / 255;
-            assert.ok(Math.abs(linCells[0] / rawCells[0] - srgbChannelToLinear(sR) / sR) < 1e-5);
-            assert.ok(Math.abs(linCells[1] / rawCells[1] - srgbChannelToLinear(sG) / sG) < 1e-5);
-            assert.ok(Math.abs(linCells[2] / rawCells[2] - srgbChannelToLinear(sB) / sB) < 1e-5);
-            // Refinement A: linearPalette=false stores remCount in .w, linearPalette=true stores colour-independent cellFlux in .w (>= 0, never < 0)!
+            assert.ok(Math.abs(linCatCells[0] / rawCells[0] - srgbChannelToLinear(sR) / sR) < 1e-5);
+            assert.ok(Math.abs(linCatCells[1] / rawCells[1] - srgbChannelToLinear(sG) / sG) < 1e-5);
+            assert.ok(Math.abs(linCatCells[2] / rawCells[2] - srgbChannelToLinear(sB) / sB) < 1e-5);
             assert.equal(rawCells[3], count[0]);
-            assert.ok(linCells[3] > 0);
-            assert.ok(Math.abs(linCells[0] / linCells[3] - srgbChannelToLinear(sR)) < 1e-5);
-            assert.ok(Math.abs(linCells[1] / linCells[3] - srgbChannelToLinear(sG)) < 1e-5);
-            assert.ok(Math.abs(linCells[2] / linCells[3] - srgbChannelToLinear(sB)) < 1e-5);
+            assert.ok(linCatCells[3] > 0);
+            assert.ok(Math.abs(linCatCells[0] / linCatCells[3] - srgbChannelToLinear(sR)) < 1e-5);
+            assert.ok(Math.abs(linCatCells[1] / linCatCells[3] - srgbChannelToLinear(sG)) < 1e-5);
+            assert.ok(Math.abs(linCatCells[2] / linCatCells[3] - srgbChannelToLinear(sB)) < 1e-5);
+
+            // Numeric default (`isCategoricalColor` omitted/false): `[cellWT, cellWC, 0, cellFlux]` with `cBar = 0.5 -> tCol = 0.5`
+            assert.equal(linNumCells[3], linCatCells[3]);
+            assert.equal(linNumCells[2], 0.0);
+            assert.ok(Math.abs(linNumCells[1] - linNumCells[3]) < 1e-5);
+            assert.ok(Math.abs(linNumCells[0] / linNumCells[1] - 0.5) < 1e-5);
         }
 
-        // Verify dark Viridis purple (t=0) and bright Viridis yellow (t=1) cells with equal row weight
-        // produce IDENTICAL cellFlux in .w and exact linear legend RGB recovery (0 luminance blow-out!):
-        const twoCellGrid: DecodedSplitAreaGrid = {
+        // Verify dark Viridis purple (t=0), bright Viridis yellow (t=1), mixed purple+yellow (items 1..9 mean 2.9 -> t=0.2375),
+        // partial-NULL colour (colorWeight = 30 < flux = 50), and all-NULL colour (colorWeight = 0) cells:
+        const fourCellGrid: DecodedSplitAreaGrid = {
             cells: 2,
-            cellOffsets: new Uint32Array([0, 1, 2, 2, 2]),
-            binRanges: new Int16Array([0, 0]),
-            n: new Uint32Array([50, 50]),
-            flux: new Float64Array([50, 50]),
-            colorFlux: new Float64Array([0.0, 50.0]),
-            colorWeight: new Float64Array([50, 50]),
+            // Cell 0: 50 rows at c=1 (t=0)
+            // Cell 1: 50 rows at c=9 (t=1)
+            // Cell 2: 2 bins mixing 61 rows at c=1 and 19 rows at c=9 (80 rows total, mean c = (61*1 + 19*9)/80 = 2.9 -> meanT = 0.2375!)
+            // Cell 3: 50 rows where 30 have c=5 (t=0.5) and 20 are NULL (`colorWeight = 30`, `colorFlux = 150`)
+            cellOffsets: new Uint32Array([0, 1, 2, 4, 5]),
+            binRanges: new Int16Array([0, 0, 0, 1, 0]),
+            n: new Uint32Array([50, 50, 61, 19, 50]),
+            flux: new Float64Array([50, 50, 61, 19, 50]),
+            colorFlux: new Float64Array([50.0, 450.0, 61.0, 171.0, 150.0]),
+            colorWeight: new Float64Array([50, 50, 61, 19, 30]),
             hasColorWeight: true,
-            byteLength: 128,
+            byteLength: 256,
         };
         const virCells = computeMode0SplitAreaCells({
             cells: 2,
             splitColumn: 'w',
-            splitStep: 0,
+            splitStep: 4,
             pow10: 0,
             linearPalette: true,
-            colorColumn: 'c',
-            colorMin: 0,
-            colorMax: 1,
+            colorColumn: 'items',
+            colorMin: 1,
+            colorMax: 9,
             invertColorScale: false,
             colorScale: 'viridis',
             brightCompression: false,
@@ -2472,16 +2489,120 @@ describe('Any-Number-As-Light — Plain Weights, Count-1 Nullable Grids, Local S
             baseSigma: 0.42,
             deepSigmaAdd: 0,
             distinctAreaTiles: [{ z: 0, tx: 0, ty: 0, key: '0/0/0' }],
-            decodedGrids: new Map([['0/0/0', twoCellGrid]]),
+            decodedGrids: new Map([['0/0/0', fourCellGrid]]),
             renderedTileKeys: [],
             tileRowsMap: new Map(),
         });
         assert.ok(virCells[3] > 0);
         assert.equal(virCells[3], virCells[7], 'dark purple and bright yellow Viridis cells with equal count must have identical .w cellFlux');
-        const [v0r, v0g, v0b] = evaluateWorkerColorRampRgb(0, 'viridis');
-        assert.ok(Math.abs(virCells[0] / virCells[3] - srgbChannelToLinear(v0r)) < 1e-5);
-        assert.ok(Math.abs(virCells[1] / virCells[3] - srgbChannelToLinear(v0g)) < 1e-5);
-        assert.ok(Math.abs(virCells[2] / virCells[3] - srgbChannelToLinear(v0b)) < 1e-5);
+        // Cell 0: meanT = 0.0
+        assert.equal(virCells[0], 0.0);
+        assert.equal(virCells[1], virCells[3]);
+        assert.equal(virCells[2], 0.0);
+        // Cell 1: meanT = 1.0
+        assert.ok(Math.abs(virCells[4] / virCells[5] - 1.0) < 1e-6);
+        // Cell 2: mixed 61*(c=1) + 19*(c=9) -> mean value 2.9 -> meanT = (2.9 - 1)/8 = 0.2375 -> Viridis blue (B > G > R, never grey!)
+        const meanTCell2 = virCells[8] / virCells[9];
+        assert.ok(Math.abs(meanTCell2 - 0.2375) < 1e-6, `expected meanT=0.2375, got ${meanTCell2}`);
+        const [vAvgR, vAvgG, vAvgB] = evaluateWorkerColorRampRgb(meanTCell2, 'viridis');
+        assert.ok(vAvgB > vAvgG + 0.15 && vAvgB > vAvgR + 0.2, 'Viridis at 2.9/9 must be true blue, never grey');
+        // Cell 3: partial NULL colour preserves 100% total cellFlux in .w while cellWC = 0.6 * cellFlux and meanT = 0.5!
+        assert.equal(virCells[15], virCells[3], 'NULL colour rows must still contribute 100% to .w cellFlux');
+        assert.ok(Math.abs(virCells[13] / virCells[15] - 0.6) < 1e-6);
+        assert.ok(Math.abs(virCells[12] / virCells[13] - 0.5) < 1e-6);
+
+        // Invert scale (`invertColorScale: true`) flips meanT -> 1 - meanT, and all-NULL cell yields `[0, 0, 0, cellFlux]`:
+        const allNullGrid: DecodedSplitAreaGrid = {
+            ...fourCellGrid,
+            colorFlux: new Float64Array([50.0, 450.0, 61.0, 171.0, 0.0]),
+            colorWeight: new Float64Array([50, 50, 61, 19, 0]),
+        };
+        const invCells = computeMode0SplitAreaCells({
+            cells: 2,
+            splitColumn: 'w',
+            splitStep: 4,
+            pow10: 0,
+            linearPalette: true,
+            colorColumn: 'items',
+            colorMin: 1,
+            colorMax: 9,
+            invertColorScale: true,
+            colorScale: 'viridis',
+            brightCompression: false,
+            cap: 10.0,
+            g: 0,
+            ex: 1.0,
+            baseSigma: 0.42,
+            deepSigmaAdd: 0,
+            distinctAreaTiles: [{ z: 0, tx: 0, ty: 0, key: '0/0/0' }],
+            decodedGrids: new Map([['0/0/0', allNullGrid]]),
+            renderedTileKeys: [],
+            tileRowsMap: new Map(),
+        });
+        assert.ok(Math.abs(invCells[8] / invCells[9] - (1.0 - 0.2375)) < 1e-6);
+        assert.equal(invCells[12], 0.0);
+        assert.equal(invCells[13], 0.0);
+        assert.equal(invCells[14], 0.0);
+        assert.equal(invCells[15], virCells[3]);
+
+        // SPEC.md §7.5 Float32 rounding leftover guard (`colorN`): when all non-null colour rows in a bin
+        // are already loaded (`remCN === 0`) while 1 NULL-colour row remains unloaded (`remN === 1 > 0`),
+        // a positive Float32 rounding residual in `colorWeight - subCW` must NOT divide two leftovers!
+        const f32LeftoverGrid: DecodedSplitAreaGrid = {
+            cells: 1,
+            cellOffsets: new Uint32Array([0, 1]),
+            binRanges: new Int16Array([0]),
+            n: new Uint32Array([2]),
+            flux: new Float64Array([150.1]),
+            // 1 non-null colour row (`w = 100.1, c = 9.0`) + 1 unloaded NULL-colour row (`w = 50.0`):
+            // simulate Float32 upward rounding on stored `colorWeight` (+1e-4) and downward leftover on `colorFlux` (-0.05)
+            colorFlux: new Float64Array([100.1 * 9.0 - 0.05]),
+            colorWeight: new Float64Array([100.1 + 1e-4]),
+            colorN: new Uint32Array([1]),
+            hasColorWeight: true,
+            byteLength: 64,
+        };
+        const leftoverCells = computeMode0SplitAreaCells({
+            cells: 1,
+            splitColumn: 'w',
+            splitStep: 0,
+            pow10: 0,
+            linearPalette: true,
+            colorColumn: 'items',
+            colorMin: 1,
+            colorMax: 9,
+            invertColorScale: false,
+            colorScale: 'viridis',
+            brightCompression: false,
+            cap: 10.0,
+            g: 0,
+            ex: 1.0,
+            baseSigma: 0.42,
+            deepSigmaAdd: 0,
+            distinctAreaTiles: [{ z: 0, tx: 0, ty: 0, key: '0/0/0' }],
+            decodedGrids: new Map([['0/0/0', f32LeftoverGrid]]),
+            renderedTileKeys: ['0/0/0'],
+            tileRowsMap: new Map([
+                [
+                    '0/0/0',
+                    {
+                        z: 0,
+                        tx: 0,
+                        ty: 0,
+                        numRows: 1,
+                        xyU32: new Uint32Array([0]),
+                        cols: new Map([
+                            ['w', new Float32Array([100.1])],
+                            ['items', new Float32Array([9.0])],
+                        ]),
+                    },
+                ],
+            ]),
+        });
+        assert.ok(leftoverCells[3] > 0, 'unloaded NULL-colour row must still emit full cellFlux');
+        assert.equal(leftoverCells[0], 0.0, 'remCN === 0 must ignore Float32 colour leftovers');
+        assert.equal(leftoverCells[1], 0.0, 'remCN === 0 must emit 0 cellWC for remaining NULL row');
+        assert.equal(leftoverCells[2], 0.0);
 
         // Count-only `"area"` grid (`sums: []`, pure-categorical v0.2 archive):
         assert.deepEqual(

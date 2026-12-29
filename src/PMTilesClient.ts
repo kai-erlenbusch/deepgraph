@@ -12,6 +12,7 @@ import {
 } from 'pmtiles';
 import PQueue from 'p-queue';
 import { decompressSync } from 'fflate';
+import { isConstantColorScale } from './core/areaDensityPlan.ts';
 import type {
     BoundingBox,
     CategoryCountsSummary,
@@ -45,6 +46,7 @@ export interface Mode0AreaSyncSpec {
     reqPow10: number;
     sampleGain?: false | 'tile' | 'local';
     linearPalette?: boolean;
+    isCategoricalColor?: boolean;
     colorField: string;
     colorMin: number;
     colorMax: number;
@@ -1067,6 +1069,16 @@ export class PMTilesClient {
             if (counts.retryReadyCount > 0 || counts.waitingCount > 0) return true;
         }
         return false;
+    }
+
+    public get hasAnyAreaGrids(): boolean {
+        if (!this.v02Lanes) return false;
+        return Boolean(
+            this.count1AreaMatch ||
+                Object.keys(this.mode2AreaMatches).length > 0 ||
+                Object.keys(this.mode0PlainAreaMatches).length > 0 ||
+                Object.keys(this.mode0SplitAreaMatches).length > 0
+        );
     }
 
     public getMode2AreaMatch(colorField: string): Mode2AreaGridMatch | null {
@@ -4012,14 +4024,21 @@ function syncAreaGridsImpl(
             Object.prototype.hasOwnProperty.call(sMatch.colorSumLaneByColumn, spec.colorField)
                 ? sMatch.colorSumLaneByColumn[spec.colorField]
                 : -1;
-        // If colour is categorical/unsummarized (`cLane < 0`), smooth filled cells have no category colour;
-        // only run when `sampleGain` is active!
-        if (cLane < 0 && !gainMode && sMatch.pow10 === 0 && spec.colorField) {
-            const isCatColor = c.catCols.includes(spec.colorField);
-            if (isCatColor) {
-                c.clearMode2AreaActiveResult();
-                return;
-            }
+        const isCatColor =
+            spec.isCategoricalColor !== undefined
+                ? Boolean(spec.isCategoricalColor)
+                : Boolean(spec.colorField && c.catCols.includes(spec.colorField));
+        const constantColor = !isCatColor && isConstantColorScale(spec.colorScale);
+        // If colour is categorical or lacks a matching colour sum lane (`cLane < 0`) with a non-constant scale,
+        // smooth filled cells cannot reconstruct unloaded cell hues accurately; only run when `sampleGain` is active!
+        if (
+            cLane < 0 &&
+            !gainMode &&
+            spec.colorField &&
+            (isCatColor || !constantColor)
+        ) {
+            c.clearMode2AreaActiveResult();
+            return;
         }
         laneIndices =
             sMatch.fluxSumLane < 0
@@ -4041,6 +4060,8 @@ function syncAreaGridsImpl(
             pow10: sMatch.pow10,
             gainMode,
             linearPalette: linPal,
+            isCategoricalColor: isCatColor,
+            hasColorField: Boolean(spec.colorField) && !constantColor,
             colorColumn: cLane >= 0 ? spec.colorField : '',
             colorMin: spec.colorMin,
             colorMax: spec.colorMax,
@@ -4058,7 +4079,7 @@ function syncAreaGridsImpl(
         const scaleSig = Array.isArray(spec.colorScale)
             ? spec.colorScale.join(',')
             : spec.colorScale;
-        evalSig = `${column}:${gainMode || 0}:${linPal ? 1 : 0}:${spec.colorField}:${spec.colorMin}:${spec.colorMax}:${spec.invertColorScale ? 1 : 0}:${scaleSig}:${spec.brightCompression ? 1 : 0}:${spec.cap.toFixed(4)}:${spec.g.toFixed(4)}:${spec.ex.toFixed(4)}:${spec.baseSigma}:${spec.deepSigmaAdd}:${spec.brightGrow ?? 0}:${spec.maxSigma ?? 4}`;
+        evalSig = `${column}:${gainMode || 0}:${linPal ? 1 : 0}:${isCatColor ? 1 : 0}:${spec.colorField}:${spec.colorMin}:${spec.colorMax}:${spec.invertColorScale ? 1 : 0}:${scaleSig}:${spec.brightCompression ? 1 : 0}:${spec.cap.toFixed(4)}:${spec.g.toFixed(4)}:${spec.ex.toFixed(4)}:${spec.baseSigma}:${spec.deepSigmaAdd}:${spec.brightGrow ?? 0}:${spec.maxSigma ?? 4}`;
     } else {
         const match = c.getMode2AreaMatch(spec.colorField);
         if (!match) {

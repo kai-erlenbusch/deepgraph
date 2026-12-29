@@ -1,4 +1,5 @@
 import type { ResolvedMode2AreaData } from '../PMTilesClient.ts';
+import { evaluateAreaDensityPlan, matchActiveAreaData } from './areaDensityPlan.ts';
 import {
     bgEntry,
     buildGlobalFilterUniformsAndLassoWGSL,
@@ -195,10 +196,15 @@ fn splat_linear_flux_pixel(px: i32, py: i32, scaledRgba: vec4<f32>) {
     if (idx >= u.maxAccumPixels) {
         return;
     }
-    let rU = min(u32(max(0.0, scaledRgba.r + 0.5)), LINEAR_FLUX_MAX_STEP);
-    let gU = min(u32(max(0.0, scaledRgba.g + 0.5)), LINEAR_FLUX_MAX_STEP);
-    let bU = min(u32(max(0.0, scaledRgba.b + 0.5)), LINEAR_FLUX_MAX_STEP);
-    let wU = min(u32(max(0.0, scaledRgba.w + 0.5)), LINEAR_FLUX_MAX_STEP);
+    var posRgba = max(vec4<f32>(0.0), scaledRgba);
+    let maxComp = max(max(posRgba.r, posRgba.g), max(posRgba.b, posRgba.w));
+    if (maxComp > f32(LINEAR_FLUX_MAX_STEP)) {
+        posRgba = posRgba * (f32(LINEAR_FLUX_MAX_STEP) / maxComp);
+    }
+    let rU = min(u32(posRgba.r + 0.5), LINEAR_FLUX_MAX_STEP);
+    let gU = min(u32(posRgba.g + 0.5), LINEAR_FLUX_MAX_STEP);
+    let bU = min(u32(posRgba.b + 0.5), LINEAR_FLUX_MAX_STEP);
+    let wU = min(u32(posRgba.w + 0.5), LINEAR_FLUX_MAX_STEP);
     if ((rU | gU | bU | wU) == 0u) {
         return;
     }
@@ -1133,19 +1139,6 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         if (fadeAlpha <= 0.001) {
             return;
         }
-        var cValFlux = colorVal;
-        if (!(cValFlux == cValFlux) && (u.flags & 4u) == 0u) {
-            cValFlux = 0.5 * (u.colorMin + u.colorMax);
-        }
-        var fluxCol = eval_color(cValFlux, globalX, globalY);
-        if ((u.extraFlags & 64u) != 0u) {
-            let fc = max(fluxCol, vec3<f32>(0.0));
-            fluxCol = select(
-                pow((fc + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
-                fc / 12.92,
-                fc <= vec3<f32>(0.04045)
-            );
-        }
         let pow10 = palette.optFluxParams0.x;
         let deltaCap = rawSize - palette.optFluxParams0.y;
         let log10F = clamp(pow10 * deltaCap, -20.0, 20.0);
@@ -1173,12 +1166,45 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         let sig = clamp(rawSig * u.pointSizeScale, 0.2, 12.0);
         let ampFactor = fDisp * ((rawSig / s0) * (rawSig / s0));
         let opMul = select(1.0, clamp(u.resolvedPointOpacity, 0.01, 1.0), u.resolvedPointOpacity >= 0.0) * fadeAlpha;
-        let linW = select(0.0, 1.0, (u.extraFlags & 64u) != 0u);
+        let useLinPal = (u.extraFlags & 64u) != 0u;
+        let isCatFlux = (u.flags & 4u) != 0u;
+        var payloadRgba: vec4<f32>;
+        if (useLinPal && !isCatFlux) {
+            let hasColorField = (u.extraFlags & 128u) != 0u;
+            var valNum = colorVal;
+            if (colorSrc == 1u) {
+                valNum = globalX;
+            } else if (colorSrc == 2u) {
+                valNum = globalY;
+            }
+            let hasValidNumColor = !hasColorField || (colorSrc != 0u) || (hasColorBuf && (valNum == valNum));
+            if (hasValidNumColor) {
+                let tNorm = eval_numeric_t(colorVal, globalX, globalY);
+                payloadRgba = vec4<f32>(tNorm, 1.0, 0.0, 1.0);
+            } else {
+                payloadRgba = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
+        } else {
+            var cValFlux = colorVal;
+            if (!(cValFlux == cValFlux) && !isCatFlux) {
+                cValFlux = 0.5 * (u.colorMin + u.colorMax);
+            }
+            var fluxCol = eval_color(cValFlux, globalX, globalY);
+            if (useLinPal) {
+                let fc = max(fluxCol, vec3<f32>(0.0));
+                fluxCol = select(
+                    pow((fc + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+                    fc / 12.92,
+                    fc <= vec3<f32>(0.04045)
+                );
+            }
+            payloadRgba = vec4<f32>(fluxCol, select(0.0, 1.0, useLinPal));
+        }
         splat_linear_flux_point(
             fx,
             fy,
             sig,
-            vec4<f32>(fluxCol, linW) * (ampFactor * opMul * palette.optFluxParams0.w)
+            payloadRgba * (ampFactor * opMul * palette.optFluxParams0.w)
         );
         return;
     }
@@ -1523,23 +1549,31 @@ fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
             if (T <= 0.0) {
                 return emptyCol;
             }
-            let meanLin = clamp(
-                vec3<f32>(
-                    f32(accumBuf[base4]),
-                    f32(accumBuf[base4 + 1u]),
-                    f32(accumBuf[base4 + 2u])
-                ) / f32(wU),
-                vec3<f32>(0.0),
-                vec3<f32>(1.0)
-            );
-            var col = linear_to_srgb_res(meanLin);
+            let rU = accumBuf[base4];
+            let gU = accumBuf[base4 + 1u];
+            let bU = accumBuf[base4 + 2u];
+            let isCat = (u.flags & 4u) != 0u;
+            var col: vec3<f32>;
+            if (isCat) {
+                let meanLin = clamp(
+                    vec3<f32>(f32(rU), f32(gU), f32(bU)) / f32(wU),
+                    vec3<f32>(0.0),
+                    vec3<f32>(1.0)
+                );
+                col = linear_to_srgb_res(meanLin);
+            } else if (gU > 0u) {
+                let meanT = clamp(f32(rU) / f32(gU), 0.0, 1.0);
+                col = eval_ramp(meanT, (u.flags >> 8u) & 15u);
+            } else {
+                col = vec3<f32>(0.42, 0.42, 0.46);
+            }
             let sat = palette.optStretch0.y;
             if (abs(sat - 1.0) > 1e-3) {
                 let colLuma = dot(col, vec3<f32>(0.299, 0.587, 0.114));
                 col = clamp(mix(vec3<f32>(colLuma), col, sat), vec3<f32>(0.0), vec3<f32>(1.0));
             }
             let gExp = clamp((palette.optStretch0.x / 2.1) * 0.55, 0.25, 2.5);
-            let cScale = (palette.optStretch0.z / 0.68) * 1.22;
+            let cScale = palette.optStretch0.z / 0.68;
             let c = clamp(cScale * pow(T, gExp), 0.0, 1.0);
             if (passKind == 1u) {
                 return vec4<f32>(mix(bg, mute_rgb(col), c * dimOp), 1.0);
@@ -2037,7 +2071,8 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
                 (tileStore.lightBackground ? 1 : 0) |
                 (tileStore.invertColorScale ? 2 : 0) |
                 (fluxParams ? 32 : 0) |
-                (fluxParams?.linearPalette ? 64 : 0)) >>>
+                (fluxParams?.linearPalette ? 64 : 0) |
+                (colorField ? 128 : 0)) >>>
             0;
 
         const globalTime = tileStore.globalTimeSec;
@@ -2362,33 +2397,28 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         const currentTextureView = this.context.getCurrentTexture().createView();
         const clearVal = { r: bgR, g: bgG, b: bgB, a: 1.0 };
 
-        const isOrthoSpatialAxes =
-            (xAxis.field === 'x_u16' && yAxis.field === 'y_u16') ||
-            (xAxis.field === 'y_u16' && yAxis.field === 'x_u16');
         const hasRowFilter =
             hasNonGeoFilterClauses(fr.currentFilter) || fr.hasSlotBitmask;
-        const gainOnly =
-            fluxParams !== null &&
-            fluxParams.pow10 === 0 &&
-            fluxParams.sampleGain === 'local';
-        const baseAreaSpatialEligible =
-            (!isCategorical || (fluxParams?.pow10 === 0 && Boolean(fluxParams.sampleGain))) &&
-            isOrthoSpatialAxes &&
-            !isTransitioning &&
-            !tileStore.queuedAxes &&
-            !tileStore.hasPendingLanesState;
-        const isAreaMode2Eligible =
-            baseAreaSpatialEligible &&
-            !hasRowFilter &&
-            !isCategorical &&
-            computeMode === 2 &&
-            !isOptical;
-        const isAreaMode0SplitEligible =
-            baseAreaSpatialEligible &&
-            fluxParams !== null &&
-            (!hasRowFilter || gainOnly);
+        const areaPlan = evaluateAreaDensityPlan({
+            hasDataset: true,
+            xField: xAxis.field,
+            yField: yAxis.field,
+            colorField,
+            colorScale: cfg.color.range,
+            sizeField: sizeField ?? '',
+            isCategorical,
+            computeMode,
+            isOpticalPipeline: isOptical,
+            hasFluxModelConfig: Boolean(tileStore.opticalTone?.fluxModel),
+            fluxParams,
+            isTransitioning,
+            hasQueuedAxes: Boolean(tileStore.queuedAxes),
+            hasPendingLanesState: tileStore.hasPendingLanesState,
+            hasRowFilter,
+            catalog: null,
+        });
 
-        if (!isAreaMode2Eligible && !isAreaMode0SplitEligible) {
+        if (!areaPlan.areaKind) {
             if (this.areaCellsBuffer || this.areaDispatchBuffer || this.activeAreaData) {
                 this.clearAreaGridData();
             }
@@ -2398,19 +2428,9 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
             resolvedPointOpacity >= 0.0
                 ? Math.max(0.01, Math.min(1.0, resolvedPointOpacity))
                 : 1.0;
-        const wantCount1Area = gainOnly && hasRowFilter;
+        const matchedAreaData = matchActiveAreaData(areaPlan, this.activeAreaData, false);
         const areaGrid3D =
-            this.activeAreaData &&
-            this.areaCellsBuffer &&
-            ((isAreaMode2Eligible &&
-                (this.activeAreaData.areaKind ?? 'mode2') === 'mode2' &&
-                this.activeAreaData.column === colorField) ||
-                (isAreaMode0SplitEligible &&
-                    this.activeAreaData.areaKind === 'mode0_split' &&
-                    (wantCount1Area
-                        ? this.activeAreaData.column === ''
-                        : this.activeAreaData.column === (sizeField ?? '') ||
-                          (gainOnly && this.activeAreaData.column === ''))))
+            matchedAreaData && this.areaCellsBuffer
                 ? this.prepareAreaDispatch(
                       xAxis,
                       yAxis,
@@ -2729,15 +2749,15 @@ fn area_impl(wid: vec3<u32>, lid: vec3<u32>, passKind: u32) {
         let b10 = i10 * 4u;
         let b01 = i01 * 4u;
         let b11 = i11 * 4u;
-        let rLin = w00 * areaCells[b00] + w10 * areaCells[b10] + w01 * areaCells[b01] + w11 * areaCells[b11];
-        let gLin = w00 * areaCells[b00 + 1u] + w10 * areaCells[b10 + 1u] + w01 * areaCells[b01 + 1u] + w11 * areaCells[b11 + 1u];
-        let bLin = w00 * areaCells[b00 + 2u] + w10 * areaCells[b10 + 2u] + w01 * areaCells[b01 + 2u] + w11 * areaCells[b11 + 2u];
+        let c0Lin = w00 * areaCells[b00] + w10 * areaCells[b10] + w01 * areaCells[b01] + w11 * areaCells[b11];
+        let c1Lin = w00 * areaCells[b00 + 1u] + w10 * areaCells[b10 + 1u] + w01 * areaCells[b01 + 1u] + w11 * areaCells[b11 + 1u];
+        let c2Lin = w00 * areaCells[b00 + 2u] + w10 * areaCells[b10 + 2u] + w01 * areaCells[b01 + 2u] + w11 * areaCells[b11 + 2u];
         let wLin = w00 * areaCells[b00 + 3u] + w10 * areaCells[b10 + 3u] + w01 * areaCells[b01 + 3u] + w11 * areaCells[b11 + 3u];
         let scaleOverArea = bitcast<f32>(areaDispatch[rBase + 9u]);
         splat_linear_flux_pixel(
             i32(px),
             i32(py),
-            vec4<f32>(rLin, gLin, bLin, select(0.0, wLin, (u.extraFlags & 64u) != 0u)) * scaleOverArea
+            vec4<f32>(c0Lin, c1Lin, c2Lin, select(0.0, wLin, (u.extraFlags & 64u) != 0u)) * scaleOverArea
         );
         return;
     }

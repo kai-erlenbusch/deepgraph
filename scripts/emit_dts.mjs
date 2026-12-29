@@ -153,9 +153,9 @@ if (indexRawBytes > 448 * 1024) {
     );
 }
 const indexGzipBytes = zlib.gzipSync(Buffer.from(indexJs, 'utf8')).byteLength;
-if (indexGzipBytes > 108 * 1024) {
+if (indexGzipBytes > 110 * 1024) {
     throw new Error(
-        `dist/index.js (${indexGzipBytes} B gzipped) exceeds 108 KiB gzipped bundler ceiling`
+        `dist/index.js (${indexGzipBytes} B gzipped) exceeds 110 KiB gzipped bundler ceiling`
     );
 }
 

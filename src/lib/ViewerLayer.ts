@@ -1,3 +1,9 @@
+import {
+    buildDensityInfo,
+    buildSessionAreaCatalogProbe,
+    evaluateAreaDensityPlan,
+    matchActiveAreaData,
+} from '../core/areaDensityPlan.ts';
 import { ComputeRasterizer } from '../core/ComputeRasterizer.ts';
 import { EdgeOverlay, type EdgeLayerSlotName } from '../core/EdgeOverlay.ts';
 import {
@@ -38,6 +44,9 @@ import type {
     DeepgraphOptions,
     DeepgraphPlot,
     DeepgraphStatic,
+    DensityAccuracy,
+    DensityInfo,
+    DensityReason,
     EdgeSpec,
     EdgeStyleOptions,
     EgoEdgeResolver,
@@ -239,6 +248,9 @@ export class ViewerLayer implements DeepgraphPlot {
     dragLassoCssPath: [number, number][] = [];
     lastBrushEmitMs = 0;
 
+    private lastDensityKind: DensityAccuracy = 'loaded_only';
+    private lastDensityReason: DensityReason = 'no_dataset';
+
     private listeners: {
         [K in keyof DeepgraphEventMap]: ListenerSet<DeepgraphEventMap[K]>;
     } = {
@@ -247,6 +259,7 @@ export class ViewerLayer implements DeepgraphPlot {
         select: new Set(),
         brush: new Set(),
         telemetry: new Set(),
+        density: new Set(),
         load: new Set(),
         error: new Set(),
     };
@@ -439,6 +452,7 @@ export class ViewerLayer implements DeepgraphPlot {
             viewState: this.viewState,
             getSession: () => this.session,
             onTelemetry: (snap) => this.emit('telemetry', snap),
+            onDensitySync: () => this.emitDensityIfChanged(),
             onError: (err) => this.emit('error', err),
         });
         this.renderLoop = rl;
@@ -446,6 +460,7 @@ export class ViewerLayer implements DeepgraphPlot {
             if (!this.session) return;
             this.syncFilterExtraColumns();
             this.session.cacheChanged = true;
+            this.emitDensityIfChanged();
             rl.markDirty();
         };
         tileStore.onColumnEvictedFromSlot = (tileKey, colName) => {
@@ -463,6 +478,7 @@ export class ViewerLayer implements DeepgraphPlot {
             op?.();
             this.syncFilterExtraColumns();
             this.session.cacheChanged = true;
+            this.emitDensityIfChanged();
             rl.markDirty();
         };
         tileStore.onPendingLanesFailed = (failedColumns) => {
@@ -481,6 +497,7 @@ export class ViewerLayer implements DeepgraphPlot {
             const err = this.session.getLastColumnLoadError(failedColumns);
             this.syncCameraBaseZoom();
             this.session.cacheChanged = true;
+            this.emitDensityIfChanged();
             rl.markDirty();
             this.emit('error', err);
         };
@@ -1012,6 +1029,7 @@ export class ViewerLayer implements DeepgraphPlot {
                     this.viewState.syncToTileStore(this.tileStore, session, false);
                     this.syncFilterExtraColumns();
                     this.renderLoop.markDirty();
+                    this.emitDensityIfChanged();
                     this.emit('load', session.summary);
                 },
                 onTileUnloaded: (tileId) => {
@@ -1031,6 +1049,7 @@ export class ViewerLayer implements DeepgraphPlot {
             if (gen !== this.loadGeneration || loadController.signal.aborted) {
                 throw new DOMException('Dataset load superseded', 'AbortError');
             }
+            this.emitDensityIfChanged();
             throw err;
         } finally {
             if (this.activeLoadController === loadController) {
@@ -1082,6 +1101,7 @@ export class ViewerLayer implements DeepgraphPlot {
         this.viewState.syncToTileStore(this.tileStore, session, false);
         this.syncFilterExtraColumns();
 
+        this.emitDensityIfChanged();
         this.emit('load', session.summary);
         return session.summary;
     }
@@ -1127,6 +1147,7 @@ export class ViewerLayer implements DeepgraphPlot {
         else {
             fr.clearEgoSlotBitmasks();
             this.syncActiveAreaHandover(true);
+            this.emitDensityIfChanged();
         }
 
         try {
@@ -1140,6 +1161,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 fr.clearEgoSlotBitmasks();
             }
             this.syncActiveAreaHandover(true);
+            this.emitDensityIfChanged();
             this.renderLoop.markDirty();
         } catch {
             // Ignore expected worker teardown race
@@ -1639,6 +1661,7 @@ export class ViewerLayer implements DeepgraphPlot {
         fr.bumpNonGeoFilterRevision();
         this.syncFilterExtraColumns(newlyRequestedCols);
         this.syncActiveAreaHandover(true);
+        this.emitDensityIfChanged();
         this.renderLoop.markDirty();
     }
 
@@ -1665,6 +1688,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 eo.clearRowIdMasks(seq);
                 if (this.session) {
                     this.syncActiveAreaHandover(true);
+                    this.emitDensityIfChanged();
                     await this.session.setRowIdFilter(null);
                     if (this.destroyed || seq !== this.rowIdFilterSeq) return;
                     fr.clearUserSlotBitmasks();
@@ -1674,6 +1698,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 eo.setActiveRowIdFilterSeq(seq);
                 fr.enableUserSlotBitmasks();
             }
+            this.emitDensityIfChanged();
             this.renderLoop.markDirty();
             return;
         }
@@ -1707,6 +1732,7 @@ export class ViewerLayer implements DeepgraphPlot {
                 (idx) => fr.clearSingleUserSlotMask(idx)
             );
             this.syncActiveAreaHandover(true);
+            this.emitDensityIfChanged();
 
             const staleSlots = (['static', 'pinnedEgo', 'hoverEgo'] as const).filter((slot) => {
                 const layer = this.getEdgeSlotLayer(slot);
@@ -1743,6 +1769,7 @@ export class ViewerLayer implements DeepgraphPlot {
         }
         this.resetPinnedSelectionAndEgo(true);
         this.clearGeomFilter();
+        this.emitDensityIfChanged();
         this.renderLoop.markDirty();
     }
 
@@ -1934,12 +1961,7 @@ export class ViewerLayer implements DeepgraphPlot {
         const activeArea = this.computeRasterizer.getActiveAreaData();
         if (clearOnMismatch && !activeArea) return;
         const cfg = this.tileStore.currentConfig;
-        const xf = cfg.x.field;
-        const yf = cfg.y.field;
         const cf = cfg.color.field;
-        let sf = cfg.size.field ?? '';
-        const isOrthoSpatial =
-            (xf === 'x_u16' && yf === 'y_u16') || (xf === 'y_u16' && yf === 'x_u16');
         const isCat = Boolean(cf && this.tileStore.categoricalDictionaries[cf]?.length);
         const hasRowFilter =
             hasNonGeoFilterClauses(this.filterResources.currentFilter) ||
@@ -1948,38 +1970,25 @@ export class ViewerLayer implements DeepgraphPlot {
             this.rendererWrapper.camera.zoom /
             Math.max(1e-30, this.rendererWrapper.baseZoom);
         const zp = this.tileStore.evaluateLinearFluxZoomParams(relZoom);
-        const gainOnly = zp !== null && zp.pow10 === 0 && zp.sampleGain === 'local';
-        if (
-            gainOnly &&
-            (hasRowFilter || (sf && !session.getMode0SplitAreaMatch(sf, 0, cf)))
-        ) {
-            sf = '';
-        }
-        const ready =
-            isOrthoSpatial &&
-            !this.tileStore.isTransitioning &&
-            !this.tileStore.queuedAxes &&
-            !this.tileStore.hasPendingLanesState;
-        const isM0 =
-            ready &&
-            (!hasRowFilter || gainOnly) &&
-            zp !== null &&
-            (!isCat || (zp.pow10 === 0 && Boolean(zp.sampleGain))) &&
-            Boolean(session.getMode0SplitAreaMatch(sf, zp.pow10, cf));
-        const isM2 =
-            ready &&
-            !hasRowFilter &&
-            !isCat &&
-            !this.tileStore.isOpticalPipeline &&
-            this.tileStore.computeMode === 2 &&
-            Boolean(session.getMode2AreaMatch(cf));
-        const matched =
-            activeArea &&
-            (isM0
-                ? activeArea.areaKind === 'mode0_split' && activeArea.column === sf
-                : isM2 && (activeArea.areaKind ?? 'mode2') === 'mode2' && activeArea.column === cf)
-                ? activeArea
-                : null;
+        const areaPlan = evaluateAreaDensityPlan({
+            hasDataset: true,
+            xField: cfg.x.field,
+            yField: cfg.y.field,
+            colorField: cf,
+            colorScale: cfg.color.range,
+            sizeField: cfg.size.field ?? '',
+            isCategorical: isCat,
+            computeMode: this.tileStore.computeMode,
+            isOpticalPipeline: this.tileStore.isOpticalPipeline,
+            hasFluxModelConfig: Boolean(this.tileStore.opticalTone?.fluxModel),
+            fluxParams: zp,
+            isTransitioning: this.tileStore.isTransitioning,
+            hasQueuedAxes: Boolean(this.tileStore.queuedAxes),
+            hasPendingLanesState: this.tileStore.hasPendingLanesState,
+            hasRowFilter,
+            catalog: buildSessionAreaCatalogProbe(session),
+        });
+        const matched = matchActiveAreaData(areaPlan, activeArea, true);
         if (clearOnMismatch && !matched) {
             session.clearMode2AreaActiveResult();
             this.computeRasterizer.clearAreaGridData();
@@ -1988,8 +1997,79 @@ export class ViewerLayer implements DeepgraphPlot {
             if (activeArea && !matched) {
                 this.computeRasterizer.clearAreaGridData();
             }
-            this.tileStore.applyAreaHandoverVisibility(matched, isM0 || isM2);
+            this.tileStore.applyAreaHandoverVisibility(matched, Boolean(areaPlan.areaKind));
         }
+    }
+
+    private emitDensityIfChanged(): void {
+        if (this.destroyed) return;
+        const next = this.getDensityInfo();
+        if (next.kind === this.lastDensityKind && next.reason === this.lastDensityReason) {
+            return;
+        }
+        this.lastDensityKind = next.kind;
+        this.lastDensityReason = next.reason;
+        this.emit('density', next);
+    }
+
+    public getDensityInfo(): DensityInfo {
+        const session = this.session;
+        if (!session) {
+            return buildDensityInfo(
+                evaluateAreaDensityPlan({
+                    hasDataset: false,
+                    xField: '',
+                    yField: '',
+                    colorField: '',
+                    sizeField: '',
+                    isCategorical: false,
+                    computeMode: 1,
+                    isOpticalPipeline: false,
+                    fluxParams: null,
+                    isTransitioning: false,
+                    hasQueuedAxes: false,
+                    hasPendingLanesState: false,
+                    hasRowFilter: false,
+                }),
+                0,
+                null
+            );
+        }
+        const eff = this.tileStore.getEffectiveDensityTargetState();
+        const cf = eff.config.color.field;
+        const isCat = Boolean(
+            cf &&
+                (this.tileStore.categoricalDictionaries[cf]?.length ||
+                    session.summary.categories[cf]?.length)
+        );
+        const hasRowFilter =
+            hasNonGeoFilterClauses(this.filterResources.currentFilter) ||
+            this.filterResources.hasSlotBitmask;
+        const plan = evaluateAreaDensityPlan({
+            hasDataset: true,
+            xField: eff.config.x.field,
+            yField: eff.config.y.field,
+            drawnXField: eff.drawnConfig.x.field,
+            drawnYField: eff.drawnConfig.y.field,
+            colorField: cf,
+            colorScale: eff.config.color.range,
+            sizeField: eff.config.size.field ?? '',
+            isCategorical: isCat,
+            computeMode: eff.computeMode,
+            isOpticalPipeline: eff.isOpticalPipeline,
+            hasFluxModelConfig: eff.hasFluxModelConfig,
+            fluxParams: eff.fluxParams,
+            isTransitioning: this.tileStore.isTransitioning,
+            hasQueuedAxes: Boolean(this.tileStore.queuedAxes),
+            hasPendingLanesState: false,
+            hasRowFilter,
+            catalog: buildSessionAreaCatalogProbe(session),
+        });
+        return buildDensityInfo(
+            plan,
+            this.tileStore.getActivePointsCount(),
+            session.summary.totalRows ?? null
+        );
     }
 
     private commitViewStateChange(
@@ -2022,6 +2102,7 @@ export class ViewerLayer implements DeepgraphPlot {
             this.session.cacheChanged = true;
         }
         this.syncFilterExtraColumns();
+        this.emitDensityIfChanged();
         this.renderLoop.markDirty();
     }
 

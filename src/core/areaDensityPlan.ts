@@ -1,0 +1,364 @@
+import type { ResolvedMode2AreaData } from '../PMTilesClient.ts';
+import type {
+    ColorScaleName,
+    CustomColorStops,
+    DensityAccuracy,
+    DensityInfo,
+    DensityReason,
+} from '../lib/types.ts';
+
+/**
+ * Archive capability probe supplied by `DatasetSession` when evaluating `"area"` grid
+ * eligibility and `DensityInfo` on the main thread.
+ */
+export interface AreaSummaryCatalogProbe {
+    /** Whether the loaded archive contains any v0.2 `"area"` summary grid lanes at all. */
+    hasAnyAreaGrids: boolean;
+    /** Whether an unweighted `"area"` sum lane exists for `colorField` (`Mode 2` mean-field). */
+    hasMode2AreaMatch(colorField: string): boolean;
+    /**
+     * Whether a `"area"` grid (and any required flux / smooth colour sum lane) exists
+     * for `(sizeField, reqPow10, colorField)` under `sampleGain`.
+     */
+    hasMode0SplitAreaMatch(
+        sizeField: string,
+        reqPow10: number,
+        colorField: string,
+        sampleGain: false | 'tile' | 'local'
+    ): boolean;
+}
+
+export interface LinearFluxPlanSummary {
+    pow10: number;
+    sampleGain: false | 'tile' | 'local';
+}
+
+export interface AreaDensityPlanInput {
+    hasDataset: boolean;
+    xField: string;
+    yField: string;
+    /** Optional currently drawn axes when `xField`/`yField` reflect a pending target config. */
+    drawnXField?: string;
+    drawnYField?: string;
+    colorField: string;
+    colorScale?: ColorScaleName | CustomColorStops;
+    sizeField: string;
+    isCategorical: boolean;
+    computeMode: number;
+    isOpticalPipeline: boolean;
+    /** Whether `opticalTone?.fluxModel` is configured (even if rejected due to negative `size` min). */
+    hasFluxModelConfig?: boolean;
+    fluxParams: LinearFluxPlanSummary | null;
+    isTransitioning: boolean;
+    hasQueuedAxes: boolean;
+    hasPendingLanesState: boolean;
+    hasRowFilter: boolean;
+    /** Optional archive catalog probe (`DatasetSession`); omitted in GPU-only `ComputeRasterizer.render`. */
+    catalog?: AreaSummaryCatalogProbe | null;
+}
+
+export interface AreaDensityPlan {
+    isOrthoSpatial: boolean;
+    baseSpatialReady: boolean;
+    gainOnly: boolean;
+    hasRowFilter: boolean;
+    rawSizeField: string;
+    effectiveSizeField: string;
+    eligibleMode0Split: boolean;
+    eligibleMode2: boolean;
+    areaKind: 'mode0_split' | 'mode2' | null;
+    expectedAreaColumn: string;
+    densityKind: DensityAccuracy;
+    densityReason: DensityReason;
+}
+
+const DENSITY_MESSAGES: Record<DensityReason, string> = {
+    area_counts_and_sums: 'Exact density from archive area counts and sums.',
+    row_filter: 'Estimated density using total area row counts under an active row filter.',
+    missing_column_sums:
+        'Estimated density using area row counts because the size column has no stored sums.',
+    no_dataset: 'No dataset is loaded.',
+    no_area_summaries: 'Loaded rows only: archive has no area summary grids.',
+    non_spatial_axes:
+        'Loaded rows only: active axes are not fixed archive spatial coordinates.',
+    points_mode: 'Loaded rows only: discrete points mode does not use area summaries.',
+    row_filter_uncorrected:
+        'Loaded rows only: area summaries are disabled under a row filter in this mode.',
+    missing_summary_lane:
+        'Loaded rows only: archive has no matching area summary lane for the active column.',
+};
+
+export function isOrthoSpatialFieldPair(xField: string, yField: string): boolean {
+    return (
+        (xField === 'x_u16' && yField === 'y_u16') ||
+        (xField === 'y_u16' && yField === 'x_u16')
+    );
+}
+
+export function isConstantColorScale(
+    colorScale: ColorScaleName | CustomColorStops | string | ReadonlyArray<number> | undefined
+): boolean {
+    if (!Array.isArray(colorScale) || colorScale.length < 2) return false;
+    const nStops = Math.min(colorScale.length, 16);
+    const first = (colorScale[0] >>> 0) & 0xffffff;
+    for (let i = 1; i < nStops; i++) {
+        if (((colorScale[i] >>> 0) & 0xffffff) !== first) return false;
+    }
+    return true;
+}
+
+export function formatDensityMessage(reason: DensityReason): string {
+    return DENSITY_MESSAGES[reason];
+}
+
+/**
+ * Single source of truth for `"area"` summary eligibility, count-1 `sampleGain: 'local'` fallback,
+ * `activeAreaData` matching, and public `DensityInfo` classification across `RenderLoop`,
+ * `ViewerLayer`, and `ComputeRasterizer`.
+ */
+export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensityPlan {
+    const rawSizeField = input.sizeField ?? '';
+    if (!input.hasDataset) {
+        return {
+            isOrthoSpatial: false,
+            baseSpatialReady: false,
+            gainOnly: false,
+            hasRowFilter: input.hasRowFilter,
+            rawSizeField,
+            effectiveSizeField: rawSizeField,
+            eligibleMode0Split: false,
+            eligibleMode2: false,
+            areaKind: null,
+            expectedAreaColumn: '',
+            densityKind: 'loaded_only',
+            densityReason: 'no_dataset',
+        };
+    }
+
+    const isTargetOrtho = isOrthoSpatialFieldPair(input.xField, input.yField);
+    const isDrawnOrtho =
+        input.drawnXField !== undefined && input.drawnYField !== undefined
+            ? isOrthoSpatialFieldPair(input.drawnXField, input.drawnYField)
+            : isTargetOrtho;
+    const isOrthoSpatial = isTargetOrtho && isDrawnOrtho;
+    const axesSettledSpatial =
+        isOrthoSpatial && !input.isTransitioning && !input.hasQueuedAxes;
+    const baseSpatialReady = axesSettledSpatial && !input.hasPendingLanesState;
+
+    const fp = input.fluxParams;
+    const gainOnly = fp !== null && fp.pow10 === 0 && Boolean(fp.sampleGain);
+    const cat = input.catalog ?? null;
+    const constantColor = !input.isCategorical && isConstantColorScale(input.colorScale);
+    const mode0ColorField = constantColor ? '' : input.colorField;
+
+    const hasDirectSizeMatch = !cat
+        ? true
+        : fp !== null
+          ? cat.hasMode0SplitAreaMatch(rawSizeField, fp.pow10, mode0ColorField, fp.sampleGain)
+          : false;
+    const fallbackToCount1 =
+        gainOnly && (input.hasRowFilter || (Boolean(rawSizeField) && !hasDirectSizeMatch));
+    const effectiveSizeField = fallbackToCount1 ? '' : rawSizeField;
+
+    const hasMode2Match = !cat || cat.hasMode2AreaMatch(input.colorField);
+    const eligibleMode2 =
+        baseSpatialReady &&
+        !input.hasRowFilter &&
+        input.computeMode === 2 &&
+        !input.isOpticalPipeline &&
+        !input.isCategorical &&
+        hasMode2Match;
+
+    const canColorUseMode0Area =
+        fp !== null &&
+        (!input.isCategorical || (fp.pow10 === 0 && Boolean(fp.sampleGain)));
+    const hasEffectiveMode0Match =
+        !cat ||
+        (fp !== null &&
+            cat.hasMode0SplitAreaMatch(
+                effectiveSizeField,
+                fp.pow10,
+                mode0ColorField,
+                fp.sampleGain
+            ));
+    const eligibleMode0Split =
+        baseSpatialReady &&
+        (!input.hasRowFilter || gainOnly) &&
+        fp !== null &&
+        canColorUseMode0Area &&
+        hasEffectiveMode0Match;
+
+    const areaKind: 'mode0_split' | 'mode2' | null = eligibleMode0Split
+        ? 'mode0_split'
+        : eligibleMode2
+          ? 'mode2'
+          : null;
+    const expectedAreaColumn =
+        areaKind === 'mode0_split'
+            ? effectiveSizeField
+            : areaKind === 'mode2'
+              ? input.colorField
+              : '';
+
+    let densityKind: DensityAccuracy;
+    let densityReason: DensityReason;
+
+    if (cat && !cat.hasAnyAreaGrids) {
+        densityKind = 'loaded_only';
+        densityReason = 'no_area_summaries';
+    } else if (!axesSettledSpatial) {
+        densityKind = 'loaded_only';
+        densityReason = 'non_spatial_axes';
+    } else if (
+        input.computeMode === 1 ||
+        (input.computeMode === 0 && fp === null && !input.hasFluxModelConfig)
+    ) {
+        densityKind = 'loaded_only';
+        densityReason = 'points_mode';
+    } else if (input.computeMode === 0 && fp === null) {
+        densityKind = 'loaded_only';
+        densityReason = 'missing_summary_lane';
+    } else if (fp !== null) {
+        if (gainOnly) {
+            if (!canColorUseMode0Area || !hasEffectiveMode0Match) {
+                densityKind = 'loaded_only';
+                densityReason = 'missing_summary_lane';
+            } else if (input.hasRowFilter) {
+                densityKind = 'estimate';
+                densityReason = 'row_filter';
+            } else if (Boolean(rawSizeField) && !hasDirectSizeMatch) {
+                densityKind = 'estimate';
+                densityReason = 'missing_column_sums';
+            } else {
+                densityKind = 'exact';
+                densityReason = 'area_counts_and_sums';
+            }
+        } else if (input.hasRowFilter) {
+            densityKind = 'loaded_only';
+            densityReason = 'row_filter_uncorrected';
+        } else if (!canColorUseMode0Area || !hasEffectiveMode0Match) {
+            densityKind = 'loaded_only';
+            densityReason = 'missing_summary_lane';
+        } else {
+            densityKind = 'exact';
+            densityReason = 'area_counts_and_sums';
+        }
+    } else if (input.computeMode === 2 && !input.isOpticalPipeline) {
+        if (input.hasRowFilter) {
+            densityKind = 'loaded_only';
+            densityReason = 'row_filter_uncorrected';
+        } else if (input.isCategorical || !hasMode2Match) {
+            densityKind = 'loaded_only';
+            densityReason = 'missing_summary_lane';
+        } else {
+            densityKind = 'exact';
+            densityReason = 'area_counts_and_sums';
+        }
+    } else {
+        densityKind = 'loaded_only';
+        densityReason = 'points_mode';
+    }
+
+    return {
+        isOrthoSpatial,
+        baseSpatialReady,
+        gainOnly,
+        hasRowFilter: input.hasRowFilter,
+        rawSizeField,
+        effectiveSizeField,
+        eligibleMode0Split,
+        eligibleMode2,
+        areaKind,
+        expectedAreaColumn,
+        densityKind,
+        densityReason,
+    };
+}
+
+export function matchActiveAreaData(
+    plan: AreaDensityPlan,
+    activeArea: ResolvedMode2AreaData | null,
+    hasCatalogProbe = true
+): ResolvedMode2AreaData | null {
+    if (!activeArea || !plan.areaKind) return null;
+    const activeKind = activeArea.areaKind ?? 'mode2';
+    if (plan.areaKind === 'mode2') {
+        return activeKind === 'mode2' && activeArea.column === plan.expectedAreaColumn
+            ? activeArea
+            : null;
+    }
+    if (activeKind !== 'mode0_split') return null;
+    if (hasCatalogProbe) {
+        return activeArea.column === plan.expectedAreaColumn ? activeArea : null;
+    }
+    if (plan.gainOnly && plan.hasRowFilter) {
+        return activeArea.column === '' ? activeArea : null;
+    }
+    return activeArea.column === plan.rawSizeField ||
+        (plan.gainOnly && activeArea.column === '')
+        ? activeArea
+        : null;
+}
+
+export interface AreaSessionProbeSource {
+    hasAnyAreaGrids?: boolean;
+    v02Catalog?: unknown;
+    getMode2AreaMatch?(colorField: string): unknown;
+    getMode0SplitAreaMatch?(
+        sizeField: string,
+        reqPow10?: number,
+        colorField?: string
+    ): {
+        pow10: number;
+        colorSumLaneByColumn: Record<string, number>;
+    } | null;
+}
+
+export function buildSessionAreaCatalogProbe(
+    session: AreaSessionProbeSource | null | undefined
+): AreaSummaryCatalogProbe | null {
+    if (!session) return null;
+    const hasAnyAreaGrids =
+        typeof session.hasAnyAreaGrids === 'boolean'
+            ? session.hasAnyAreaGrids
+            : session.v02Catalog !== null;
+    return {
+        hasAnyAreaGrids,
+        hasMode2AreaMatch(colorField: string): boolean {
+            return Boolean(session.getMode2AreaMatch?.(colorField));
+        },
+        hasMode0SplitAreaMatch(
+            sizeField: string,
+            reqPow10: number,
+            colorField: string,
+            sampleGain: false | 'tile' | 'local'
+        ): boolean {
+            const m = session.getMode0SplitAreaMatch?.(sizeField, reqPow10, colorField) ?? null;
+            if (!m) return false;
+            if (!sampleGain && colorField) {
+                const cLane = Object.prototype.hasOwnProperty.call(
+                    m.colorSumLaneByColumn,
+                    colorField
+                )
+                    ? m.colorSumLaneByColumn[colorField]
+                    : -1;
+                if (cLane < 0) return false;
+            }
+            return true;
+        },
+    };
+}
+
+export function buildDensityInfo(
+    plan: AreaDensityPlan,
+    loadedRows: number,
+    totalRows: number | null
+): DensityInfo {
+    return {
+        kind: plan.densityKind,
+        reason: plan.densityReason,
+        message: formatDensityMessage(plan.densityReason),
+        loadedRows,
+        totalRows,
+    };
+}

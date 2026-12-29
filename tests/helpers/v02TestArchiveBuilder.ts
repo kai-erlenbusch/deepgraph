@@ -437,6 +437,7 @@ export interface ShopSalesArchiveWithTruth {
   revenueNonNullCount: number;
   revenueTotalSum: number;
   itemsTotalSum: number;
+  itemsClamped1To9Mean: number;
   items1To3Count: number;
   items1To3RevenueSum: number;
   deptCounts: number[];
@@ -474,8 +475,23 @@ export function buildShopSalesV02Archive(totalRows = 180_000): ShopSalesArchiveW
   let revenueNonNullCount = 0;
   let revenueTotalSum = 0;
   let itemsTotalSum = 0;
+  let itemsClamped1To9Sum = 0;
   let items1To3Count = 0;
   let items1To3RevenueSum = 0;
+
+  const metroCenters: readonly [number, number, number][] = [
+    [0.20, 0.50, 0.022],
+    [0.40, 0.48, 0.026],
+    [0.62, 0.51, 0.020],
+    [0.82, 0.49, 0.024],
+    [0.34, 0.72, 0.028],
+    [0.56, 0.73, 0.025],
+  ];
+  const sampleGauss = (sig: number): [number, number] => {
+    const rad = sig * Math.sqrt(-2.0 * Math.log(Math.max(1e-7, rng())));
+    const th = 2 * Math.PI * rng();
+    return [rad * Math.cos(th), rad * Math.sin(th)];
+  };
 
   // Flagship dense cluster centers in normalized [0, 1]^2 (ny is from top; dataY = 100 * (1 - ny)):
   // Blue (code 0): nx = 0.22, ny = 0.30 -> data (22, 70)
@@ -487,28 +503,34 @@ export function buildShopSalesV02Archive(totalRows = 180_000): ShopSalesArchiveW
     let dCode: number;
 
     if (i < 18_000) {
-      // Dense Blue flagship cluster (18k points in tight sigma ~ 0.012 radius!)
-      const r = 0.014 * Math.sqrt(rng());
-      const th = 2 * Math.PI * rng();
-      nx = 0.22 + r * Math.cos(th);
-      ny = 0.30 + r * Math.sin(th);
+      // Dense Blue flagship store + surrounding metro halo
+      const [dx, dy] = sampleGauss(0.013);
+      nx = 0.22 + dx;
+      ny = 0.30 + dy;
       dCode = 0;
     } else if (i < 36_000) {
-      // Dense Orange flagship cluster
-      const r = 0.014 * Math.sqrt(rng());
-      const th = 2 * Math.PI * rng();
-      nx = 0.50 + r * Math.cos(th);
-      ny = 0.30 + r * Math.sin(th);
+      // Dense Orange flagship store + surrounding metro halo
+      const [dx, dy] = sampleGauss(0.013);
+      nx = 0.50 + dx;
+      ny = 0.30 + dy;
       dCode = 1;
     } else if (i < 54_000) {
-      // Dense Green flagship cluster
-      const r = 0.014 * Math.sqrt(rng());
-      const th = 2 * Math.PI * rng();
-      nx = 0.78 + r * Math.cos(th);
-      ny = 0.30 + r * Math.sin(th);
+      // Dense Green flagship store + surrounding metro halo
+      const [dx, dy] = sampleGauss(0.013);
+      nx = 0.78 + dx;
+      ny = 0.30 + dy;
       dCode = 4;
+    } else if (i < 108_000) {
+      // Multi-town retail clusters with natural core-to-suburb density falloff
+      const uM = rng();
+      const mIdx = uM < 0.26 ? 0 : uM < 0.46 ? 1 : uM < 0.64 ? 2 : uM < 0.79 ? 3 : uM < 0.91 ? 4 : 5;
+      const [mx, my, mSig] = metroCenters[mIdx];
+      const [dx, dy] = sampleGauss(mSig);
+      nx = mx + dx;
+      ny = my + dy;
+      dCode = Math.floor(rng() * 5);
     } else {
-      // Regional retail distribution across [0.06, 0.94]^2 (with bottom strip ny in [0.55, 0.90] smoothly varying val_viridis left->right!)
+      // Regional retail distribution across [0.06, 0.94] x [0.52, 0.92]
       nx = 0.06 + 0.88 * rng();
       ny = 0.52 + 0.40 * rng();
       dCode = Math.floor(rng() * 5);
@@ -520,21 +542,35 @@ export function buildShopSalesV02Archive(totalRows = 180_000): ShopSalesArchiveW
     dept[i] = dCode;
     deptCounts[dCode]++;
 
-    // Smooth left-to-right gradient [0..100] (left side nx ~ 0.06 has val_viridis ~ 0 = dark Viridis purple!)
-    valViridis[i] = Math.fround(Math.max(0, Math.min(100, ((nx - 0.06) / 0.88) * 100)));
+    // Left & center (nx < 0.72): smooth left-to-right gradient [0..100] (nx ~ 0.06 has val_viridis ~ 0 = dark Viridis purple!);
+    // Right region (nx >= 0.74, ny >= 0.42, including dense metro_3 at data (82, 51)): 50/50 mix of 0.0 (dark purple)
+    // and 100.0 (bright yellow) averaging 50.0 (true Viridis teal t = 0.50!)
+    if (nx >= 0.74 && ny >= 0.42) {
+      valViridis[i] = (i & 1) === 0 ? 0.0 : 100.0;
+    } else {
+      valViridis[i] = Math.fround(Math.max(0, Math.min(100, ((nx - 0.06) / 0.88) * 100)));
+    }
 
-    // 65% small baskets (items 1..3), 30% medium baskets (items 4..12), 5% wholesale bulk orders (items 20..30)
+    // Skewed retail basket sizes mixing 1..3 small baskets (78%), 4 & 9 medium/large baskets (17%),
+    // and 20..30 wholesale bulk orders (5%) so `clamp(items, 1, 9)` averages ~2.91 across every store!
     const uBasket = rng();
     let it: number;
-    if (uBasket < 0.65) {
-      it = 1 + Math.floor(rng() * 3); // 1, 2, or 3
+    if (uBasket < 0.53) {
+      it = 1;
+    } else if (uBasket < 0.68) {
+      it = 2;
+    } else if (uBasket < 0.78) {
+      it = 3;
+    } else if (uBasket < 0.82) {
+      it = 4;
     } else if (uBasket < 0.95) {
-      it = 4 + Math.floor(rng() * 9); // 4..12
+      it = 9;
     } else {
       it = 20 + Math.floor(rng() * 11); // 20..30
     }
     items[i] = it;
     itemsTotalSum += it;
+    itemsClamped1To9Sum += Math.min(9, Math.max(1, it));
     if (it >= 1 && it <= 3) items1To3Count++;
 
     // ~8% NULL revenue; wholesale bulk orders (it >= 20) have huge $8k-$18k revenue outliers!
@@ -797,6 +833,7 @@ export function buildShopSalesV02Archive(totalRows = 180_000): ShopSalesArchiveW
     revenueNonNullCount,
     revenueTotalSum,
     itemsTotalSum,
+    itemsClamped1To9Mean: itemsClamped1To9Sum / Math.max(1, totalRows),
     items1To3Count,
     items1To3RevenueSum,
     deptCounts,
@@ -806,4 +843,63 @@ export function buildShopSalesV02Archive(totalRows = 180_000): ShopSalesArchiveW
       green: { x: 78.0, y: 70.0 },
     },
   };
+}
+
+/**
+ * Builds a minimal `.arrowtiles v0.2` (`lanes`) archive with `--area none` (zero `"area"` lanes/metadata)
+ * to verify `plot.getDensityInfo()` reports `{ kind: 'loaded_only', reason: 'no_area_summaries' }`.
+ */
+export function buildNoAreaV02Archive(totalRows = 512): Buffer {
+  const pIpc = encodeIpcPiece({
+    x_u16: columnFromArray(
+      Uint16Array.from({ length: totalRows }, (_, i) => (i * 127) & 0xffff),
+      uint16()
+    ),
+    y_u16: columnFromArray(
+      Uint16Array.from({ length: totalRows }, (_, i) => (i * 251) & 0xffff),
+      uint16()
+    ),
+  });
+  const rIpc = encodeIpcPiece({
+    row_id: columnFromArray(
+      BigUint64Array.from({ length: totalRows }, (_, i) => BigInt(i + 1)),
+      uint64()
+    ),
+  });
+  const vIpc = encodeIpcPiece({
+    score: columnFromArray(
+      Float32Array.from({ length: totalRows }, (_, i) => (i % 10) * 1.0),
+      float32()
+    ),
+  });
+  const tid0 = zxyToTileId(0, 0, 0);
+  const metadata = {
+    format: 'arrowtiles',
+    version: '0.2',
+    tiling: 'quadtree-2d',
+    required_features: ['lanes'],
+    total_rows: totalRows,
+    dropped_rows: 0,
+    dropped_columns: [],
+    tile_capacity: 1024,
+    max_tile_rows: 262144,
+    nominal_max_zoom: 0,
+    sampling: 'proportional',
+    priority: { kind: 'random', seed: 7 },
+    bounds: { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 100.0 },
+    view: { preserveAspect: true },
+    lanes: [
+      { name: 'place', kind: 'columns', schema: pIpc.schemaBase64 },
+      { name: 'row_id', kind: 'columns', schema: rIpc.schemaBase64 },
+      { name: 'score', kind: 'columns', schema: vIpc.schemaBase64 },
+    ],
+    stats: {
+      score: { type: 'numeric', min: 0.0, max: 9.0, null_count: 0 },
+    },
+  };
+  return packPmtilesV3(0, metadata, [
+    { lane: 0, tileId: tid0, data: pIpc.zstdBody },
+    { lane: 1, tileId: tid0, data: rIpc.zstdBody },
+    { lane: 2, tileId: tid0, data: vIpc.zstdBody },
+  ]);
 }

@@ -1,3 +1,8 @@
+import {
+    buildSessionAreaCatalogProbe,
+    evaluateAreaDensityPlan,
+    matchActiveAreaData,
+} from '../core/areaDensityPlan.ts';
 import type { ComputeRasterizer } from '../core/ComputeRasterizer.ts';
 import type { EdgeOverlay } from '../core/EdgeOverlay.ts';
 import { hasNonGeoFilterClauses, type AxisProjectionContext } from '../core/FilterGpuResources.ts';
@@ -45,6 +50,7 @@ export class RenderLoop {
     private viewState: ViewState;
     private getSession: () => DatasetSession | null;
     private onTelemetry: (snapshot: TelemetrySnapshot) => void;
+    private onDensitySync?: () => void;
     private onError: (err: Error) => void;
 
     private activeVisibleTiles: TileData[] = [];
@@ -98,6 +104,7 @@ export class RenderLoop {
         viewState: ViewState;
         getSession: () => DatasetSession | null;
         onTelemetry: (snapshot: TelemetrySnapshot) => void;
+        onDensitySync?: () => void;
         onError: (err: Error) => void;
     }) {
         this.rendererWrapper = params.rendererWrapper;
@@ -118,6 +125,7 @@ export class RenderLoop {
         this.viewState = params.viewState;
         this.getSession = params.getSession;
         this.onTelemetry = params.onTelemetry;
+        this.onDensitySync = params.onDensitySync;
         this.onError = params.onError;
     }
 
@@ -137,56 +145,42 @@ export class RenderLoop {
         const xf = cfg?.x?.field ?? '';
         const yf = cfg?.y?.field ?? '';
         const cf = cfg?.color?.field ?? '';
-        let sf = cfg?.size?.field ?? '';
-        const isOrthoSpatial =
-            (xf === 'x_u16' && yf === 'y_u16') || (xf === 'y_u16' && yf === 'x_u16');
+        const rawSf = cfg?.size?.field ?? '';
         const isCategorical = Boolean(cf && store.categoricalDictionaries?.[cf]?.length);
-
-        const baseSpatialEligible =
-            isOrthoSpatial &&
-            !store.isTransitioning &&
-            !store.queuedAxes &&
-            !store.hasPendingLanesState;
         const hasRowFilter =
             hasNonGeoFilterClauses(activeFilter) ||
             (this.getHasActiveSlotBitmask?.() ?? false);
-
         const relZoom = cam.zoom / Math.max(1e-30, this.rendererWrapper.baseZoom);
         const fluxParams = store.evaluateLinearFluxZoomParams
             ? store.evaluateLinearFluxZoomParams(relZoom)
             : null;
-        const gainOnly =
-            fluxParams !== null &&
-            fluxParams.pow10 === 0 &&
-            fluxParams.sampleGain === 'local';
-        if (
-            gainOnly &&
-            (hasRowFilter || (sf && !session.getMode0SplitAreaMatch?.(sf, 0, cf)))
-        ) {
-            sf = '';
-        }
+        const areaPlan = evaluateAreaDensityPlan({
+            hasDataset: true,
+            xField: xf,
+            yField: yf,
+            colorField: cf,
+            colorScale: cfg?.color?.range,
+            sizeField: rawSf,
+            isCategorical,
+            computeMode: store.computeMode,
+            isOpticalPipeline: store.isOpticalPipeline,
+            hasFluxModelConfig: Boolean(store.opticalTone?.fluxModel),
+            fluxParams,
+            isTransitioning: store.isTransitioning,
+            hasQueuedAxes: Boolean(store.queuedAxes),
+            hasPendingLanesState: store.hasPendingLanesState,
+            hasRowFilter,
+            catalog: buildSessionAreaCatalogProbe(session),
+        });
+        this.onDensitySync?.();
 
-        const eligibleMode2 =
-            baseSpatialEligible &&
-            !hasRowFilter &&
-            store.computeMode === 2 &&
-            !store.isOpticalPipeline &&
-            !isCategorical &&
-            Boolean(session.getMode2AreaMatch?.(cf));
-
-        const eligibleMode0Split =
-            baseSpatialEligible &&
-            (!hasRowFilter || gainOnly) &&
-            fluxParams !== null &&
-            (!isCategorical || (fluxParams.pow10 === 0 && Boolean(fluxParams.sampleGain))) &&
-            Boolean(session.getMode0SplitAreaMatch?.(sf, fluxParams.pow10, cf));
-
-        if (!eligibleMode2 && !eligibleMode0Split) {
+        if (!areaPlan.areaKind) {
             session.clearMode2AreaActiveResult?.();
             this.computeRasterizer.clearAreaGridData?.();
             store.applyAreaHandoverVisibility?.(null, false);
             return false;
         }
+        const sf = areaPlan.effectiveSizeField;
 
         const camLeft = cam.position.x + cam.left / cam.zoom;
         const camRight = cam.position.x + cam.right / cam.zoom;
@@ -214,8 +208,7 @@ export class RenderLoop {
         const readyInViewKeys = store.getReadyInViewTileKeys();
         const targetAreaZ = Math.max(currentZ + 1, Math.max(0, Math.floor(currentZoom)) + 1);
         const cOrigin = store.colOrigins?.[cf] ?? 0;
-        const expKind = eligibleMode0Split && fluxParams ? 'mode0_split' : 'mode2';
-        const expCol = expKind === 'mode0_split' ? sf : cf;
+        const expKind = areaPlan.areaKind;
 
         const sharedSpec = {
             colorField: cf,
@@ -231,6 +224,7 @@ export class RenderLoop {
                       areaKind: 'mode0_split',
                       sizeField: sf,
                       reqPow10: fluxParams.pow10,
+                      isCategoricalColor: isCategorical,
                       colorMin: cfg.color.domain[0] + cOrigin,
                       colorMax: cfg.color.domain[1] + cOrigin,
                       invertColorScale: Boolean(store.invertColorScale),
@@ -245,12 +239,7 @@ export class RenderLoop {
                   }
         );
         const activeArea = this.computeRasterizer.getActiveAreaData?.() ?? null;
-        const matchedArea =
-            activeArea &&
-            (activeArea.areaKind ?? 'mode2') === expKind &&
-            activeArea.column === expCol
-                ? activeArea
-                : null;
+        const matchedArea = matchActiveAreaData(areaPlan, activeArea, true);
         if (activeArea && !matchedArea) {
             this.computeRasterizer.clearAreaGridData?.();
         }

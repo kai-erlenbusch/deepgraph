@@ -181,13 +181,29 @@ export function compactWgslTemplates(): Plugin {
         ...globalIdentMap.values(),
     ]);
     const coreDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/core');
-    for (const fn of fs.readdirSync(coreDir)) {
+    const coreWgslChunks: string[] = [];
+    for (const fn of fs.readdirSync(coreDir).sort()) {
         if (!fn.endsWith('.ts')) continue;
         const txt = fs.readFileSync(path.join(coreDir, fn), 'utf8');
         for (const bm of txt.matchAll(/\/\*\s*wgsl\s*\*\/\s*`((?:\\`|[^`])*)`/g)) {
             const clean = bm[1].replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+            coreWgslChunks.push(clean);
             for (const tm of clean.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
                 allWgslTokens.add(tm[0]);
+            }
+        }
+    }
+    for (const clean of coreWgslChunks) {
+        for (const sm of clean.matchAll(/\bstruct\s+[A-Za-z_][A-Za-z0-9_]*\s*\{([^}]*)\}/g)) {
+            for (const fm of sm[1].matchAll(/(?:@[A-Za-z_]+\([^)]*\)\s*)*\b([A-Za-z_][A-Za-z0-9_]*)\s*:/g)) {
+                const fName = fm[1];
+                if (fName.length >= 3 && !WGSL_PROTECTED_NAMES.has(fName) && !globalFieldMap.has(fName)) {
+                    let candF = '';
+                    do {
+                        candF = 'f' + (nextFieldIdx++).toString(36);
+                    } while (allWgslTokens.has(candF) || WGSL_PROTECTED_NAMES.has(candF));
+                    globalFieldMap.set(fName, candF);
+                }
             }
         }
     }

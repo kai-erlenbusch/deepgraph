@@ -415,6 +415,10 @@ export class DatasetSession {
         return this.tileClient.isAreaBoundsPending;
     }
 
+    public get hasAnyAreaGrids(): boolean {
+        return this.tileClient.hasAnyAreaGrids;
+    }
+
     public getMode2AreaMatch(colorField: string): Mode2AreaGridMatch | null {
         return this.tileClient.getMode2AreaMatch(colorField);
     }

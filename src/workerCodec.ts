@@ -3956,6 +3956,8 @@ export interface DecodedSplitAreaGrid {
     flux: Float64Array;
     colorFlux: Float64Array;
     colorWeight: Float64Array;
+    /** Exact integer count of non-missing colour rows per bin (`SPEC.md §7.5.5`, prevents `Float32` leftover division when `remCN <= 0`). */
+    colorN?: Uint32Array;
     byteLength: number;
 }
 
@@ -4078,6 +4080,7 @@ export function parseMode0SplitAreaTables(
 
     let colorSums: Float64Array | null = null;
     let colorWeights: Float64Array | null = null;
+    let colorNs: Uint32Array | null = null;
     if (colorTbl) {
         const cSumChild = colorTbl.getChild('sum');
         if (!cSumChild) {
@@ -4087,6 +4090,8 @@ export function parseMode0SplitAreaTables(
         const cWeightChild = colorTbl.getChild('weight');
         // SPEC.md §7.5.5: When color column has 0 nulls in the piece, `weight` is omitted and equals `flux.sum`!
         colorWeights = cWeightChild ? readTableF64Column(cWeightChild, nRows) : fluxSums;
+        const cNChild = colorTbl.getChild('n');
+        colorNs = cNChild ? readTableU32Column(cNChild, nRows) : counts;
     }
 
     // Pass 1: count valid non-null `range` rows per cell
@@ -4112,6 +4117,7 @@ export function parseMode0SplitAreaTables(
     const tmpF = new Float64Array(totalValid);
     const tmpCF = new Float64Array(totalValid);
     const tmpCW = new Float64Array(totalValid);
+    const tmpCN = new Uint32Array(colorNs ? totalValid : 0);
 
     for (let i = 0; i < nRows; i++) {
         if (rangeValid && rangeValid[i] === 0) continue;
@@ -4122,9 +4128,10 @@ export function parseMode0SplitAreaTables(
         tmpR[dst] = rawRanges[i];
         tmpN[dst] = cnt;
         tmpF[dst] = fluxSums[i];
-        if (colorSums && colorWeights) {
+        if (colorSums && colorWeights && colorNs) {
             tmpCF[dst] = colorSums[i];
             tmpCW[dst] = colorWeights[i];
+            tmpCN[dst] = colorNs[i];
         }
     }
 
@@ -4143,6 +4150,7 @@ export function parseMode0SplitAreaTables(
             const kf = tmpF[a];
             const kcf = tmpCF[a];
             const kcw = tmpCW[a];
+            const kcn = colorNs ? tmpCN[a] : 0;
             let b = a - 1;
             while (b >= s0 && tmpR[b] > kr) {
                 tmpR[b + 1] = tmpR[b];
@@ -4150,6 +4158,7 @@ export function parseMode0SplitAreaTables(
                 tmpF[b + 1] = tmpF[b];
                 tmpCF[b + 1] = tmpCF[b];
                 tmpCW[b + 1] = tmpCW[b];
+                if (colorNs) tmpCN[b + 1] = tmpCN[b];
                 b--;
             }
             tmpR[b + 1] = kr;
@@ -4157,6 +4166,7 @@ export function parseMode0SplitAreaTables(
             tmpF[b + 1] = kf;
             tmpCF[b + 1] = kcf;
             tmpCW[b + 1] = kcw;
+            if (colorNs) tmpCN[b + 1] = kcn;
         }
 
         for (let a = s0; a < s1; a++) {
@@ -4165,12 +4175,14 @@ export function parseMode0SplitAreaTables(
                 tmpF[outWrite - 1] += tmpF[a];
                 tmpCF[outWrite - 1] += tmpCF[a];
                 tmpCW[outWrite - 1] += tmpCW[a];
+                if (colorNs) tmpCN[outWrite - 1] += tmpCN[a];
             } else {
                 tmpR[outWrite] = tmpR[a];
                 tmpN[outWrite] = tmpN[a];
                 tmpF[outWrite] = tmpF[a];
                 tmpCF[outWrite] = tmpCF[a];
                 tmpCW[outWrite] = tmpCW[a];
+                if (colorNs) tmpCN[outWrite] = tmpCN[a];
                 outWrite++;
             }
         }
@@ -4182,13 +4194,19 @@ export function parseMode0SplitAreaTables(
     const flux = outWrite === totalValid ? tmpF : tmpF.slice(0, outWrite);
     const colorFlux = outWrite === totalValid ? tmpCF : tmpCF.slice(0, outWrite);
     const colorWeight = outWrite === totalValid ? tmpCW : tmpCW.slice(0, outWrite);
+    const colorN = colorNs
+        ? outWrite === totalValid
+            ? tmpCN
+            : tmpCN.slice(0, outWrite)
+        : undefined;
     const byteLength =
         cellOffsets.byteLength +
         binRanges.byteLength +
         n.byteLength +
         flux.byteLength +
         colorFlux.byteLength +
-        colorWeight.byteLength;
+        colorWeight.byteLength +
+        (colorN?.byteLength ?? 0);
 
     return {
         cells,
@@ -4199,6 +4217,7 @@ export function parseMode0SplitAreaTables(
         flux,
         colorFlux,
         colorWeight,
+        ...(colorN ? { colorN } : {}),
         byteLength,
     };
 }
@@ -4448,15 +4467,17 @@ export function parseCount1AreaTables(
     const flux = new Float64Array(nnz);
     const colorFlux = new Float64Array(hasColor ? nnz : 0);
     const colorWeight = new Float64Array(hasColor ? nnz : 0);
+    const colorN = hasColor ? new Uint32Array(nnz) : undefined;
     let wIdx = 0;
     for (let c = 0; c < totalCells; c++) {
         const cnt = cellN[c];
         if (cnt === 0) continue;
         n[wIdx] = cnt;
         flux[wIdx] = cnt;
-        if (cellColorSum && cellColorWeight) {
+        if (cellColorSum && cellColorWeight && colorN) {
             colorFlux[wIdx] = cellColorSum[c];
             colorWeight[wIdx] = cellColorWeight[c];
+            colorN[wIdx] = Math.round(cellColorWeight[c]);
         }
         wIdx++;
     }
@@ -4470,11 +4491,13 @@ export function parseCount1AreaTables(
         flux,
         colorFlux,
         colorWeight,
+        ...(colorN ? { colorN } : {}),
         byteLength:
             cellOffsets.byteLength +
             nnz * 14 +
             colorFlux.byteLength +
-            colorWeight.byteLength,
+            colorWeight.byteLength +
+            (colorN?.byteLength ?? 0),
     };
 }
 
@@ -4492,6 +4515,8 @@ export interface Mode0SplitFluxEvalParams {
         qy1: number;
     }>;
     linearPalette?: boolean;
+    isCategoricalColor?: boolean;
+    hasColorField?: boolean;
     colorColumn: string;
     colorMin: number;
     colorMax: number;
@@ -4561,6 +4586,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
         subF: Float64Array;
         subCF: Float64Array;
         subCW: Float64Array;
+        subCN: Uint32Array;
     } | null)[] = new Array(M).fill(null);
 
     const byZoom = new Map<
@@ -4585,6 +4611,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
             subF: new Float64Array(nnz),
             subCF: grid.hasColorWeight ? new Float64Array(nnz) : new Float64Array(0),
             subCW: grid.hasColorWeight ? new Float64Array(nnz) : new Float64Array(0),
+            subCN: grid.hasColorWeight ? new Uint32Array(nnz) : new Uint32Array(0),
         };
         let bucket = byZoom.get(dt.z);
         if (!bucket) {
@@ -4615,7 +4642,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
     ) => {
         const st = subByTile[tIdx];
         if (!st) return;
-        const { grid, subN, subF, subCF, subCW } = st;
+        const { grid, subN, subF, subCF, subCW, subCN } = st;
         const k0 = grid.cellOffsets[cellIdx];
         const k1 = grid.cellOffsets[cellIdx + 1];
         for (let k = k0; k < k1; k++) {
@@ -4626,6 +4653,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                 if (grid.hasColorWeight && hasColor) {
                     subCF[k] += fVal * cVal;
                     subCW[k] += fVal;
+                    subCN[k] += 1;
                 }
                 return;
             }
@@ -4836,6 +4864,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
     }
 
     const useLinPal = Boolean(params.linearPalette);
+    const useNumericScalePos = useLinPal && !params.isCategoricalColor;
     const invKneeFlux = 1.0 / Math.max(1e-300, pow10 === 0 ? cap : 10.0 ** (pow10 * cap));
     const safeS0 = Math.max(0.2, baseSigma);
     const safeMaxSig = Math.max(safeS0, maxSigma ?? 4.0);
@@ -4850,15 +4879,15 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
     for (let t = 0; t < M; t++) {
         const st = subByTile[t];
         if (!st) continue;
-        const { grid, subN, subF, subCF, subCW } = st;
+        const { grid, subN, subF, subCF, subCW, subCN } = st;
         const baseCell = t * cellsSq;
         for (let c = 0; c < cellsSq; c++) {
             const k0 = grid.cellOffsets[c];
             const k1 = grid.cellOffsets[c + 1];
             if (k0 >= k1) continue;
-            let cellR = 0.0;
-            let cellG = 0.0;
-            let cellB = 0.0;
+            let cellC0 = 0.0;
+            let cellC1 = 0.0;
+            let cellC2 = 0.0;
             let cellFlux = 0.0;
             let cellCount = 0;
             for (let k = k0; k < k1; k++) {
@@ -4875,32 +4904,58 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                 }
                 const fDisp = brightCompression && fRatio > 1.0 ? fRatio ** ex : fRatio;
                 const binFlux = remN * fDisp * binAmp;
-                let cBar = neutralColor;
-                if (grid.hasColorWeight) {
-                    const remCW = grid.colorWeight[k] - subCW[k];
-                    if (remCW > 0.0) {
-                        cBar = (grid.colorFlux[k] - subCF[k]) / remCW;
-                    }
-                }
-                let tCol = Math.max(0.0, Math.min(1.0, (cBar - colorMin) / cSpan));
-                if (invertColorScale) tCol = 1.0 - tCol;
-                let [cr, cg, cb] = evaluateWorkerColorRampRgb(tCol, colorScale);
-                if (useLinPal) {
-                    cr = srgbChannelToLinear(cr);
-                    cg = srgbChannelToLinear(cg);
-                    cb = srgbChannelToLinear(cb);
-                }
-                cellR += binFlux * cr;
-                cellG += binFlux * cg;
-                cellB += binFlux * cb;
                 cellFlux += binFlux;
                 cellCount += remN;
+                const remCN = grid.hasColorWeight
+                    ? grid.colorN
+                        ? grid.colorN[k] - subCN[k]
+                        : remN
+                    : remN;
+                if (useNumericScalePos) {
+                    if (grid.hasColorWeight) {
+                        const remCW = grid.colorWeight[k] - subCW[k];
+                        if (remCN > 0 && remCW > 0.0) {
+                            const cBar = (grid.colorFlux[k] - subCF[k]) / remCW;
+                            let tCol = Math.max(0.0, Math.min(1.0, (cBar - colorMin) / cSpan));
+                            if (invertColorScale) tCol = 1.0 - tCol;
+                            const coloredBinFlux =
+                                binFlux * Math.min(1.0, Math.max(0.0, remCW / remF));
+                            cellC0 += coloredBinFlux * tCol;
+                            cellC1 += coloredBinFlux;
+                        }
+                    } else {
+                        const cBar = params.hasColorField === false ? 0.0 : neutralColor;
+                        let tCol = Math.max(0.0, Math.min(1.0, (cBar - colorMin) / cSpan));
+                        if (invertColorScale) tCol = 1.0 - tCol;
+                        cellC0 += binFlux * tCol;
+                        cellC1 += binFlux;
+                    }
+                } else {
+                    let cBar = neutralColor;
+                    if (grid.hasColorWeight) {
+                        const remCW = grid.colorWeight[k] - subCW[k];
+                        if (remCN > 0 && remCW > 0.0) {
+                            cBar = (grid.colorFlux[k] - subCF[k]) / remCW;
+                        }
+                    }
+                    let tCol = Math.max(0.0, Math.min(1.0, (cBar - colorMin) / cSpan));
+                    if (invertColorScale) tCol = 1.0 - tCol;
+                    let [cr, cg, cb] = evaluateWorkerColorRampRgb(tCol, colorScale);
+                    if (useLinPal) {
+                        cr = srgbChannelToLinear(cr);
+                        cg = srgbChannelToLinear(cg);
+                        cb = srgbChannelToLinear(cb);
+                    }
+                    cellC0 += binFlux * cr;
+                    cellC1 += binFlux * cg;
+                    cellC2 += binFlux * cb;
+                }
             }
             if (cellCount > 0) {
                 const o = (baseCell + c) * 4;
-                outCells[o] = cellR;
-                outCells[o + 1] = cellG;
-                outCells[o + 2] = cellB;
+                outCells[o] = cellC0;
+                outCells[o + 1] = cellC1;
+                outCells[o + 2] = cellC2;
                 outCells[o + 3] = useLinPal ? cellFlux : cellCount;
             }
         }
