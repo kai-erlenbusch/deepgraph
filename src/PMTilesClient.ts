@@ -54,6 +54,8 @@ export interface Mode0AreaSyncSpec {
     ex: number;
     baseSigma: number;
     deepSigmaAdd: number;
+    brightGrow?: number;
+    maxSigma?: number;
     targetAreaZ: number;
     normBounds: { minU: number; maxU: number; minV: number; maxV: number };
     renderedPointKeys: ReadonlyArray<string>;
@@ -3512,6 +3514,13 @@ export class PMTilesClient {
                 this.deadTiles.add(key);
                 this.deadTileTimestamps.set(key, performance.now());
                 console.warn(`[ArrowTiles] Tile ${key} failed ${attempts}x:`, e);
+                const recTimer = setTimeout(() => {
+                    this.retryTimers.delete(recTimer);
+                    if (!this.destroyed && this.deadTiles.has(key) && this.activeTiles.size === 0) {
+                        this.cacheChanged = true;
+                    }
+                }, DEAD_TILE_RECOVERY_COOLDOWN_MS + 25);
+                this.retryTimers.add(recTimer);
             } else {
                 const delayMs = Math.min(16_000, BASE_RETRY_DELAY_MS * Math.pow(2, attempts - 1));
                 const entry = {
@@ -3992,11 +4001,13 @@ function syncAreaGridsImpl(c: any, spec: Mode2AreaSyncSpec | Mode0AreaSyncSpec |
             ex: spec.ex,
             baseSigma: spec.baseSigma,
             deepSigmaAdd: spec.deepSigmaAdd,
+            brightGrow: spec.brightGrow ?? 0,
+            maxSigma: spec.maxSigma ?? 4,
         };
         const scaleSig = Array.isArray(spec.colorScale)
             ? spec.colorScale.join(',')
             : spec.colorScale;
-        evalSig = `${column}:${spec.colorField}:${spec.colorMin}:${spec.colorMax}:${spec.invertColorScale ? 1 : 0}:${scaleSig}:${spec.brightCompression ? 1 : 0}:${spec.cap.toFixed(4)}:${spec.g.toFixed(4)}:${spec.ex.toFixed(4)}:${spec.baseSigma}:${spec.deepSigmaAdd}`;
+        evalSig = `${column}:${spec.colorField}:${spec.colorMin}:${spec.colorMax}:${spec.invertColorScale ? 1 : 0}:${scaleSig}:${spec.brightCompression ? 1 : 0}:${spec.cap.toFixed(4)}:${spec.g.toFixed(4)}:${spec.ex.toFixed(4)}:${spec.baseSigma}:${spec.deepSigmaAdd}:${spec.brightGrow ?? 0}:${spec.maxSigma ?? 4}`;
     } else {
         const match = c.getMode2AreaMatch(spec.colorField);
         if (!match) {

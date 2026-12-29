@@ -87,6 +87,110 @@ export function computeRtcAxis(
     };
 }
 
+export function resolveEncodingFlags(tileStore: TileGpuStore, scaleId = 0) {
+    const computeMode = tileStore.computeMode;
+    const isOptical = computeMode === 0;
+    const cfg = tileStore.currentConfig;
+    const prevCfg = tileStore.previousConfig;
+    const xAxis = cfg.x;
+    const yAxis = cfg.y;
+    const colorField = cfg.color.field;
+    const sizeField = cfg.size.field;
+    const isXSpatial = xAxis.field === 'x_u16' || xAxis.field === 'y_u16';
+    const isYSpatial = yAxis.field === 'y_u16' || yAxis.field === 'x_u16';
+    const isXLiteral = !isXSpatial && xAxis.transform === 'literal';
+    const isYLiteral = !isYSpatial && yAxis.transform === 'literal';
+    const xIsY16 = xAxis.field === 'y_u16';
+    const yIsX16 = yAxis.field === 'x_u16';
+    const isTransitioning = tileStore.isTransitioning;
+    const prevIsXSpatial = prevCfg.x.field === 'x_u16' || prevCfg.x.field === 'y_u16';
+    const prevIsYSpatial = prevCfg.y.field === 'y_u16' || prevCfg.y.field === 'x_u16';
+    const prevIsXLiteral = !prevIsXSpatial && prevCfg.x.transform === 'literal';
+    const prevIsYLiteral = !prevIsYSpatial && prevCfg.y.transform === 'literal';
+    const prevXIsY16 = prevCfg.x.field === 'y_u16';
+    const prevYIsX16 = prevCfg.y.field === 'x_u16';
+    const dict = colorField ? tileStore.categoricalDictionaries[colorField] : undefined;
+    const dictLen = dict ? dict.length : 0;
+    const isCategorical = dictLen > 0;
+    const colorSrc = colorField === 'x_u16' ? 1 : colorField === 'y_u16' ? 2 : 0;
+    const sizeSrc = sizeField === 'x_u16' ? 1 : sizeField === 'y_u16' ? 2 : 0;
+    const isDiscShape = !isOptical && computeMode === 1 && tileStore.pointShape === 'disc';
+    const flags =
+        (isXSpatial ? 1 : 0) |
+        (isYSpatial ? 2 : 0) |
+        (isCategorical ? 4 : 0) |
+        (scaleId << 8) |
+        (xIsY16 ? 4096 : 0) |
+        (yIsX16 ? 8192 : 0) |
+        (colorSrc << 14) |
+        (sizeSrc << 16);
+    const baseExtraFlags =
+        ((tileStore.hasZoomReveal && !tileStore.isLinearFluxMode0 ? 4 : 0) |
+            (isDiscShape ? 8 : 0) |
+            (isTransitioning ? 65536 : 0) |
+            (prevIsXSpatial ? 131072 : 0) |
+            (prevIsYSpatial ? 262144 : 0) |
+            (prevXIsY16 ? 524288 : 0) |
+            (prevYIsX16 ? 1048576 : 0) |
+            (isXLiteral ? 1 << 21 : 0) |
+            (isYLiteral ? 1 << 22 : 0) |
+            (prevIsXLiteral ? 1 << 23 : 0) |
+            (prevIsYLiteral ? 1 << 24 : 0)) >>>
+        0;
+    return [
+        computeMode,
+        isOptical,
+        cfg,
+        prevCfg,
+        xAxis,
+        yAxis,
+        colorField,
+        sizeField,
+        isXSpatial,
+        isYSpatial,
+        isTransitioning,
+        prevIsXSpatial,
+        prevIsYSpatial,
+        dictLen,
+        isCategorical,
+        colorSrc,
+        sizeSrc,
+        isDiscShape,
+        flags,
+        baseExtraFlags,
+    ] as const;
+}
+
+export function packSlotDomainRangeUniforms(
+    uF32: Float32Array,
+    base: number,
+    cfg: InternalEncodingConfig,
+    prevCfg: InternalEncodingConfig
+): void {
+    uF32[base + 16] = cfg.x.domain[0];
+    uF32[base + 17] = cfg.x.domain[1];
+    uF32[base + 18] = cfg.x.range[0];
+    uF32[base + 19] = cfg.x.range[1];
+    uF32[base + 20] = cfg.y.domain[0];
+    uF32[base + 21] = cfg.y.domain[1];
+    uF32[base + 22] = cfg.y.range[0];
+    uF32[base + 23] = cfg.y.range[1];
+    uF32[base + 24] = cfg.color.domain[0];
+    uF32[base + 25] = cfg.color.domain[1];
+    uF32[base + 26] = cfg.size.domain[0];
+    uF32[base + 27] = cfg.size.domain[1];
+    uF32[base + 28] = cfg.size.range[0];
+    uF32[base + 29] = cfg.size.range[1];
+    uF32[base + 44] = prevCfg.x.domain[0];
+    uF32[base + 45] = prevCfg.x.domain[1];
+    uF32[base + 46] = prevCfg.x.range[0];
+    uF32[base + 47] = prevCfg.x.range[1];
+    uF32[base + 48] = prevCfg.y.domain[0];
+    uF32[base + 49] = prevCfg.y.domain[1];
+    uF32[base + 50] = prevCfg.y.range[0];
+    uF32[base + 51] = prevCfg.y.range[1];
+}
+
 function projectSampleNonSpatialRtc(
     val: number,
     domMin: number,

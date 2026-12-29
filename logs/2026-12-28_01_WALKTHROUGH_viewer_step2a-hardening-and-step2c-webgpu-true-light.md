@@ -26,7 +26,11 @@ Completed all items of the Step 2A forensic audit (`2026-12-28_01_AUDIT`) and la
    - Implemented `3 × atomic<u32>` (`12 B/px`) linear RGB accumulation in `ComputeRasterizer.ts` (`0` `zoomReveal` / Russian-roulette faint-star dropping, `fadeAlpha = 1.0` on `"area"` promotion), `<= 3`-storage-buffer `area_main` split-cell bilinear splatting with `@binding(4)` 2D `rect`/`lasso` masking & 5-case synchronous auto-disable, and a single-encoder 4-dispatch GPU screen-percentile auto-exposure pass (`ae_box4 -> ae_blur7 -> ae_hist -> ae_solve`, `[4%, 50%, 99.7%]` `(lo, k, w)` with `5%` stationary camera hysteresis, `0` borrowed ground-truth exposure, `0` `mapAsync` stall, `0` arrival flicker).
 4. **Step 2C.2 — Gaia App `Column C` Defaults, Transparent User Controls & Full Live WebGPU Verification (`fb08292`):**
    - Updated `apps/gaia/gaiaPreset.ts` (`GAIA_TRUE_LIGHT_OPTICAL_TONE`, `GAIA_V02_DEMO_PRESET`, `hasGaiaV02SplitFluxArea`) to activate the approved `Column C` defaults (`gamma = 2.1`, `saturation = 2.7`, `autoExposure = true`, `brightCompression = true`, `sizeZoomReveal = null`) automatically on `v0.2` Gaia archives with split-flux `"area"` grids while keeping `v0.1` Gaia archives on legacy `GAIA_OPTICAL_TONE`.
-   - Exposed `True-Light Flux`, `Contrast Gamma`, `Color Saturation`, and `Bright-Star Compression` alongside `Auto Exposure` & `Manual Exposure` in `apps/gaia/ControlsPanel.ts`, added synchronous stale-`"area"` eviction across mode/column switches in `ViewerLayer.ts` & `RenderLoop.ts`, and hardened cross-file WGSL identifier scoping in `scripts/viteWgslPlugin.ts`.
+   - Exposed `True-Light Flux`, `Contrast Gamma`, `Color Saturation`, and `Bright-Star Compression` alongside `Auto Exposure` & `Manual Exposure` in `apps/gaia/ControlsPanel.ts` (preserving custom `savedTrueLightTone` across `True-Light Flux` OFF → ON toggles), added synchronous stale-`"area"` eviction across mode/column switches in `ViewerLayer.ts` & `RenderLoop.ts`, and hardened cross-file WGSL identifier scoping in `scripts/viteWgslPlugin.ts`.
+5. **Adversarial Review Hardening (Two-Pass Spatial Dimming, Auto/Manual Exposure Parity & Split-Bin PSF Energy Conservation):**
+   - **3-Pass `"area"` Dimming & Full-Scene Exposure (`src/core/ComputeRasterizer.ts`):** Split `area_main` into `area_main` / `area_unselected` / `area_selected` entry points so dimmed 2D spatial `rect`/`lasso` selections (`unselectedOpacity > 0`, `useTwoPassDim`) keep `"area"` grids seamless across both dimmed background and bright foreground (and never drop `"area"` after `clearSelection()`), and accumulated full-scene `unselected + selected` linear flux before `encodeAutoExposurePass` under `useTwoPassDim` (eliminating `615,000×` dark-background auto-exposure blowout when brushing bright cores or full viewports).
+   - **Zoom-Normalized `Manual Exposure` & `pointOpacity` Split-Area Parity (`src/core/ComputeRasterizer.ts`, `src/core/PickingLayer.ts`, `src/core/TileGpuStore.ts`):** Kept `autoExpStateBuffer` tracking zoom-normalized `invKneeFlux` when `exposure !== 'auto'` (so `Manual Exposure` gain `0.05..16.0` never freezes at a stale zoom's `invKneeFlux`), scaled split `"area"` linear flux by manual `pointOpacity` (`opMul`, `0.20000000×` exact parity with loaded stars), and unified `resolveEncodingFlags` / `packSlotDomainRangeUniforms` across `ComputeRasterizer` and `PickingLayer` (fixing `PickingLayer` `zoomReveal` parity under `isLinearFluxMode0` while shrinking `dist/index.js` to `97.77 KiB` gz).
+   - **Deep-Zoom Split-Bin PSF Energy Conservation & `deadTiles` Idle Wakeup (`src/workerCodec.ts`, `src/pmtiles.worker.ts`, `src/PMTilesClient.ts`):** Added per-bin `brightGrow` & `maxSigma` PSF energy scaling in `computeMode0SplitAreaCells` (`Omega Centauri` `detailOffset = 0` P99 luma error cut from `5.75%` → `3.14%`) and scheduled a tracked `15 s` `deadTiles` wakeup timer when `activeTiles.size === 0` after an initial 4-attempt outage.
 
 ---
 
@@ -38,16 +42,16 @@ Every WebGPU panel below was rendered live by `deepgraph`'s real WebGPU engine o
 | :--- | :---: | ---: | :---: | :---: |
 | 1. Andromeda M31 (`zoom 48`) | `2` (`Z <= 7`) | `1,219,893 / 1,219,893` (`100.0%`) | `0.00% (0.00%)` → **`0.00% (0.00%)`** | `0.000 (0.000)` → **`0.000 (0.000)`** |
 | 2. Triangulum M33 (`zoom 150`) | `2` (`Z <= 7`) | `95,032 / 95,032` (`100.0%`) | `0.00% (0.00%)` → **`0.00% (0.00%)`** | `0.000 (0.000)` → **`0.000 (0.000)`** |
-| 3. Large Magellanic Cloud (`zoom 36`) | `2` (`Z <= 7`) | `5,857,911 / 17,509,290` (`33.5%`) | `7.76% (28.78%)` → **`0.13% (1.29%)`** | `0.014 (0.067)` → **`0.003 (0.009)`** |
-| 4. Small Magellanic Cloud (`zoom 80`) | `2` (`Z <= 8`) | `2,404,107 / 2,998,121` (`80.2%`) | `2.09% (13.19%)` → **`0.02% (0.70%)`** | `0.003 (0.018)` → **`0.000 (0.006)`** |
+| 3. Large Magellanic Cloud (`zoom 36`) | `2` (`Z <= 7`) | `5,857,911 / 17,509,290` (`33.5%`) | `7.76% (28.78%)` → **`0.12% (1.29%)`** | `0.014 (0.067)` → **`0.003 (0.009)`** |
+| 4. Small Magellanic Cloud (`zoom 80`) | `2` (`Z <= 8`) | `2,404,107 / 2,998,121` (`80.2%`) | `2.74% (12.02%)` → **`0.00% (0.89%)`** | `0.003 (0.018)` → **`0.000 (0.006)`** |
 | 5. Omega Centauri (`zoom 114`) | `2` (`Z <= 8`) | `1,052,288 / 1,052,288` (`100.0%`) | `0.00% (0.00%)` → **`0.00% (0.00%)`** | `0.000 (0.000)` → **`0.000 (0.000)`** |
-| 6. 47 Tucanae (`zoom 80`) | `2` (`Z <= 8`) | `2,203,598 / 2,779,715` (`79.3%`) | `1.53% (9.45%)` → **`0.02% (0.57%)`** | `0.002 (0.018)` → **`0.000 (0.006)`** |
+| 6. 47 Tucanae (`zoom 80`) | `2` (`Z <= 8`) | `2,203,598 / 2,779,715` (`79.3%`) | `1.53% (9.45%)` → **`0.08% (0.43%)`** | `0.002 (0.018)` → **`0.000 (0.006)`** |
 | 7. Baade's Window (`zoom 36`) | `2` (`Z <= 7`) | `7,613,913 / 64,347,649` (`11.8%`) | `4.19% (25.84%)` → **`0.31% (1.30%)`** | `0.022 (0.076)` → **`0.003 (0.013)`** |
 | 8. Carina Nebula (`zoom 36`) | `2` (`Z <= 7`) | `9,234,970 / 36,880,575` (`25.0%`) | `6.33% (22.73%)` → **`0.22% (1.04%)`** | `0.025 (0.055)` → **`0.003 (0.011)`** |
-| Sparse: Andromeda M31 (`zoom 48`, `2 fewer levels`) | `0` (`Z <= 5`) | `286,804 / 1,219,893` (`23.5%`) | `2.97% (13.72%)` → **`2.16% (7.50%)`** | `0.024 (0.037)` → **`0.004 (0.014)`** |
+| Sparse: Andromeda M31 (`zoom 48`, `2 fewer levels`) | `0` (`Z <= 5`) | `286,804 / 1,219,893` (`23.5%`) | `2.97% (13.72%)` → **`2.15% (7.47%)`** | `0.024 (0.037)` → **`0.004 (0.015)`** |
 | Sparse: Triangulum M33 (`zoom 150`) | `0` (`Z <= 7`) | `95,032 / 95,032` (`100.0%`) | `0.00% (0.00%)` → **`0.00% (0.00%)`** | `0.000 (0.000)` → **`0.000 (0.000)`** |
-| Sparse: Triangulum M33 (`zoom 150`, `2 fewer than Z=7`) | `-2` (`Z <= 5`) | `47,190 / 95,032` (`49.7%`) | `0.86% (29.20%)` → **`0.69% (11.39%)`** | `0.010 (0.050)` → **`0.008 (0.042)`** |
-| Sparse: Omega Centauri (`zoom 114`, `2 fewer levels`) | `0` (`Z <= 6`) | `217,261 / 1,052,288` (`20.6%`) | `8.08% (26.94%)` → **`0.57% (5.75%)`** | `0.028 (0.044)` → **`0.003 (0.013)`** |
+| Sparse: Triangulum M33 (`zoom 150`, `2 fewer than Z=7`) | `-2` (`Z <= 5`) | `47,190 / 95,032` (`49.7%`) | `0.86% (29.20%)` → **`0.69% (14.42%)`** | `0.010 (0.050)` → **`0.007 (0.043)`** |
+| Sparse: Omega Centauri (`zoom 114`, `2 fewer levels`) | `0` (`Z <= 6`) | `217,261 / 1,052,288` (`20.6%`) | `8.08% (26.94%)` → **`1.01% (3.14%)`** | `0.028 (0.044)` → **`0.004 (0.014)`** |
 | Full Sky `v0.2` (`p_gaia_sample`, `zoom 1.61`) | `0` (`Z <= 0`) | `19,477 / 149,942` (`13.0%`) | `6.80% (25.65%)` → **`3.21% (21.06%)`** | `0.016 (0.067)` → **`0.020 (0.054)`** |
 
 - **20 Mbit/s LMC Jump Arrival Stability (`tests/arrowtiles-v02.spec.ts` Test 7):** `0` double-counted frames across `229–274` checked animation frames, `firstL = 0.2141 → finalL = 0.2112` (`maxRelSwing = 0.0000–0.0022 < 0.08`).
@@ -57,13 +61,13 @@ Every WebGPU panel below was rendered live by `deepgraph`'s real WebGPU engine o
 ## 3. Bundle Size & Full Verification Matrix Record
 
 - **Bundle Sizes (`npm run build:lib` & `npm run build:widget`):**
-  - `dist/index.js`: **`336.0 KiB` raw (`344,075 B <= 417,792 B` [`408 KiB`]) / `97.90 KiB` gzipped (`100,250 B <= 100,352 B` [`98 KiB`])**, externals `["pmtiles", "p-queue", "fflate"]`, `0 B` main-thread Arrow parser weight.
-  - `dist/standalone.js`: **`881.4 KiB` raw (`277.82 kB` gz)** self-contained ESM + Blob worker.
+  - `dist/index.js`: **`335.1 KiB` raw (`343,165 B <= 417,792 B` [`408 KiB`]) / `97.77 KiB` gzipped (`100,115 B <= 100,352 B` [`98 KiB`])**, externals `["pmtiles", "p-queue", "fflate"]`, `0 B` main-thread Arrow parser weight.
+  - `dist/standalone.js`: **`880.6 KiB` raw (`277.84 kB` gz)** self-contained ESM + Blob worker.
   - `dist/mosaic.js`: **`16.30 kB` raw (`4.87 kB` gz)**.
-  - `python/pydeepgraph/_static/widget.js`: **`905.9 KiB` raw (`284.96 kB` gz)**, `0` external imports, packaged into `pydeepgraph-0.2.0-py3-none-any.whl` and `pydeepgraph-0.2.0.tar.gz`.
+  - `python/pydeepgraph/_static/widget.js`: **`905.2 KiB` raw (`284.97 kB` gz)**, `0` external imports, packaged into `pydeepgraph-0.2.0-py3-none-any.whl` and `pydeepgraph-0.2.0.tar.gz`.
 - **Verification Matrix (100% PASS):**
   - `npm run typecheck`: **PASS** (`0` errors across library, demo, and unit configs)
-  - `npm run build:lib`: **PASS** (`336.0 KiB` raw / `97.90 KiB` gz)
+  - `npm run build:lib`: **PASS** (`335.1 KiB` raw / `97.77 KiB` gz)
   - `npm run build:widget` + `uv build python --out-dir python/dist`: **PASS**
   - `npm run verify:types`: **PASS** (`bundler` + `nodenext` + real downstream `vite build`)
   - `npm run build:demo`: **PASS**

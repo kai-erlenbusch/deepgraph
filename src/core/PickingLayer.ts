@@ -10,7 +10,12 @@ import {
     type AxisProjectionContext,
 } from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
-import { computeRtcAxis, type InternalAxisConfig, type TileGpuStore } from './TileGpuStore.ts';
+import {
+    computeRtcAxis,
+    packSlotDomainRangeUniforms,
+    resolveEncodingFlags,
+    type TileGpuStore,
+} from './TileGpuStore.ts';
 
 const SLOT_UNIFORM_STRIDE = 256;
 const UNIFORM_BINDING_SIZE = 240; // 60 x 4-byte scalars (16-byte aligned, <= 256)
@@ -708,60 +713,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const invCamSpanX = 1.0 / Math.max(1e-12, camRight - camLeft);
         const invCamSpanY = 1.0 / Math.max(1e-12, camTop - camBottom);
 
-        const computeMode = tileStore.computeMode;
-        const isOptical = computeMode === 0;
-        const cfg = tileStore.currentConfig;
-        const prevCfg = tileStore.previousConfig;
-
-        const xAxis: InternalAxisConfig = cfg.x;
-        const yAxis: InternalAxisConfig = cfg.y;
-        const colorField = cfg.color.field;
-        const sizeField = cfg.size.field;
-
-        const isXSpatial = xAxis.field === 'x_u16' || xAxis.field === 'y_u16';
-        const isYSpatial = yAxis.field === 'y_u16' || yAxis.field === 'x_u16';
-        const isXLiteral = !isXSpatial && xAxis.transform === 'literal';
-        const isYLiteral = !isYSpatial && yAxis.transform === 'literal';
-        const xIsY16 = xAxis.field === 'y_u16';
-        const yIsX16 = yAxis.field === 'x_u16';
-
-        const isTransitioning = tileStore.isTransitioning;
-        const prevIsXSpatial = prevCfg.x.field === 'x_u16' || prevCfg.x.field === 'y_u16';
-        const prevIsYSpatial = prevCfg.y.field === 'y_u16' || prevCfg.y.field === 'x_u16';
-        const prevIsXLiteral = !prevIsXSpatial && prevCfg.x.transform === 'literal';
-        const prevIsYLiteral = !prevIsYSpatial && prevCfg.y.transform === 'literal';
-        const prevXIsY16 = prevCfg.x.field === 'y_u16';
-        const prevYIsX16 = prevCfg.y.field === 'x_u16';
-
-        const dict = colorField ? tileStore.categoricalDictionaries[colorField] : undefined;
-        const isCategorical = Boolean(dict && dict.length > 0);
-        const colorSrc = colorField === 'x_u16' ? 1 : colorField === 'y_u16' ? 2 : 0;
-        const sizeSrc = sizeField === 'x_u16' ? 1 : sizeField === 'y_u16' ? 2 : 0;
-
-        const flags =
-            (isXSpatial ? 1 : 0) |
-            (isYSpatial ? 2 : 0) |
-            (isCategorical ? 4 : 0) |
-            (xIsY16 ? 4096 : 0) |
-            (yIsX16 ? 8192 : 0) |
-            (colorSrc << 14) |
-            (sizeSrc << 16);
-
-        const isDiscShape = !isOptical && computeMode === 1 && tileStore.pointShape === 'disc';
-        const extraFlags =
-            ((tileStore.hasZoomReveal ? 4 : 0) |
-                (isDiscShape ? 8 : 0) |
-                (allowDimmedSlotMaskPick ? 16 : 0) |
-                (isTransitioning ? 65536 : 0) |
-                (prevIsXSpatial ? 131072 : 0) |
-                (prevIsYSpatial ? 262144 : 0) |
-                (prevXIsY16 ? 524288 : 0) |
-                (prevYIsX16 ? 1048576 : 0) |
-                (isXLiteral ? 1 << 21 : 0) |
-                (isYLiteral ? 1 << 22 : 0) |
-                (prevIsXLiteral ? 1 << 23 : 0) |
-                (prevIsYLiteral ? 1 << 24 : 0)) >>>
-            0;
+        const [
+            computeMode,
+            isOptical,
+            cfg,
+            prevCfg,
+            xAxis,
+            yAxis,
+            colorField,
+            sizeField,
+            isXSpatial,
+            isYSpatial,
+            isTransitioning,
+            prevIsXSpatial,
+            prevIsYSpatial,
+            ,
+            ,
+            colorSrc,
+            sizeSrc,
+            isDiscShape,
+            flags,
+            baseExtraFlags,
+        ] = resolveEncodingFlags(tileStore);
+        const extraFlags = (baseExtraFlags | (allowDimmedSlotMaskPick ? 16 : 0)) >>> 0;
 
         const zoomT = Math.max(0.0, Math.min(1.0, this.rendererWrapper.zoomT));
         const logZoom = Math.max(0.0, this.rendererWrapper.logZoom);
@@ -967,23 +941,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 uF32[base + 14] = bCutoff;
                 uF32[base + 15] = dpr;
 
-                uF32[base + 16] = xAxis.domain[0];
-                uF32[base + 17] = xAxis.domain[1];
-                uF32[base + 18] = xAxis.range[0];
-                uF32[base + 19] = xAxis.range[1];
-
-                uF32[base + 20] = yAxis.domain[0];
-                uF32[base + 21] = yAxis.domain[1];
-                uF32[base + 22] = yAxis.range[0];
-                uF32[base + 23] = yAxis.range[1];
-
-                uF32[base + 24] = cfg.color.domain[0];
-                uF32[base + 25] = cfg.color.domain[1];
-                uF32[base + 26] = cfg.size.domain[0];
-                uF32[base + 27] = cfg.size.domain[1];
-
-                uF32[base + 28] = cfg.size.range[0];
-                uF32[base + 29] = cfg.size.range[1];
+                packSlotDomainRangeUniforms(uF32, base, cfg, prevCfg);
                 uU32[base + 30] = flags;
                 uU32[base + 31] = slotIdx;
 
@@ -1009,16 +967,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 uF32[base + 41] = invCamSpanY;
                 uF32[base + 42] = sizeScaleCss;
                 uF32[base + 43] = maxDiamCss;
-
-                uF32[base + 44] = prevCfg.x.domain[0];
-                uF32[base + 45] = prevCfg.x.domain[1];
-                uF32[base + 46] = prevCfg.x.range[0];
-                uF32[base + 47] = prevCfg.x.range[1];
-
-                uF32[base + 48] = prevCfg.y.domain[0];
-                uF32[base + 49] = prevCfg.y.domain[1];
-                uF32[base + 50] = prevCfg.y.range[0];
-                uF32[base + 51] = prevCfg.y.range[1];
 
                 if (isTransitioning) {
                     const prevRtcX = computeRtcAxis(

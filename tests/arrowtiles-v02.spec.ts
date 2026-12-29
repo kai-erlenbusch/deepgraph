@@ -4677,11 +4677,139 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       const m31Parity = await page.evaluate(
         async ({ pV02, pPts, pTruth, pRect, meta, rectKeepsArea, truthPts }) => {
           const plot = (window as any).__s2cPlot;
-          // Attribute range filter must auto-disable Mode 0 split area synchronously!
-          plot.setFilter({ ranges: { bp_rp: [0.5, 2.0] } });
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-          const rangeDisablesArea = plot.computeRasterizer.areaCellsBuffer === null;
+          const m31 = (window as any).__s2cM31;
+          const cr = plot.computeRasterizer;
+          const rl = plot.renderLoop;
+          const db = plot.getMetadata()!.dataBounds!;
+
+          const readAeK = async () => {
+            const dev = cr.device;
+            const rb = dev.createBuffer({
+              size: 16,
+              usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+            });
+            const enc = dev.createCommandEncoder();
+            enc.copyBufferToBuffer(cr.autoExpStateBuffer, 0, rb, 0, 16);
+            dev.queue.submit([enc.finish()]);
+            await rb.mapAsync(GPUMapMode.READ);
+            const kVal = new Float32Array(rb.getMappedRange(0, 16))[1];
+            rb.unmap();
+            rb.destroy();
+            return kVal;
+          };
+          const readAccumSum = async () => {
+            const dev = cr.device;
+            const nWords = 960 * 540 * 3;
+            const rb = dev.createBuffer({
+              size: nWords * 4,
+              usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+            });
+            const enc = dev.createCommandEncoder();
+            enc.copyBufferToBuffer(cr.accumBuffer, 0, rb, 0, nWords * 4);
+            dev.queue.submit([enc.finish()]);
+            await rb.mapAsync(GPUMapMode.READ);
+            const u = new Uint32Array(rb.getMappedRange());
+            let s = 0;
+            for (let i = 0; i < nWords; i++) s += u[i];
+            rb.unmap();
+            rb.destroy();
+            return s;
+          };
+
+          // Clear previous crisp rect filter and measure baseline settled k + accum sum on M31 detailOffset=0
           plot.setFilter(null);
+          await (window as any).__s2cWait(true);
+          const baselineAeK = await readAeK();
+          const baselineAccum = await readAccumSum();
+
+          // A) Dimmed 2D rect selection (`unselectedOpacity: 0.12`, `useTwoPassDim`) MUST keep split `"area"` active
+          //    without blowing out auto-exposure `k` (even when 100% of visible stars are inside the brush),
+          //    and `clearSelection()` MUST keep `"area"` active!
+          plot.setFilter({
+            rect: { minX: db.min_x, maxX: db.max_x, minY: db.min_y, maxY: db.max_y },
+            unselectedOpacity: 0.12,
+          });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const dimmedFullRectRegions = cr.activeAreaData?.regions?.length ?? 0;
+          const dimmedFullRectAeK = await readAeK();
+
+          plot.setFilter({
+            rect: {
+              minX: m31.x - 0.015,
+              maxX: m31.x + 0.015,
+              minY: m31.y - 0.015,
+              maxY: m31.y + 0.015,
+            },
+            unselectedOpacity: 0.12,
+          });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const dimmedCoreRectRegions = cr.activeAreaData?.regions?.length ?? 0;
+          const dimmedCoreRectAeK = await readAeK();
+
+          plot.clearSelection();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const afterClearSelRegions = cr.activeAreaData?.regions?.length ?? 0;
+
+          // B) Manual `pointOpacity: 0.2` MUST scale BOTH loaded stars and split `"area"` cells by 0.20x!
+          plot.setEncoding({ pointOpacity: 0.2 });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const op02Accum = await readAccumSum();
+          plot.setEncoding({ pointOpacity: 'auto' });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+          // C) Dimmed attribute range filter MUST auto-disable Mode 0 split area synchronously,
+          //    and `setFilter(null)` MUST restore `"area"` regions cleanly!
+          plot.setFilter({ ranges: { bp_rp: [0.5, 2.0] }, unselectedOpacity: 0.12 });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const rangeDisablesArea = cr.areaCellsBuffer === null;
+          plot.setFilter(null);
+          await (window as any).__s2cWait(true);
+          const afterRangeClearedRegions = cr.activeAreaData?.regions?.length ?? 0;
+
+          // D) Manual `exposure: 1.0` across zoom (`zoom 4 -> zoom 48`) MUST track zoom-normalized `invKneeFlux`!
+          plot.setViewport({ x: m31.x, y: m31.y, zoom: 4.0 });
+          await (window as any).__s2cWait(true);
+          plot.setEncoding({ exposure: 1.0 });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          plot.setViewport({ x: m31.x, y: m31.y, zoom: 48.0 });
+          await (window as any).__s2cWait(true);
+          const manualZoom48AeK = await readAeK();
+          plot.setEncoding({ exposure: 'auto' });
+
+          // E) Rapid True-Light (`3x u32`) <-> v0.1 (`2x u32`) toggling + container resize + dimmed 2D lasso
+          const stage = document.getElementById('stage')!;
+          const origTone = plot.getEncoding().opticalTone;
+          let saw2Words = false;
+          let saw3Words = false;
+          for (let k = 0; k < 4; k++) {
+            stage.style.width = k % 2 === 0 ? '800px' : '960px';
+            stage.style.height = k % 2 === 0 ? '450px' : '540px';
+            plot.setEncoding({ opticalTone: k % 2 === 0 ? null : origTone });
+            plot.setFilter(
+              k % 2 === 0
+                ? {
+                    lasso: {
+                      points: [
+                        [m31.x - 0.02, m31.y - 0.02],
+                        [m31.x + 0.02, m31.y - 0.02],
+                        [m31.x, m31.y + 0.02],
+                      ],
+                    },
+                    unselectedOpacity: 0.15,
+                  }
+                : null
+            );
+            rl.markDirty();
+            await (window as any).__s2cWait(false);
+            if (cr.accumWordsPerPixel === 2) saw2Words = true;
+            if (cr.accumWordsPerPixel === 3) saw3Words = true;
+          }
+          stage.style.width = '960px';
+          stage.style.height = '540px';
+          plot.setFilter(null);
+          plot.setEncoding({ opticalTone: origTone });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
           plot.destroy();
           (window as any).__s2cPlot = null;
 
@@ -4753,6 +4881,16 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             cornerOutsideLuma: lumaRect[10 * 960 + 10],
             centerInsideLuma: lumaRect[270 * 960 + 480],
             rangeDisablesArea,
+            dimmedFullRectRegions,
+            dimmedCoreRectRegions,
+            afterClearSelRegions,
+            afterRangeClearedRegions,
+            dimmedFullAeRatio: dimmedFullRectAeK / Math.max(1e-9, baselineAeK),
+            dimmedCoreAeRatio: dimmedCoreRectAeK / Math.max(1e-9, baselineAeK),
+            op02Ratio: op02Accum / Math.max(1, baselineAccum),
+            manualVsAutoAeRatio: manualZoom48AeK / Math.max(1e-9, baselineAeK),
+            saw2Words,
+            saw3Words,
           };
         },
         {
@@ -4782,6 +4920,17 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(m31Parity.cornerOutsideLuma).toBeCloseTo(17 / 255, 3);
       expect(m31Parity.centerInsideLuma).toBeGreaterThan(0.2);
       expect(m31Parity.rangeDisablesArea).toBe(true);
+      expect(m31Parity.dimmedFullRectRegions).toBeGreaterThan(0);
+      expect(m31Parity.dimmedCoreRectRegions).toBeGreaterThan(0);
+      expect(m31Parity.afterClearSelRegions).toBeGreaterThan(0);
+      expect(m31Parity.afterRangeClearedRegions).toBeGreaterThan(0);
+      expect(m31Parity.dimmedFullAeRatio).toBeCloseTo(1.0, 2);
+      expect(m31Parity.dimmedCoreAeRatio).toBeCloseTo(1.0, 2);
+      expect(m31Parity.op02Ratio).toBeCloseTo(0.2, 2);
+      expect(m31Parity.manualVsAutoAeRatio).toBeGreaterThan(0.9);
+      expect(m31Parity.manualVsAutoAeRatio).toBeLessThan(1.1);
+      expect(m31Parity.saw2Words).toBe(true);
+      expect(m31Parity.saw3Words).toBe(true);
 
       // 3. Throttled 20 Mbit/s LMC jump in Mode 0 True-Light: ZERO double-counted frames & ZERO brightness flicker!
       rangeSrv.setThrottle(2_500_000);

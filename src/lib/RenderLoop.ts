@@ -217,6 +217,8 @@ export class RenderLoop {
                 ex: fluxParams.ex,
                 baseSigma: fluxParams.baseSigma,
                 deepSigmaAdd: fluxParams.deepSigmaAdd,
+                brightGrow: fluxParams.brightGrow,
+                maxSigma: fluxParams.maxSigma,
                 targetAreaZ,
                 normBounds,
                 renderedPointKeys: readyInViewKeys,

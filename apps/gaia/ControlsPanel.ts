@@ -292,6 +292,9 @@ export class ControlsPanel {
         let activeCustomStops: CustomColorStops | null = Array.isArray(vs.colorScale)
             ? vs.colorScale
             : null;
+        let savedTrueLightTone: OpticalToneMapping | null = vs.opticalTone?.fluxModel
+            ? vs.opticalTone
+            : null;
 
         const state = {
             scienceLens: 'Sky in Colour (G, BP-RP)',
@@ -363,12 +366,15 @@ export class ControlsPanel {
         const buildEffectiveOpticalTone = (): OpticalToneMapping | null => {
             if (state.trueLightFlux) {
                 const baseFm =
-                    state.opticalTone?.fluxModel ?? GAIA_TRUE_LIGHT_OPTICAL_TONE.fluxModel!;
+                    state.opticalTone?.fluxModel ??
+                    savedTrueLightTone?.fluxModel ??
+                    GAIA_TRUE_LIGHT_OPTICAL_TONE.fluxModel!;
                 const baseSt =
                     state.opticalTone?.arcsinhStretch ??
+                    savedTrueLightTone?.arcsinhStretch ??
                     GAIA_TRUE_LIGHT_OPTICAL_TONE.arcsinhStretch ??
                     {};
-                return {
+                const nextTone: OpticalToneMapping = {
                     fluxModel: {
                         ...baseFm,
                         brightCompression: state.brightStarCompression,
@@ -379,6 +385,8 @@ export class ControlsPanel {
                         saturation: state.colorSaturation,
                     },
                 };
+                savedTrueLightTone = nextTone;
+                return nextTone;
             }
             if (state.opticalTone && !state.opticalTone.fluxModel) {
                 return state.opticalTone;
@@ -389,6 +397,7 @@ export class ControlsPanel {
         const syncToneStateFromPatch = (ot: OpticalToneMapping | null | undefined) => {
             state.opticalTone = ot ?? null;
             if (ot?.fluxModel) {
+                savedTrueLightTone = ot;
                 state.trueLightFlux = true;
                 state.contrastGamma = ot.arcsinhStretch?.gamma ?? 2.1;
                 state.colorSaturation = ot.arcsinhStretch?.saturation ?? 2.7;

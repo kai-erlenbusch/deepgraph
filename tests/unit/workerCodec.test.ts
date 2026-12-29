@@ -2143,6 +2143,63 @@ describe('Step 2C Mode 0 Split-Flux Area Grids (SPEC.md §7.5.4-7.5.5 & Trap M-2
                 }
             }
             assert.ok(nonEmptyCells > 50);
+
+            // 3. Verify `brightGrow > 0` & `maxSigma` PSF energy conservation on bright hidden split bins (`G < cap` at deep zoom `g > 0`):
+            const z4GrowCells = computeMode0SplitAreaCells({
+                cells: 32,
+                splitColumn: splitCol,
+                splitStep: sMatch.splitStep,
+                pow10: sMatch.pow10,
+                colorColumn: colorCol,
+                colorMin: -0.5,
+                colorMax: 2.5,
+                invertColorScale: false,
+                colorScale,
+                brightCompression: true,
+                cap: 16.0,
+                g: 0.6,
+                ex: 0.24,
+                baseSigma: 0.42,
+                deepSigmaAdd: 0.25,
+                brightGrow: 0.08,
+                maxSigma: 1.05,
+                distinctAreaTiles: z4Areas,
+                decodedGrids,
+                renderedTileKeys: tier0Keys,
+                tileRowsMap,
+            });
+            const invKneeGrow = 1.0 / 10.0 ** (sMatch.pow10 * 16.0);
+            const growTruthR = new Float64Array(z4Areas.length * 1024);
+            let brightExpandedBins = 0;
+            for (const [bKey, b] of truthBins.entries()) {
+                const flatCell = Number(bKey.split(':')[0]);
+                const fRatio = (b.f / b.n) * invKneeGrow;
+                let fDisp = fRatio;
+                let brightExcess = 0.0;
+                if (fRatio > 1.0) {
+                    brightExpandedBins++;
+                    brightExcess = Math.log10(fRatio) / Math.abs(sMatch.pow10);
+                    fDisp = fRatio ** 0.24;
+                }
+                const rawSig = Math.min(0.42 + 0.25 * 0.6 + 0.08 * 0.6 * brightExcess, 1.05);
+                const binFlux = b.n * fDisp * (rawSig / 0.42) ** 2;
+                const cBar = b.cw > 0 ? b.cf / b.cw : 1.0;
+                const tCol = Math.max(0.0, Math.min(1.0, (cBar - -0.5) / 3.0));
+                const [cr, ,] = evaluateWorkerColorRampRgb(tCol, colorScale);
+                growTruthR[flatCell] += binFlux * cr;
+            }
+            assert.ok(brightExpandedBins > 10, 'expected hidden split bins brighter than cap=16');
+            for (let c = 0; c < truthCnt.length; c++) {
+                if (truthCnt[c] > 0) {
+                    const got = z4GrowCells[c * 4];
+                    const want = growTruthR[c];
+                    const relErr = Math.abs(got - want) / Math.max(1e-6, want);
+                    assert.ok(
+                        relErr < 1e-3,
+                        `brightGrow/maxSigma split channel R mismatch at cell ${c}: got=${got} want=${want}`
+                    );
+                }
+            }
         } finally {
             fs.closeSync(fd);
         }

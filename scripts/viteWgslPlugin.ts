@@ -21,6 +21,8 @@ const WGSL_PROTECTED_NAMES = new Set([
     'fs_dim_bg',
     'fs_fg_overlay',
     'area_main',
+    'area_unselected',
+    'area_selected',
     'ae_box4',
     'ae_blur7',
     'ae_hist',
@@ -337,6 +339,8 @@ export function compactWgslTemplates(): Plugin {
                             chunk = chunk.replace(identRe, (tok) => renameMap.get(tok) ?? tok);
                         }
                         parts[i] = chunk
+                            .replace(/\)\s+@/g, ')@')
+                            .replace(/\bvar<storage,\s*read>/g, 'var<storage>')
                             .replace(/ ?(->|<<|>>|<=|>=|==|!=|&&|\|\|) ?/g, '$1')
                             .replace(/ ?([{}()[\];,:*\/%^]) ?/g, '$1')
                             .replace(/ ?([-=+&|<>]) (?![-=+&|<>])/g, '$1');

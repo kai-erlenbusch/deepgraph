@@ -4199,6 +4199,8 @@ export interface Mode0SplitFluxEvalParams {
     ex: number;
     baseSigma: number;
     deepSigmaAdd: number;
+    brightGrow?: number;
+    maxSigma?: number;
     distinctAreaTiles: ReadonlyArray<AreaTileCoord>;
     decodedGrids: ReadonlyMap<string, DecodedSplitAreaGrid>;
     renderedTileKeys: ReadonlyArray<string>;
@@ -4228,6 +4230,8 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
         ex,
         baseSigma,
         deepSigmaAdd,
+        brightGrow,
+        maxSigma,
         distinctAreaTiles,
         decodedGrids,
         renderedTileKeys,
@@ -4445,7 +4449,11 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
     const outCells = new Float32Array(M * cellsSq * 4);
     const invKneeFlux = 1.0 / Math.max(1e-300, 10.0 ** (pow10 * cap));
     const safeS0 = Math.max(0.2, baseSigma);
-    const ampScale = ((safeS0 + Math.max(0.0, deepSigmaAdd) * g) / safeS0) ** 2;
+    const safeMaxSig = Math.max(safeS0, maxSigma ?? 4.0);
+    const baseSigG = Math.min(safeS0 + Math.max(0.0, deepSigmaAdd) * g, safeMaxSig);
+    const baseAmpScale = (baseSigG / safeS0) ** 2;
+    const growG = Math.max(0.0, brightGrow ?? 0.0) * g;
+    const invAbsPow10 = 1.0 / Math.max(1e-9, Math.abs(pow10));
     const rawCSpan = colorMax - colorMin;
     const cSpan = Math.abs(rawCSpan) < 1e-6 ? 1e-6 : rawCSpan;
     const neutralColor = 0.5 * (colorMin + colorMax);
@@ -4468,11 +4476,15 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
                 if (remN <= 0) continue;
                 const remF = grid.flux[k] - subF[k];
                 if (!(remF > 0.0)) continue;
-                let fDisp = (remF / remN) * invKneeFlux;
-                if (brightCompression && fDisp > 1.0) {
-                    fDisp = fDisp ** ex;
+                const fRatio = (remF / remN) * invKneeFlux;
+                let binAmp = baseAmpScale;
+                if (growG > 0.0 && fRatio > 1.0) {
+                    const brightExcess = Math.log10(fRatio) * invAbsPow10;
+                    const rawSig = Math.min(baseSigG + growG * brightExcess, safeMaxSig);
+                    binAmp = (rawSig / safeS0) ** 2;
                 }
-                const binFlux = remN * fDisp * ampScale;
+                const fDisp = brightCompression && fRatio > 1.0 ? fRatio ** ex : fRatio;
+                const binFlux = remN * fDisp * binAmp;
                 let cBar = neutralColor;
                 if (grid.hasColorWeight) {
                     const remCW = grid.colorWeight[k] - subCW[k];

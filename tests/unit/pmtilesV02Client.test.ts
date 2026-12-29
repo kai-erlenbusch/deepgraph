@@ -2114,7 +2114,7 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
             let nextTimerIdx = 1;
             (globalThis as any).setTimeout = (cb: (...args: any[]) => void, ms?: number, ...args: any[]) => {
                 const delay = Number(ms ?? 0);
-                if (delay >= 500 && delay <= 4000) {
+                if (delay >= 500 && delay <= 16000) {
                     const rec = {
                         handle: { __earlyTimer: true as const, idx: nextTimerIdx++ },
                         delay,
@@ -2489,7 +2489,7 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
             ...args: any[]
         ) => {
             const delay = Number(ms ?? 0);
-            if (delay >= 500 && delay <= 4000) {
+            if (delay >= 500 && delay <= 16000) {
                 const rec = {
                     handle: { __earlyTimer: true as const, idx: nextTimerIdx++ },
                     delay,
@@ -2572,6 +2572,12 @@ describe('PMTilesClient v0.2 — Range Coalescer, Z=0..2 Tier Isolation, Deferre
                 }
             }
             assert.equal((outageClient as any).deadTiles.has('0/0/0'), true);
+            // When `activeTiles.size === 0`, a tracked ~15s wakeup timer must fire `cacheChanged = true` at rest!
+            const tWake = capturedTimers[capturedTimers.length - 1];
+            assert.ok(tWake && tWake.delay >= 15_000, 'expected >=15s deadTiles auto-wakeup timer when activeTiles is empty');
+            outageClient.cacheChanged = false;
+            tWake.cb();
+            assert.equal(outageClient.cacheChanged, true);
 
             // Recovery path A: 15s cooldown expiry allows re-fetching `0/0/0` when network recovers!
             failAllNetwork = false;

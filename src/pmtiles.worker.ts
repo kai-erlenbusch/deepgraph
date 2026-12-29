@@ -915,6 +915,8 @@ if (isWorkerScope) {
                         ex: Number(data.ex ?? 1.0),
                         baseSigma: Number(data.baseSigma ?? 0.42),
                         deepSigmaAdd: Number(data.deepSigmaAdd ?? 0.25),
+                        brightGrow: Number(data.brightGrow ?? 0.0),
+                        maxSigma: Number(data.maxSigma ?? 4.0),
                         distinctAreaTiles: plan.distinctAreaTiles,
                         decodedGrids: activeSplitGrids,
                         renderedTileKeys: renderedKeys,
