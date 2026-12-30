@@ -1197,4 +1197,251 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
         assert.equal(zpDeep.maxSigma, 1.1);
         store.dispose();
     });
+
+    it('Part 3: auto-enables density look & 1%..99% domain on eligible random v0.2 archives while preserving v0.1, --area none, column-ordered, presets, user overrides & Rule 5 transitions', () => {
+        const makeV02Session = (opts?: {
+            hasAnyAreaGrids?: boolean;
+            priorityKind?: 'random' | 'column';
+            embeddedColorBounds?: [number, number];
+            topQuantiles?: Record<string, [number, number] | null>;
+        }): DatasetSession => {
+            const qMap = new Map<string, [number, number] | null>(
+                Object.entries(
+                    opts?.topQuantiles ?? {
+                        num_of_tokens: [5, 606],
+                        turn: [1, 45],
+                        mostly_zero: null,
+                    }
+                )
+            );
+            const [embMin, embMax] = opts?.embeddedColorBounds ?? [1, 8113];
+            return {
+                hasAnyAreaGrids: opts?.hasAnyAreaGrids ?? true,
+                isRandomPriority: (opts?.priorityKind ?? 'random') === 'random',
+                hasTopTileQuantiles: (c: string) => qMap.has(c),
+                getTopTileQuantiles: (c: string) => qMap.get(c),
+                colOrigins: {},
+                // Mirrors `arrowtiles build_generic` auto-populated `metadata.view` (including `sizeField` & `[min, max]`!):
+                embeddedView: {
+                    mode: 'Chart Mode',
+                    colorField: 'num_of_tokens',
+                    colorMin: embMin,
+                    colorMax: embMax,
+                    colorScale: 'viridis',
+                    sizeField: 'num_of_tokens',
+                    sizeMin: 1,
+                    sizeMax: 8113,
+                    preserveAspect: true,
+                },
+                setRequestedColumns: () => {},
+                summary: {
+                    format: 'arrowtiles',
+                    version: '0.2',
+                    tiling: 'quadtree-2d',
+                    archiveMaxZoom: 6,
+                    totalRows: 2_835_490,
+                    isLegacyV00: false,
+                    schemaFields: ['num_of_tokens', 'turn', 'mostly_zero', 'clusters_14'],
+                    rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                    stats: {
+                        num_of_tokens: { type: 'numeric', min: 1, max: 8113, null_count: 0 },
+                        turn: { type: 'numeric', min: 1, max: 215, null_count: 0 },
+                        mostly_zero: { type: 'numeric', min: 0, max: 500, null_count: 0 },
+                        clusters_14: { type: 'categorical', categories: ['0', '1', '2'] },
+                    },
+                    categories: { clusters_14: ['0', '1', '2'] },
+                    rawMetadata: {
+                        priority: { kind: opts?.priorityKind ?? 'random', seed: 42 },
+                    },
+                },
+            } as unknown as DatasetSession;
+        };
+
+        // 1. Eligible random v0.2 archive with area counts + zero options:
+        //    Ignores `embeddedView.sizeField` & `[stats.min, stats.max]` `embeddedView.colorMin/Max`,
+        //    starting in `pipeline: 'optical'`, `size: null`, `opticalTone: { fluxModel: {} }`, `[5, 606]`!
+        const sessEligible = makeV02Session();
+        const vs = new ViewState();
+        vs.initFromSession(sessEligible);
+        let snap = vs.snapshot();
+        assert.equal(vs.isAutoDefaultDensityLook, true);
+        assert.equal(snap.pipeline, 'optical');
+        assert.equal(snap.sizeField, '');
+        assert.deepEqual(snap.opticalTone, { fluxModel: {} });
+        assert.equal(snap.colorField, 'num_of_tokens');
+        assert.equal(snap.colorMin, 5);
+        assert.equal(snap.colorMax, 606);
+        assert.equal(snap.colorMinClamped, true);
+        assert.equal(snap.colorMaxClamped, true);
+        assert.deepEqual(snap.formatColorDomainBounds, ['5 or less', '606 and more']);
+
+        // `setEncoding(getEncoding())` round-trip is 100% state-idempotent (keeps `[5, 606]` AND `!hasUserColorDomain`!),
+        // including restoring an earlier `toEncoding()` snapshot AFTER switching modes or rolling back a failed column switch!
+        const encRoundTrip = vs.toEncoding();
+        assert.equal(encRoundTrip.size, null);
+        vs.applyEncoding(encRoundTrip);
+        snap = vs.snapshot();
+        assert.equal(snap.colorMin, 5);
+        assert.equal(snap.colorMax, 606);
+
+        // Restoring `encRoundTrip` after switching to `mean_field` (`[1, 8113]`) OR after switching to `'turn'` (`chg === true`)
+        // MUST preserve `!hasUserColorDomain` so Rule 5 continues to toggle `[5, 606] <-> [1, 8113]`!
+        vs.applyEncoding({ pipeline: 'cartesian', aggregation: 'mean_field' });
+        assert.equal(vs.snapshot().opticalTone, null);
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [1, 8113]);
+        vs.applyEncoding(encRoundTrip);
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [5, 606]);
+        vs.applyEncoding({ color: 'turn' });
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [1, 45]);
+        vs.applyEncoding(encRoundTrip); // simulates `onPendingLanesFailed` rollback where `chg === true`!
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [5, 606]);
+
+        // Switching `'optical' -> 'cartesian'` via `pipeline: 'cartesian'` alone ALSO clears `opticalTone` to `null`:
+        vs.applyEncoding({ pipeline: 'cartesian' });
+        assert.equal(vs.snapshot().pipeline, 'cartesian');
+        assert.equal(vs.snapshot().opticalTone, null);
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [1, 8113]);
+        vs.applyEncoding({ pipeline: 'optical', opticalTone: { fluxModel: {} } });
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [5, 606]);
+
+        // Rule 5: Switching `sampleGain: 'local' -> false -> 'local'` toggles `[5, 606] <-> [1, 8113]`:
+        vs.applyEncoding({ opticalTone: { fluxModel: { sampleGain: false } } });
+        snap = vs.snapshot();
+        assert.equal(snap.colorMin, 1);
+        assert.equal(snap.colorMax, 8113);
+        assert.equal(snap.colorMinClamped, false);
+        assert.equal(snap.colorMaxClamped, false);
+        assert.deepEqual(snap.formatColorDomainBounds, ['1', '8113']);
+
+        vs.applyEncoding({ opticalTone: { fluxModel: { sampleGain: 'local' } } });
+        snap = vs.snapshot();
+        assert.equal(snap.colorMin, 5);
+        assert.equal(snap.colorMax, 606);
+
+        // Rule 5 + clean `opticalTone` teardown: switching `'optical' -> mean_field -> 'optical'`
+        // clears `opticalTone` to `null` and switches domain `[5, 606] -> [1, 8113] -> [5, 606]`:
+        vs.applyEncoding({ aggregation: 'mean_field' });
+        snap = vs.snapshot();
+        assert.equal(snap.pipeline, 'cartesian');
+        assert.equal(snap.opticalTone, null);
+        assert.equal('opticalTone' in vs.toEncoding(), false);
+        assert.equal(snap.colorMin, 1);
+        assert.equal(snap.colorMax, 8113);
+
+        vs.applyEncoding({ pipeline: 'optical', opticalTone: { fluxModel: {} } });
+        snap = vs.snapshot();
+        assert.equal(snap.colorMin, 5);
+        assert.equal(snap.colorMax, 606);
+
+        // Rule 3: Switching to `mostly_zero` (`99.5%` zeros -> `null` quantile) falls back to `[0, 500]`:
+        vs.applyEncoding({ color: 'mostly_zero' });
+        snap = vs.snapshot();
+        assert.equal(snap.colorMin, 0);
+        assert.equal(snap.colorMax, 500);
+        assert.equal(snap.colorMinClamped, false);
+        assert.equal(snap.colorMaxClamped, false);
+        assert.deepEqual(snap.formatColorDomainBounds, ['0', '500']);
+
+        // Rule 4: User-specified `domain` or `patch({ colorMax })` ALWAYS wins across mode switches,
+        // until switching to a different `colorField` without `domain` / `colorMin` / `colorMax`:
+        vs.applyEncoding({ color: { field: 'num_of_tokens', domain: [10, 400] } });
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [10, 400]);
+        assert.deepEqual(vs.snapshot().formatColorDomainBounds, ['10 or less', '400 and more']);
+        vs.applyEncoding({ opticalTone: { fluxModel: { sampleGain: false } } });
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [10, 400]);
+        vs.applyEncoding({ aggregation: 'mean_field' });
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [10, 400]);
+
+        // Switching to `'turn'` back in default optical look without domain resets `hasUserColorDomain` -> `[1, 45]`:
+        vs.applyEncoding({
+            pipeline: 'optical',
+            color: 'turn',
+            opticalTone: { fluxModel: {} },
+        });
+        snap = vs.snapshot();
+        assert.deepEqual([snap.colorMin, snap.colorMax], [1, 45]);
+        assert.equal(snap.colorMinClamped, false);
+        assert.equal(snap.colorMaxClamped, true);
+        assert.deepEqual(snap.formatColorDomainBounds, ['1', '45 and more']);
+
+        // `patch({ colorMax: 100 })` also locks user domain, and `{ domain: undefined }` explicitly clears it on the same column:
+        vs.patch({ colorMax: 100 });
+        vs.patch({ pipeline: 'cartesian', aggregation: 'mean_field' });
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [1, 100]);
+        vs.applyEncoding({
+            pipeline: 'optical',
+            opticalTone: { fluxModel: {} },
+            color: { field: 'turn', domain: undefined },
+        });
+        assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [1, 45]);
+
+        // 2. Non-eligible cases remain 100% classic behavior (`cartesian`, `embeddedView.sizeField` preserved, `[1, 8113]`):
+        const assertClassicUnchanged = (
+            s: DatasetSession,
+            preset?: any,
+            enc?: any,
+            expectedPipeline: 'cartesian' | 'optical' = 'cartesian',
+            expectedSizeField = 'num_of_tokens'
+        ) => {
+            const v = new ViewState();
+            v.initFromSession(s, preset, enc);
+            assert.equal(v.isAutoDefaultDensityLook, false);
+            assert.equal(v.snapshot().pipeline, expectedPipeline);
+            assert.equal(v.snapshot().sizeField, expectedSizeField);
+            assert.deepEqual([v.snapshot().colorMin, v.snapshot().colorMax], [1, 8113]);
+        };
+
+        // (a) v0.1 / v0.2 `--area none` (`hasAnyAreaGrids: false`):
+        assertClassicUnchanged(makeV02Session({ hasAnyAreaGrids: false }));
+        // (b) Column-ordered archive (`priority.kind === 'column'`):
+        assertClassicUnchanged(makeV02Session({ priorityKind: 'column' }));
+        // (c) Preset setting `renderPipeline` or `defaultEncoding.size`:
+        assertClassicUnchanged(
+            makeV02Session(),
+            { renderPipeline: 'optical' },
+            undefined,
+            'optical'
+        );
+        // (d) User `encodingOverride` setting `pipeline`, `aggregation`, or `size`:
+        assertClassicUnchanged(makeV02Session(), undefined, { pipeline: 'cartesian' });
+        assertClassicUnchanged(makeV02Session(), undefined, { aggregation: 'points' });
+        assertClassicUnchanged(
+            makeV02Session(),
+            undefined,
+            { size: { field: 'turn' } },
+            'cartesian',
+            'turn'
+        );
+
+        // (e) User `encodingOverride` setting ONLY non-mode fields (`exposure`, `backgroundColor`)
+        //     KEEPS the new default density look + `[5, 606]`:
+        const vsNonModeOverride = new ViewState();
+        vsNonModeOverride.initFromSession(makeV02Session(), undefined, {
+            exposure: 1.35,
+            backgroundColor: '#ffffff',
+        });
+        assert.equal(vsNonModeOverride.isAutoDefaultDensityLook, true);
+        assert.equal(vsNonModeOverride.snapshot().pipeline, 'optical');
+        assert.equal(vsNonModeOverride.snapshot().sizeField, '');
+        assert.equal(vsNonModeOverride.snapshot().exposure, 1.35);
+        assert.equal(vsNonModeOverride.snapshot().lightBackground, true);
+        assert.deepEqual(
+            [vsNonModeOverride.snapshot().colorMin, vsNonModeOverride.snapshot().colorMax],
+            [5, 606]
+        );
+
+        // (f) Explicit initial `domain: [1, 8113]` (even when combined with `pointShape` & `zoomBalance`)
+        //     ALWAYS wins as a user domain override instead of being mistaken for a `toEncoding()` round-trip:
+        const vsExplicitFullDomain = new ViewState();
+        vsExplicitFullDomain.initFromSession(makeV02Session(), undefined, {
+            color: { field: 'num_of_tokens', domain: [1, 8113] },
+            pointShape: 'disc',
+            zoomBalance: 0.3,
+        });
+        assert.equal(vsExplicitFullDomain.isAutoDefaultDensityLook, true);
+        assert.deepEqual(
+            [vsExplicitFullDomain.snapshot().colorMin, vsExplicitFullDomain.snapshot().colorMax],
+            [1, 8113]
+        );
+    });
 });

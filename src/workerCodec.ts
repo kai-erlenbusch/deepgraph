@@ -2183,7 +2183,7 @@ export function extractTileColumnsFromTables(
                 ? colOrigins[name]
                 : 0;
         const hasBigIntSafeOrigin =
-            colOrigin !== 0 && Number.isSafeInteger(Math.trunc(colOrigin));
+            colOrigin !== 0 && Number.isFinite(colOrigin) && Math.abs(colOrigin) < 1e300;
         const originBig = hasBigIntSafeOrigin ? BigInt(Math.trunc(colOrigin)) : 0n;
         const originFrac = hasBigIntSafeOrigin ? colOrigin - Math.trunc(colOrigin) : 0;
 
@@ -2412,6 +2412,242 @@ export function extractTileColumnsFromTables(
         ...(areaXyBuffer ? { areaXyBuffer } : {}),
         ...(areaColBuffers ? { areaColBuffers } : {}),
     };
+}
+
+const INTERNAL_TILE_NON_METRIC_COLS = new Set(['x_u16', 'y_u16', 'xy_u16', 'z', 'row_id']);
+
+function isQuantileEligibleArrowTypeId(typeId: number | undefined): boolean {
+    return (
+        typeId === Type.Int ||
+        typeId === Type.Float ||
+        typeId === Type.Decimal ||
+        typeId === Type.Date ||
+        typeId === Type.Time ||
+        typeId === Type.Timestamp ||
+        typeId === Type.Duration
+    );
+}
+
+/**
+ * Computes linear-interpolated `[pLow, pHigh]` (`[1%, 99%]` default, DuckDB `quantile_cont`
+ * `pos = p * (N - 1)`) in `Float64` over all finite values, adding `colOrigin` back to restore
+ * true data units. Returns `null` when `N < 2` or the `[pLow, pHigh]` span is empty/degenerate
+ * (e.g. `99.5%` zeros where `p01 === 0 && p99 === 0`) so callers fall back to `[stats.min, stats.max]`.
+ */
+export function computeColumnPercentileDomain(
+    values: ArrayLike<number | null | undefined>,
+    options?: {
+        colOrigin?: number;
+        lowQuantile?: number;
+        highQuantile?: number;
+        statBounds?: readonly [number, number] | null;
+        roundIfAllIntegers?: boolean;
+    }
+): [number, number] | null {
+    const len = values?.length ?? 0;
+    if (len < 2) return null;
+    const colOrigin =
+        options?.colOrigin !== undefined && Number.isFinite(options.colOrigin)
+            ? options.colOrigin
+            : 0;
+    const pLow = options?.lowQuantile ?? 0.01;
+    const pHigh = options?.highQuantile ?? 0.99;
+
+    const originIsInt = Number.isInteger(colOrigin);
+    const finite = new Float64Array(len);
+    let n = 0;
+    let allIntegers = options?.roundIfAllIntegers !== false;
+    for (let i = 0; i < len; i++) {
+        const raw = values[i];
+        if (typeof raw !== 'number' || !Number.isFinite(raw)) continue;
+        const v = raw + colOrigin;
+        if (!Number.isFinite(v)) continue;
+        if (allIntegers) {
+            const isInt = originIsInt ? Number.isInteger(raw) : Number.isInteger(v);
+            if (!isInt) allIntegers = false;
+        }
+        finite[n++] = raw;
+    }
+    if (n < 2) return null;
+
+    const sorted = finite.subarray(0, n);
+    sorted.sort();
+
+    const evalQuantileCont = (p: number): number => {
+        const pos = Math.max(0.0, Math.min(n - 1, p * (n - 1)));
+        const lo = Math.floor(pos);
+        const hi = Math.min(n - 1, lo + 1);
+        const frac = pos - lo;
+        return frac === 0.0 ? sorted[lo] : sorted[lo] + frac * (sorted[hi] - sorted[lo]);
+    };
+
+    const qLoShifted = evalQuantileCont(pLow);
+    const qHiShifted = evalQuantileCont(pHigh);
+    let qLo = qLoShifted + colOrigin;
+    let qHi = qHiShifted + colOrigin;
+
+    if (allIntegers) {
+        qLo = Math.round(qLo);
+        qHi = Math.round(qHi);
+    }
+
+    if (
+        options?.statBounds &&
+        Number.isFinite(options.statBounds[0]) &&
+        Number.isFinite(options.statBounds[1])
+    ) {
+        const sLo = Math.min(options.statBounds[0], options.statBounds[1]);
+        const sHi = Math.max(options.statBounds[0], options.statBounds[1]);
+        qLo = Math.max(sLo, Math.min(sHi, qLo));
+        qHi = Math.max(sLo, Math.min(sHi, qHi));
+    }
+
+    const shiftedScale = Math.max(1.0, Math.abs(qLoShifted), Math.abs(qHiShifted));
+    const absScale = Math.max(1.0, Math.abs(qLo), Math.abs(qHi));
+    const minSpan = Math.max(1e-12 * shiftedScale, 4 * Number.EPSILON * absScale);
+    if (!Number.isFinite(qLo) || !Number.isFinite(qHi) || qHi - qLo <= minSpan) {
+        return null;
+    }
+    return [qLo, qHi];
+}
+
+/**
+ * Extracts exact `Float64` `[1%, 99%]` quantiles from parsed top-tile (`0/0/0`) Arrow IPC tables
+ * for the requested numeric payload columns (`null` per degenerate/sparse column).
+ */
+export function extractTopTileColumnQuantilesFromTables(
+    tables: any[],
+    requestedColumns?: ReadonlyArray<string>,
+    colOrigins?: Record<string, number>
+): Record<string, [number, number] | null> | undefined {
+    if (!Array.isArray(tables) || tables.length === 0) return undefined;
+    const numRows: number = tables[0]?.numRows ?? 0;
+    const targetCols: string[] = [];
+    if (Array.isArray(requestedColumns) && requestedColumns.length > 0) {
+        for (const col of requestedColumns) {
+            if (!INTERNAL_TILE_NON_METRIC_COLS.has(col) && !targetCols.includes(col)) {
+                targetCols.push(col);
+            }
+        }
+    } else {
+        for (const table of tables) {
+            for (const field of table?.schema?.fields ?? []) {
+                const fname = String(field?.name ?? '');
+                if (
+                    fname &&
+                    !INTERNAL_TILE_NON_METRIC_COLS.has(fname) &&
+                    isQuantileEligibleArrowTypeId(field?.type?.typeId) &&
+                    !targetCols.includes(fname)
+                ) {
+                    targetCols.push(fname);
+                }
+            }
+        }
+    }
+    if (targetCols.length === 0) return undefined;
+
+    let out: Record<string, [number, number] | null> | undefined;
+    let scratch = numRows > 0 ? new Float64Array(numRows) : new Float64Array(0);
+
+    for (const colName of targetCols) {
+        let child: any = null;
+        let decMult = 1;
+        let colNumRows = numRows;
+        for (const table of tables) {
+            const found = table?.getChild?.(colName);
+            if (found) {
+                child = found;
+                decMult = tableNegDecimalMultipliers.get(table)?.[colName] ?? 1;
+                colNumRows = table?.numRows ?? numRows;
+                break;
+            }
+        }
+        if (!child || !isQuantileEligibleArrowTypeId(child.type?.typeId)) {
+            continue;
+        }
+        if (colNumRows < 2 || !child.data || child.data.length === 0) {
+            if (!out) out = {};
+            out[colName] = null;
+            continue;
+        }
+        if (scratch.length < colNumRows) {
+            scratch = new Float64Array(colNumRows);
+        }
+
+        const type = child.type;
+        const typeId: number = type?.typeId;
+        const colOrigin =
+            colOrigins &&
+            typeof colOrigins[colName] === 'number' &&
+            Number.isFinite(colOrigins[colName])
+                ? colOrigins[colName]
+                : 0;
+        const hasBigIntSafeOrigin =
+            colOrigin !== 0 && Number.isFinite(colOrigin) && Math.abs(colOrigin) < 1e300;
+        const originBig = hasBigIntSafeOrigin ? BigInt(Math.trunc(colOrigin)) : 0n;
+        const originFrac = hasBigIntSafeOrigin ? colOrigin - Math.trunc(colOrigin) : 0;
+        const canUseValues =
+            (typeId === Type.Float && (type?.precision ?? 1) > 0) || typeId === Type.Int;
+
+        let dst = 0;
+        for (const chunk of child.data) {
+            const chunkLen = Math.min(chunk.length, colNumRows - dst);
+            if (chunkLen <= 0) break;
+            const hasNulls = chunk.nullCount > 0 && chunk.validity != null;
+            const validity: Uint8Array | null = hasNulls ? chunk.validity : null;
+            if (canUseValues && chunk.values) {
+                const vals = chunk.values;
+                const isBigInt =
+                    vals instanceof BigInt64Array || vals instanceof BigUint64Array;
+                if (!hasNulls && !isBigInt) {
+                    for (let i = 0; i < chunkLen; i++) {
+                        scratch[dst + i] = vals[i] - colOrigin;
+                    }
+                } else {
+                    for (let i = 0; i < chunkLen; i++) {
+                        if (hasNulls && (validity![i >> 3] & (1 << (i & 7))) === 0) {
+                            scratch[dst + i] = NaN;
+                        } else {
+                            const raw = vals[i];
+                            if (typeof raw === 'bigint') {
+                                scratch[dst + i] = hasBigIntSafeOrigin
+                                    ? Number(raw - originBig) - originFrac
+                                    : Number(raw) - colOrigin;
+                            } else {
+                                scratch[dst + i] = raw - colOrigin;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (let i = 0; i < chunkLen; i++) {
+                    const v = chunk.at(i);
+                    if (v === null || v === undefined) {
+                        scratch[dst + i] = NaN;
+                    } else if (typeof v === 'bigint') {
+                        scratch[dst + i] = hasBigIntSafeOrigin
+                            ? Number(v - originBig) - originFrac
+                            : Number(v) - colOrigin;
+                    } else if (typeof v === 'number') {
+                        scratch[dst + i] = v * decMult - colOrigin;
+                    } else {
+                        scratch[dst + i] = NaN;
+                    }
+                }
+            }
+            dst += chunkLen;
+        }
+        if (dst < colNumRows) {
+            scratch.fill(NaN, dst, colNumRows);
+        }
+
+        if (!out) out = {};
+        out[colName] = computeColumnPercentileDomain(scratch.subarray(0, colNumRows), {
+            colOrigin,
+        });
+    }
+
+    return out;
 }
 
 const WORKER_MASK_ROWS_PER_SLICE = 262144;

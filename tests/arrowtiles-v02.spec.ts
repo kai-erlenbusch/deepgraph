@@ -8950,13 +8950,17 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           const v02NoAreaAllLoaded = plot.getDensityInfo();
 
           // (b2) Real `duckdb-arrowtiles` `small_plain.arrowtiles` (`3,009` rows across 80 `Z=0..4` tiles):
-          //      Probe synchronous `setEncoding` to cached non-spatial chart axes (`Z` clamped to 2 while Z=3..4 sit in VRAM!)
-          //      and synchronous `setViewOptions({ detailOffset: 0 })` drop-out from `'all_rows_loaded'`:
+          //      Zero-config `load` starts in Part 3's default density-accurate view (`exact / area_counts_and_sums`),
+          //      while explicit `pipeline: 'cartesian'` without sums for `mag` starts `loaded_only` at `Z=2`,
+          //      reaches `'all_rows_loaded'` across all 80 tiles, and drops out synchronously in `0 ms` on chart axes / `detailOffset: 0`:
           await plot.load(uRealSmallPlain, {
             keepColumns: ['val_f32', 'val_f64', 'val_i16', 'x', 'y'],
           });
           await waitIdlePlot();
-          const realSmallAtZ2 = plot.getDensityInfo(); // only Z=0..2 (< 3,009 rows) drawn!
+          const realSmallAutoDefaultAtZ2 = plot.getDensityInfo();
+          plot.setEncoding({ pipeline: 'cartesian' });
+          await waitIdlePlot();
+          const realSmallAtZ2 = plot.getDensityInfo(); // only Z=0..2 (< 3,009 rows) drawn in Cartesian!
           const realNonSpatialCols = plot
             .getMetadata()!
             .schemaFields.filter((f) => f !== 'x_u16' && f !== 'y_u16' && f !== 'row_id');
@@ -9064,6 +9068,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             v01AllLoaded,
             v02NoAreaBeforeTiles,
             v02NoAreaAllLoaded,
+            realSmallAutoDefaultAtZ2,
             realSmallAtZ2,
             realSmallAll80Loaded,
             realSmallSyncChartAxes,
@@ -9098,6 +9103,12 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(allRowsCheck.v01AllLoaded).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', loadedRows: 3_000, totalRows: 3_000 });
       expect(allRowsCheck.v02NoAreaBeforeTiles).toMatchObject({ kind: 'loaded_only', reason: 'no_area_summaries' });
       expect(allRowsCheck.v02NoAreaAllLoaded).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', loadedRows: 3_000, totalRows: 3_000 });
+      expect(allRowsCheck.realSmallAutoDefaultAtZ2).toMatchObject({
+        kind: 'exact',
+        reason: 'area_counts_and_sums',
+        totalRows: 3_009,
+      });
+      expect(allRowsCheck.realSmallAutoDefaultAtZ2.loadedRows).toBeLessThan(3_009);
       expect(allRowsCheck.realSmallAtZ2).toMatchObject({ kind: 'loaded_only', totalRows: 3_009 });
       expect(allRowsCheck.realSmallAtZ2.loadedRows).toBeLessThan(3_009);
       expect(allRowsCheck.realSmallAll80Loaded).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', loadedRows: 3_009, totalRows: 3_009 });
@@ -9437,6 +9448,1000 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
         }
       }
 
+      const finalGpu = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        return getGpuStats();
+      });
+      expect(finalGpu.liveDevices).toBe(0);
+      expect(finalGpu.liveBuffers).toBe(0);
+      expect(finalGpu.liveTextures).toBe(0);
+      expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('Part 3 — Zero-Config Density View, Top-Tile 1%..99% Numeric Colour Range (All 5 Rules), 99.5%-Zeros Fallback, ControlsPanel Numeric Legend & Mode 2 Parity', async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    const pref = testInfo.project.name.includes('discrete')
+      ? 'high-performance'
+      : 'low-power';
+
+    const shopDefaultRev = buildShopSalesV02Archive(180_000, {
+      maxZoom: 3,
+      tileCapacity: 9_000,
+      defaultColorField: 'revenue',
+      includeMostlyZeroColumn: true,
+      wholesaleOutlierRate: 0.004,
+    });
+    const shopDefaultCat = buildShopSalesV02Archive(180_000, {
+      maxZoom: 3,
+      tileCapacity: 9_000,
+      includeMostlyZeroColumn: true,
+      wholesaleOutlierRate: 0.004,
+    });
+
+    const lmsysLightPath = path.join(
+      SIBLING_ASSETS_DIR,
+      'v02_test_files',
+      'lmsys_light.arrowtiles'
+    );
+    const hasLmsysLight = fs.existsSync(lmsysLightPath);
+
+    // Inspect byte span of tile `0/0/0`'s `revenue` piece (lane 3, tileId 0) to prove `0` duplicate downloads!
+    const tmpShopPath = path.join(REPO_ROOT, 'test-results', '__tmp_shop_part3_inspect.arrowtiles');
+    fs.mkdirSync(path.dirname(tmpShopPath), { recursive: true });
+    fs.writeFileSync(tmpShopPath, shopDefaultRev.archive);
+    const shopInspected = await inspectArchivePieces(tmpShopPath);
+    fs.rmSync(tmpShopPath, { force: true });
+    const revTopPiece = shopInspected.pieces.find((p) => p.lane === 3 && p.tileId === 0)!;
+
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    const urlShopRev = rangeSrv.registerBuffer('shop_part3_rev.arrowtiles', shopDefaultRev.archive);
+    const urlShopCat = rangeSrv.registerBuffer('shop_part3_cat.arrowtiles', shopDefaultCat.archive);
+    const urlLmsys = hasLmsysLight
+      ? rangeSrv.registerFile('lmsys_part3_defaults.arrowtiles', lmsysLightPath)
+      : null;
+
+    const proofOutPath = process.env.DEEPGRAPH_WRITE_PART3_PROOF_PATH || '';
+
+    try {
+      const pageErrors: string[] = [];
+      const consoleErrors: string[] = [];
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+          consoleErrors.push(m.text());
+        }
+      });
+
+      await page.route('**/__v02_part3_defaults.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#0d1117"><div id="stage" style="width:600px;height:400px;position:relative"></div><div id="fallback-stage" style="width:600px;height:400px;position:relative;display:none"></div></body></html>`,
+        });
+      });
+      await page.goto('/__v02_part3_defaults.html', { waitUntil: 'domcontentloaded' });
+
+      const igpuGuard = await page.evaluate(async (p) => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: p });
+        if (!adapter) throw new Error('WebGPU adapter unavailable');
+        const info: any = (adapter as any).info || {};
+        return {
+          vendor: String(info.vendor || '').toLowerCase(),
+          isFallbackAdapter: Boolean((adapter as any).isFallbackAdapter),
+        };
+      }, pref);
+      if (!allowDgpu) expect(igpuGuard.vendor).not.toBe('nvidia');
+      expect(igpuGuard.isFallbackAdapter).toBe(false);
+
+      rangeSrv.clearLogs();
+
+      const part3Result = await page.evaluate(
+        async ({ uShopRev, uShopCat, uLmsys, p, wantProof }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const { ControlsPanel } = await import('/apps/gaia/ControlsPanel.ts');
+
+          const stage = document.getElementById('stage')!;
+
+          const waitPlotIdle = async (pl: any, requireAreaBuffer = false) => {
+            const diag = pl[INTERNAL_DIAGNOSTICS]();
+            const tm = diag.getTileManager();
+            const st = diag.tileStore;
+            const cr = pl.computeRasterizer;
+            const rl = pl.renderLoop;
+            await new Promise((r) => requestAnimationFrame(r));
+            const dl = performance.now() + 12_000;
+            while (performance.now() < dl) {
+              const idle =
+                !st.hasPendingLanesState &&
+                !rl.hasPendingUpdates &&
+                (!tm ||
+                  (!tm.cacheChanged &&
+                    tm.loadingTiles.size === 0 &&
+                    !tm.hasPendingColumnAppends &&
+                    !tm.hasPendingAreaWork)) &&
+                (!requireAreaBuffer ||
+                  cr.areaCellsBuffer !== null ||
+                  (cr.activeAreaData && cr.activeAreaData.regions.length === 0));
+              if (idle && st.getActivePointsCount() > 0) break;
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            // Wait past 300ms spawn fade so rendered colours are 100% settled:
+            for (const sl of st.slots) {
+              if (sl) sl.spawnTime = -10.0;
+            }
+            cr.autoExpSolved = false;
+            rl.markDirty();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          };
+
+          const captureCanvasMetricsAndPng = (pl: any, includePng: boolean) => {
+            const diag = pl[INTERNAL_DIAGNOSTICS]();
+            const st = diag.tileStore;
+            const cr = pl.computeRasterizer;
+            const rw = pl.rendererWrapper;
+            const rl = pl.renderLoop;
+            const projCtx = rl.getProjectionContexts(pl.session).current;
+            // Render twice so live GPU auto-exposure (`autoExpStateBuffer`) solves on pass 1 and resolves on pass 2,
+            // then capture in the same synchronous turn before the browser recycles the WebGPU swapchain texture!
+            cr.render(rw.camera, st, undefined, projCtx);
+            cr.render(rw.camera, st, undefined, projCtx);
+            const canvas = stage.querySelector('canvas') as HTMLCanvasElement;
+            const oc = document.createElement('canvas');
+            oc.width = canvas.width;
+            oc.height = canvas.height;
+            const ctx = oc.getContext('2d')!;
+            ctx.drawImage(canvas, 0, 0);
+            const img = ctx.getImageData(0, 0, oc.width, oc.height);
+            const d = img.data;
+            let litPixels = 0;
+            let upperRampPixels = 0; // green/yellow/teal pixels where G >= 85 and G > B * 0.85
+            let sumGMinusB = 0;
+            for (let i = 0; i < d.length; i += 4) {
+              const r = d[i], g = d[i + 1], b = d[i + 2];
+              const mx = Math.max(r, g, b);
+              if (mx >= 28) {
+                litPixels++;
+                sumGMinusB += g - b;
+                if (g >= 85 && g >= b * 0.85) upperRampPixels++;
+              }
+            }
+            return {
+              width: oc.width,
+              height: oc.height,
+              data: d,
+              litPixels,
+              upperRampPixels,
+              upperRampFrac: litPixels > 0 ? upperRampPixels / litPixels : 0,
+              meanGMinusB: litPixels > 0 ? sumGMinusB / litPixels : 0,
+              dataUrl: includePng ? canvas.toDataURL('image/png') : '',
+              vs: pl.getViewState(),
+            };
+          };
+
+          const compareBlockMeansRgb = (
+            a: { width: number; height: number; data: Uint8ClampedArray },
+            b: { width: number; height: number; data: Uint8ClampedArray },
+            gridX = 15,
+            gridY = 10
+          ) => {
+            const diffs: number[] = [];
+            for (let gy = 0; gy < gridY; gy++) {
+              const y0 = Math.floor((gy * a.height) / gridY);
+              const y1 = Math.floor(((gy + 1) * a.height) / gridY);
+              for (let gx = 0; gx < gridX; gx++) {
+                const x0 = Math.floor((gx * a.width) / gridX);
+                const x1 = Math.floor(((gx + 1) * a.width) / gridX);
+                let ar = 0, ag = 0, ab = 0, br = 0, bg = 0, bb = 0, n = 0, lit = 0;
+                for (let y = y0; y < y1; y++) {
+                  for (let x = x0; x < x1; x++) {
+                    const o = (y * a.width + x) * 4;
+                    ar += a.data[o]; ag += a.data[o + 1]; ab += a.data[o + 2];
+                    br += b.data[o]; bg += b.data[o + 1]; bb += b.data[o + 2];
+                    if (Math.max(a.data[o], a.data[o + 1], a.data[o + 2], b.data[o], b.data[o + 1], b.data[o + 2]) >= 25) {
+                      lit++;
+                    }
+                    n++;
+                  }
+                }
+                if (n > 0 && lit >= n * 0.05) {
+                  const dr = Math.abs(ar - br) / n;
+                  const dg = Math.abs(ag - bg) / n;
+                  const db = Math.abs(ab - bb) / n;
+                  diffs.push((dr + dg + db) / 3);
+                }
+              }
+            }
+            diffs.sort((x, y) => x - y);
+            const meanDiff = diffs.length > 0 ? diffs.reduce((s, v) => s + v, 0) / diffs.length : 0;
+            const p95Diff = diffs.length > 0 ? diffs[Math.min(diffs.length - 1, Math.floor(diffs.length * 0.95))] : 0;
+            return { activeBlocks: diffs.length, meanStepDiff: meanDiff, p95StepDiff: p95Diff };
+          };
+
+          // ===================================================================
+          // 1. Zero-config `Deepgraph.create(stage, { url })` on `shop_sales` (`revenue`)
+          // ===================================================================
+          const shopPlot = await Deepgraph.create(stage, {
+            url: uShopRev,
+            powerPreference: p,
+          });
+          // Immediate `getViewState()` check right after `await Deepgraph.create` resolves (0 Frame-1 flash!):
+          const shopImmediateVs = shopPlot.getViewState();
+          const shopImmediateEnc = shopPlot.getEncoding();
+
+          const panel = new ControlsPanel(shopPlot);
+          panel.rebuild(shopPlot.getMetadata()!, false);
+          const legendEl = document.getElementById('categorical-legend')!;
+          const shopLegendInitial = {
+            display: legendEl.style.display,
+            hasBar: Boolean(legendEl.querySelector('.dg-numeric-legend-bar')),
+            minText: legendEl.querySelector('.dg-numeric-legend-min')?.textContent ?? '',
+            maxText: legendEl.querySelector('.dg-numeric-legend-max')?.textContent ?? '',
+          };
+
+          await waitPlotIdle(shopPlot, true);
+          const shopDensitySettled = shopPlot.getDensityInfo();
+          const shopAfterMetrics = captureCanvasMetricsAndPng(shopPlot, wantProof);
+
+          // Rule 4: Zoom in, pan, apply & clear filters -> `[colorMin, colorMax]` MUST have 0 delta!
+          const baseMin = shopImmediateVs.colorMin;
+          const baseMax = shopImmediateVs.colorMax;
+          const vp0 = shopPlot.getViewport();
+          shopPlot.setViewport({ x: 50, y: 70, zoom: vp0.zoom * 4.5 });
+          await waitPlotIdle(shopPlot, false);
+          const vsZoomed = shopPlot.getViewState();
+          shopPlot.setViewport({ x: 22, y: 70, zoom: vp0.zoom * 8.0 });
+          await waitPlotIdle(shopPlot, false);
+          const vsPanned = shopPlot.getViewState();
+          shopPlot.setFilter({ ranges: { items: [1, 4] } });
+          await waitPlotIdle(shopPlot, false);
+          const vsFiltered = shopPlot.getViewState();
+          await shopPlot.setFilteredRowIds(Uint32Array.from({ length: 5000 }, (_, i) => i + 1));
+          const vsRowIdFiltered = shopPlot.getViewState();
+          await shopPlot.setFilteredRowIds(null);
+          shopPlot.setFilter(null);
+          shopPlot.fitView();
+          await waitPlotIdle(shopPlot, true);
+          const vsRestored = shopPlot.getViewState();
+          const maxNavDomainDelta = Math.max(
+            Math.abs(vsZoomed.colorMin - baseMin),
+            Math.abs(vsZoomed.colorMax - baseMax),
+            Math.abs(vsPanned.colorMin - baseMin),
+            Math.abs(vsPanned.colorMax - baseMax),
+            Math.abs(vsFiltered.colorMin - baseMin),
+            Math.abs(vsFiltered.colorMax - baseMax),
+            Math.abs(vsRowIdFiltered.colorMin - baseMin),
+            Math.abs(vsRowIdFiltered.colorMax - baseMax),
+            Math.abs(vsRestored.colorMin - baseMin),
+            Math.abs(vsRestored.colorMax - baseMax)
+          );
+
+          // Capture "Before (`[stats.min, stats.max]`)" on `shop_sales` `revenue`:
+          const revStat = shopPlot.getMetadata()!.stats.revenue as { min: number; max: number };
+          shopPlot.setEncoding({
+            color: { field: 'revenue', scale: 'viridis', domain: [revStat.min, revStat.max] },
+          });
+          await waitPlotIdle(shopPlot, true);
+          const shopBeforeMetrics = captureCanvasMetricsAndPng(shopPlot, wantProof);
+
+          // Rule 3: `99.5%`-zeros column (`rare_rebate`, `[0..500]`) via `ControlsPanel` `'Color By'` dropdown
+          //         -> auto fallback to `[0, 500]` and bright upper-ramp Viridis green-yellow pixels at `(50, 86)`!
+          const gui = panel.getGui()!;
+          const colorByCtrl = gui
+            .controllersRecursive()
+            .find((c: any) => c._name === 'Color By');
+          colorByCtrl?.setValue('rare_rebate');
+          await waitPlotIdle(shopPlot, true);
+          panel.refreshLegend();
+          const rareRebateMetrics = captureCanvasMetricsAndPng(shopPlot, wantProof);
+          const rareRebateLegend = {
+            minText: legendEl.querySelector('.dg-numeric-legend-min')?.textContent ?? '',
+            maxText: legendEl.querySelector('.dg-numeric-legend-max')?.textContent ?? '',
+          };
+          // Scan the rendered `99.5%`-zeros map for bright upper-ramp Viridis green-yellow pixels (`G >= 140 && G - B >= 50`):
+          let peakRebateG = 0;
+          let peakRebateGMinusB = -999;
+          let brightRebatePixels = 0;
+          {
+            const dReb = rareRebateMetrics.data;
+            for (let o = 0; o < dReb.length; o += 4) {
+              const g = dReb[o + 1];
+              const b = dReb[o + 2];
+              if (g > peakRebateG) peakRebateG = g;
+              if (g - b > peakRebateGMinusB) peakRebateGMinusB = g - b;
+              if (g >= 100 && g - b >= 60) brightRebatePixels++;
+            }
+          }
+
+          // Rule 5:
+          // (a) Switch back to `revenue` (auto `[p01, p99]`), verify `setEncoding(getEncoding())` idempotency,
+          //     then switch `sampleGain: 'local' -> false` -> auto domain switches to `[revStat.min, revStat.max]` & `'exact'`!
+          shopPlot.setEncoding({ color: 'revenue' });
+          await waitPlotIdle(shopPlot, true);
+          shopPlot.setEncoding(shopPlot.getEncoding());
+          const vsAfterIdempotent = shopPlot.getViewState();
+
+          shopPlot.setEncoding({ opticalTone: { fluxModel: { sampleGain: false } } });
+          await waitPlotIdle(shopPlot, true);
+          const vsSmoothAuto = shopPlot.getViewState();
+          const densitySmoothAuto = shopPlot.getDensityInfo();
+
+          // (b) Manually clipped `domain: [baseMin, baseMax]` in smooth `sampleGain: false` -> `'estimate' / 'clipped_color_domain'`!
+          shopPlot.setEncoding({
+            color: { field: 'revenue', scale: 'viridis', domain: [baseMin, baseMax] },
+            opticalTone: { fluxModel: { sampleGain: false } },
+          });
+          await waitPlotIdle(shopPlot, true);
+          const densitySmoothClipped = shopPlot.getDensityInfo();
+
+          // (c) Clear user domain by switching `rare_rebate -> revenue` back in `sampleGain: 'local'` -> restores `[baseMin, baseMax]`,
+          //     then switch to `Mode 2` (`aggregation: 'mean_field'`) -> auto domain switches to `[revStat.min, revStat.max]`!
+          shopPlot.setEncoding({
+            color: 'rare_rebate',
+            opticalTone: { fluxModel: { sampleGain: 'local' } },
+          });
+          shopPlot.setEncoding({ color: 'revenue' });
+          const vsRestoredAutoP99 = shopPlot.getViewState();
+          shopPlot.setEncoding({ aggregation: 'mean_field' });
+          await waitPlotIdle(shopPlot, true);
+          const vsMode2Auto = shopPlot.getViewState();
+          const densityMode2Auto = shopPlot.getDensityInfo();
+
+          // (d) Empirical `Mode 2` (`mean_field`) loaded-vs-area RGB block parity on `shop_sales` `revenue`
+          //     for BOTH `[stats.min, stats.max]` AND clipped `[p01, p99]`:
+          shopPlot.setViewOptions({ detailOffset: 0 }); // Z=0 points + Z=1 `"area"` sums!
+          await waitPlotIdle(shopPlot, true);
+          const mode2MinMaxArea = captureCanvasMetricsAndPng(shopPlot, false);
+          shopPlot.setViewOptions({ detailOffset: 4 }); // 100% of all Z=0..3 rows loaded!
+          await waitPlotIdle(shopPlot, false);
+          const mode2MinMaxFull = captureCanvasMetricsAndPng(shopPlot, false);
+          const mode2MinMaxParity = compareBlockMeansRgb(mode2MinMaxArea, mode2MinMaxFull);
+
+          shopPlot.setEncoding({
+            color: { field: 'revenue', scale: 'viridis', domain: [baseMin, baseMax] },
+            aggregation: 'mean_field',
+          });
+          shopPlot.setViewOptions({ detailOffset: 0 });
+          await waitPlotIdle(shopPlot, true);
+          const densityMode2ClippedP99 = shopPlot.getDensityInfo();
+          const mode2P99Area = captureCanvasMetricsAndPng(shopPlot, false);
+          shopPlot.setViewOptions({ detailOffset: 4 });
+          await waitPlotIdle(shopPlot, false);
+          const mode2P99Full = captureCanvasMetricsAndPng(shopPlot, false);
+          const mode2P99Parity = compareBlockMeansRgb(mode2P99Area, mode2P99Full);
+
+          // (e) `ControlsPanel` non-Gaia `Mode` & `True-Light Flux` GUI round-trip + slider lock:
+          shopPlot.setViewOptions({ detailOffset: 2 });
+          const guiModeInitial = String(
+            gui.controllersRecursive().find((c: any) => c._name === 'Mode')?.getValue() ?? ''
+          );
+          const trueLightCtrl = gui
+            .controllersRecursive()
+            .find((c: any) => c._name === 'True-Light Flux');
+          trueLightCtrl?.setValue(true);
+          colorByCtrl?.setValue('rare_rebate');
+          colorByCtrl?.setValue('revenue');
+          trueLightCtrl?.setValue(false);
+          await waitPlotIdle(shopPlot, true);
+          const guiUncheckedVs = shopPlot.getViewState();
+          trueLightCtrl?.setValue(true);
+          await waitPlotIdle(shopPlot, true);
+          const guiRecheckedVs = shopPlot.getViewState();
+          const colorMaxCtrl = gui
+            .controllersRecursive()
+            .find((c: any) => c._name === 'Color Max');
+          colorMaxCtrl?.setValue(500);
+          trueLightCtrl?.setValue(false);
+          const guiSliderLockedVs = shopPlot.getViewState();
+
+          panel.destroy();
+          shopPlot.destroy();
+
+          // ===================================================================
+          // 2. Lazy categorical -> numeric switch (`department -> revenue` without domain)
+          //    + rapid overlapping worker decode race (`items -> rare_rebate -> { items, domain: [2, 6] }`)
+          // ===================================================================
+          const catPlot = await Deepgraph.create(stage, {
+            url: uShopCat,
+            powerPreference: p,
+          });
+          const catInitVs = catPlot.getViewState();
+          await waitPlotIdle(catPlot, true);
+          catPlot.setEncoding({ color: 'revenue' });
+          await waitPlotIdle(catPlot, true);
+          const catLazyRevVs = catPlot.getViewState();
+          // Rapid overlapping switch while `0/0/0` `items` & `rare_rebate` decodes are still in flight:
+          catPlot.setEncoding({ color: 'items' });
+          catPlot.setEncoding({ color: 'rare_rebate' });
+          catPlot.setEncoding({ color: { field: 'items', domain: [2, 6] } });
+          await waitPlotIdle(catPlot, true);
+          const catOverlapLockedVs = catPlot.getViewState();
+          // Superseded `load()` during `0/0/0` quantile pre-resolution MUST NOT mutate live `viewState`:
+          const pSup = catPlot.load(uShopRev);
+          const pWin = catPlot.load(uShopCat, {
+            encoding: { pipeline: 'cartesian', color: 'department' },
+          });
+          let supErrName = '';
+          try {
+            await pSup;
+          } catch (err: any) {
+            supErrName = err?.name || String(err);
+          }
+          await pWin;
+          const catWinnerVs = catPlot.getViewState();
+          catPlot.destroy();
+
+          // ===================================================================
+          // 3. Real `lmsys_light.arrowtiles` (`2,835,490` rows): zero-config `num_of_tokens` & lazy `turn`
+          // ===================================================================
+          let lmsysCheck: any = null;
+          if (uLmsys) {
+            const lmPlot = await Deepgraph.create(stage, {
+              url: uLmsys,
+              powerPreference: p,
+            });
+            const lmImmediateVs = lmPlot.getViewState();
+            const lmPanel = new ControlsPanel(lmPlot);
+            lmPanel.rebuild(lmPlot.getMetadata()!, false);
+            const lmLegendEl = document.getElementById('categorical-legend')!;
+            const lmLegendInitial = {
+              display: lmLegendEl.style.display,
+              hasBar: Boolean(lmLegendEl.querySelector('.dg-numeric-legend-bar')),
+              minText: lmLegendEl.querySelector('.dg-numeric-legend-min')?.textContent ?? '',
+              maxText: lmLegendEl.querySelector('.dg-numeric-legend-max')?.textContent ?? '',
+            };
+            await waitPlotIdle(lmPlot, true);
+            const lmDensitySettled = lmPlot.getDensityInfo();
+            const lmAfterMetrics = captureCanvasMetricsAndPng(lmPlot, wantProof);
+
+            // Capture Before (`[1, 8113]` min..max) on `lmsys_light` `num_of_tokens`:
+            lmPlot.setEncoding({
+              color: { field: 'num_of_tokens', scale: 'viridis', domain: [1, 8113] },
+            });
+            await waitPlotIdle(lmPlot, true);
+            const lmBeforeMetrics = captureCanvasMetricsAndPng(lmPlot, wantProof);
+
+            // Lazy switch `clusters_14 -> turn` (no explicit domain -> resolves 0/0/0 `[1, ~48]`):
+            lmPlot.setEncoding({ color: 'clusters_14' });
+            await waitPlotIdle(lmPlot, true);
+            lmPlot.setEncoding({ color: 'turn' });
+            await waitPlotIdle(lmPlot, true);
+            const lmLazyTurnVs = lmPlot.getViewState();
+            lmPanel.refreshLegend();
+            const lmTurnLegendMax =
+              lmLegendEl.querySelector('.dg-numeric-legend-max')?.textContent ?? '';
+
+            // Mode 2 (`mean_field`) parity on `lmsys_light` `num_of_tokens` (`Z=0 + area` vs `Z=0..2 + area`):
+            lmPlot.setEncoding({
+              color: {
+                field: 'num_of_tokens',
+                scale: 'viridis',
+                domain: [lmImmediateVs.colorMin, lmImmediateVs.colorMax],
+              },
+              aggregation: 'mean_field',
+            });
+            lmPlot.setViewOptions({ detailOffset: -1 });
+            await waitPlotIdle(lmPlot, true);
+            const lmMode2Z0 = captureCanvasMetricsAndPng(lmPlot, false);
+            lmPlot.setViewOptions({ detailOffset: 2 });
+            await waitPlotIdle(lmPlot, true);
+            const lmMode2Z2 = captureCanvasMetricsAndPng(lmPlot, false);
+            const lmMode2P99Parity = compareBlockMeansRgb(lmMode2Z0, lmMode2Z2);
+
+            lmPanel.destroy();
+            lmPlot.destroy();
+
+            lmsysCheck = {
+              immediateVs: lmImmediateVs,
+              legendInitial: lmLegendInitial,
+              densitySettled: lmDensitySettled,
+              beforeUpperFrac: lmBeforeMetrics.upperRampFrac,
+              afterUpperFrac: lmAfterMetrics.upperRampFrac,
+              beforeMeanGMinusB: lmBeforeMetrics.meanGMinusB,
+              afterMeanGMinusB: lmAfterMetrics.meanGMinusB,
+              beforePng: lmBeforeMetrics.dataUrl,
+              afterPng: lmAfterMetrics.dataUrl,
+              lazyTurnVs: lmLazyTurnVs,
+              turnLegendMax: lmTurnLegendMax,
+              mode2P99Parity: lmMode2P99Parity,
+            };
+          }
+
+          // ===================================================================
+          // 4. `fallbackImage` live render in `#fallback-stage` when `navigator.gpu` is disabled
+          // ===================================================================
+          const fbStage = document.getElementById('fallback-stage')!;
+          fbStage.style.display = 'block';
+          const realGpu = navigator.gpu;
+          let fbRejectedMsg = '';
+          try {
+            Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true });
+            try {
+              await Deepgraph.create(fbStage, {
+                url: uShopRev,
+                fallbackImage: {
+                  src: shopAfterMetrics.dataUrl || 'data:image/gif;base64,R0lGODlhAQABAAAAACw=',
+                  alt: 'Retail revenue static preview',
+                  message: 'WebGPU is not available in this browser. Showing a static preview.',
+                },
+              });
+            } catch (err: any) {
+              fbRejectedMsg = String(err?.message ?? err);
+            }
+          } finally {
+            Object.defineProperty(navigator, 'gpu', { value: realGpu, configurable: true });
+          }
+          const fbImg = fbStage.querySelector('.dg-webgpu-fallback img') as HTMLImageElement | null;
+          if (fbImg && !fbImg.complete) {
+            await new Promise((r) => {
+              fbImg.onload = r;
+              fbImg.onerror = r;
+            });
+          }
+          const fallbackCheck = {
+            rejectedMsg: fbRejectedMsg,
+            hasFallbackBox: Boolean(fbStage.querySelector('.dg-webgpu-fallback')),
+            canvasCount: fbStage.querySelectorAll('canvas').length,
+            messageText: fbStage.querySelector('.dg-webgpu-fallback-message')?.textContent ?? '',
+          };
+
+          return {
+            shopImmediateVs: {
+              pipeline: shopImmediateVs.pipeline,
+              sizeField: shopImmediateVs.sizeField,
+              colorField: shopImmediateVs.colorField,
+              colorMin: shopImmediateVs.colorMin,
+              colorMax: shopImmediateVs.colorMax,
+              colorMinClamped: shopImmediateVs.colorMinClamped,
+              colorMaxClamped: shopImmediateVs.colorMaxClamped,
+              formatColorDomainBounds: shopImmediateVs.formatColorDomainBounds,
+              encSize: shopImmediateEnc.size,
+            },
+            shopLegendInitial,
+            shopDensitySettled,
+            maxNavDomainDelta,
+            shopBeforeUpperFrac: shopBeforeMetrics.upperRampFrac,
+            shopAfterUpperFrac: shopAfterMetrics.upperRampFrac,
+            shopBeforeMeanGMinusB: shopBeforeMetrics.meanGMinusB,
+            shopAfterMeanGMinusB: shopAfterMetrics.meanGMinusB,
+            shopBeforePng: shopBeforeMetrics.dataUrl,
+            shopAfterPng: shopAfterMetrics.dataUrl,
+            rareRebateVs: {
+              colorMin: rareRebateMetrics.vs.colorMin,
+              colorMax: rareRebateMetrics.vs.colorMax,
+              colorMinClamped: rareRebateMetrics.vs.colorMinClamped,
+              colorMaxClamped: rareRebateMetrics.vs.colorMaxClamped,
+              formatColorDomainBounds: rareRebateMetrics.vs.formatColorDomainBounds,
+            },
+            rareRebateLegend,
+            rareRebatePng: rareRebateMetrics.dataUrl,
+            peakRebateG,
+            peakRebateGMinusB,
+            brightRebatePixels,
+            vsAfterIdempotent: [vsAfterIdempotent.colorMin, vsAfterIdempotent.colorMax],
+            vsSmoothAuto: [vsSmoothAuto.colorMin, vsSmoothAuto.colorMax],
+            densitySmoothAuto,
+            densitySmoothClipped,
+            vsRestoredAutoP99: [vsRestoredAutoP99.colorMin, vsRestoredAutoP99.colorMax],
+            vsMode2Auto: [vsMode2Auto.colorMin, vsMode2Auto.colorMax],
+            densityMode2Auto,
+            densityMode2ClippedP99,
+            mode2MinMaxParity,
+            mode2P99Parity,
+            guiCheck: {
+              modeInitial: guiModeInitial,
+              uncheckedPipeline: guiUncheckedVs.pipeline,
+              uncheckedBounds: [guiUncheckedVs.colorMin, guiUncheckedVs.colorMax],
+              recheckedPipeline: guiRecheckedVs.pipeline,
+              recheckedBounds: [guiRecheckedVs.colorMin, guiRecheckedVs.colorMax],
+              sliderLockedPipeline: guiSliderLockedVs.pipeline,
+              sliderLockedMax: guiSliderLockedVs.colorMax,
+            },
+            catInitField: catInitVs.colorField,
+            catLazyRevBounds: [catLazyRevVs.colorMin, catLazyRevVs.colorMax],
+            catLazyRevFormatted: catLazyRevVs.formatColorDomainBounds,
+            catOverlapLocked: [
+              catOverlapLockedVs.colorField,
+              catOverlapLockedVs.colorMin,
+              catOverlapLockedVs.colorMax,
+            ],
+            supersededLoadCheck: {
+              errName: supErrName,
+              winnerPipeline: catWinnerVs.pipeline,
+              winnerColorField: catWinnerVs.colorField,
+            },
+            lmsysCheck,
+            fallbackCheck,
+          };
+        },
+        {
+          uShopRev: urlShopRev,
+          uShopCat: urlShopCat,
+          uLmsys: urlLmsys,
+          p: pref,
+          wantProof: Boolean(proofOutPath),
+        }
+      );
+
+      // Verify `0` duplicate HTTP Range downloads for tile `0/0/0`'s `revenue` piece on `shop_part3_rev.arrowtiles`!
+      const shopRevRequests = rangeSrv
+        .getLogs('shop_part3_rev.arrowtiles')
+        .filter((r) => r.end > revTopPiece.start && r.start < revTopPiece.end);
+
+      console.log(
+        '[Part 3 Defaults & 1%..99% Quantiles Summary]',
+        JSON.stringify({
+          shopExactP01: Number(shopDefaultRev.revenueExactP01.toFixed(2)),
+          shopExactP99: Number(shopDefaultRev.revenueExactP99.toFixed(2)),
+          shopResolved: [part3Result.shopImmediateVs.colorMin, part3Result.shopImmediateVs.colorMax],
+          shopLegend: part3Result.shopLegendInitial,
+          shopRevTopPieceDownloads: shopRevRequests.length,
+          maxNavDomainDelta: part3Result.maxNavDomainDelta,
+          shopBeforeAfterUpperFrac: [
+            Number(part3Result.shopBeforeUpperFrac.toFixed(4)),
+            Number(part3Result.shopAfterUpperFrac.toFixed(4)),
+          ],
+          rareRebate: {
+            bounds: [part3Result.rareRebateVs.colorMin, part3Result.rareRebateVs.colorMax],
+            peakRebateG: part3Result.peakRebateG,
+            peakRebateGMinusB: part3Result.peakRebateGMinusB,
+          },
+          mode2MinMaxParity: part3Result.mode2MinMaxParity,
+          mode2P99Parity: part3Result.mode2P99Parity,
+          lmsys: part3Result.lmsysCheck
+            ? {
+                resolvedTokens: [
+                  part3Result.lmsysCheck.immediateVs.colorMin,
+                  part3Result.lmsysCheck.immediateVs.colorMax,
+                ],
+                legend: part3Result.lmsysCheck.legendInitial,
+                lazyTurn: [
+                  part3Result.lmsysCheck.lazyTurnVs.colorMin,
+                  part3Result.lmsysCheck.lazyTurnVs.colorMax,
+                ],
+                beforeAfterUpperFrac: [
+                  Number(part3Result.lmsysCheck.beforeUpperFrac.toFixed(4)),
+                  Number(part3Result.lmsysCheck.afterUpperFrac.toFixed(4)),
+                ],
+                mode2P99Parity: part3Result.lmsysCheck.mode2P99Parity,
+              }
+            : null,
+        })
+      );
+
+      // 1. Assert zero-config `shop_sales` (`revenue`) starts in new look + `<= 10%` of exact `[p01, p99]` + `1` download of `0/0/0` lane:
+      expect(shopRevRequests.length).toBe(1);
+      expect(part3Result.shopImmediateVs.pipeline).toBe('optical');
+      expect(part3Result.shopImmediateVs.sizeField).toBe('');
+      expect(part3Result.shopImmediateVs.encSize).toBeNull();
+      expect(part3Result.shopDensitySettled).toMatchObject({
+        kind: 'exact',
+        reason: 'area_counts_and_sums',
+        totalRows: 180_000,
+      });
+      const shopP01Err =
+        Math.abs(part3Result.shopImmediateVs.colorMin - shopDefaultRev.revenueExactP01) /
+        Math.max(1, shopDefaultRev.revenueExactP01);
+      const shopP99Err =
+        Math.abs(part3Result.shopImmediateVs.colorMax - shopDefaultRev.revenueExactP99) /
+        Math.max(1, shopDefaultRev.revenueExactP99);
+      expect(shopP01Err).toBeLessThanOrEqual(0.1);
+      expect(shopP99Err).toBeLessThanOrEqual(0.1);
+      expect(part3Result.shopImmediateVs.colorMaxClamped).toBe(true);
+      expect(part3Result.shopLegendInitial.display).toBe('block');
+      expect(part3Result.shopLegendInitial.hasBar).toBe(true);
+      expect(part3Result.shopLegendInitial.maxText).toContain('and more');
+      expect(part3Result.shopAfterUpperFrac).toBeGreaterThan(
+        part3Result.shopBeforeUpperFrac + 0.035
+      );
+      expect(part3Result.shopAfterMeanGMinusB).toBeGreaterThan(
+        part3Result.shopBeforeMeanGMinusB + 10.0
+      );
+
+      // 2. Assert Rule 4 (`0` delta across zoom, pan & filters, lazy categorical -> numeric switch, idempotency):
+      expect(part3Result.maxNavDomainDelta).toBe(0);
+      expect(part3Result.vsAfterIdempotent).toEqual([
+        part3Result.shopImmediateVs.colorMin,
+        part3Result.shopImmediateVs.colorMax,
+      ]);
+      expect(part3Result.catInitField).toBe('department');
+      expect(part3Result.catLazyRevBounds).toEqual([
+        part3Result.shopImmediateVs.colorMin,
+        part3Result.shopImmediateVs.colorMax,
+      ]);
+      expect(part3Result.catLazyRevFormatted[1]).toContain('and more');
+      expect(part3Result.catOverlapLocked).toEqual(['items', 2, 6]);
+      expect(part3Result.supersededLoadCheck).toEqual({
+        errName: 'AbortError',
+        winnerPipeline: 'cartesian',
+        winnerColorField: 'department',
+      });
+      expect(part3Result.guiCheck.modeInitial).toBe('Chart Mode');
+      expect(part3Result.guiCheck.uncheckedPipeline).toBe('cartesian');
+      expect(part3Result.guiCheck.uncheckedBounds[0]).toBeCloseTo(shopDefaultRev.revenueMin, 3);
+      expect(part3Result.guiCheck.uncheckedBounds[1]).toBeCloseTo(shopDefaultRev.revenueMax, 3);
+      expect(part3Result.guiCheck.recheckedPipeline).toBe('optical');
+      expect(part3Result.guiCheck.recheckedBounds).toEqual([
+        part3Result.shopImmediateVs.colorMin,
+        part3Result.shopImmediateVs.colorMax,
+      ]);
+      expect(part3Result.guiCheck.sliderLockedPipeline).toBe('cartesian');
+      expect(part3Result.guiCheck.sliderLockedMax).toBe(500);
+
+      // 3. Assert Rule 3 (`99.5%`-zeros fallback to `[0, 500]` + clear upper-ramp Viridis green-yellow dots):
+      expect(part3Result.rareRebateVs.colorMin).toBe(0);
+      expect(part3Result.rareRebateVs.colorMax).toBe(500);
+      expect(part3Result.rareRebateVs.colorMinClamped).toBe(false);
+      expect(part3Result.rareRebateVs.colorMaxClamped).toBe(false);
+      expect(part3Result.rareRebateLegend).toEqual({ minText: '0', maxText: '500' });
+      expect(part3Result.peakRebateG).toBeGreaterThan(120);
+      expect(part3Result.peakRebateGMinusB).toBeGreaterThan(80);
+      expect(part3Result.brightRebatePixels).toBeGreaterThan(40);
+
+      // 4. Assert Rule 5 (`sampleGain: false` & `Mode 2` `mean_field` integrity):
+      expect(part3Result.vsSmoothAuto[0]).toBeCloseTo(shopDefaultRev.revenueMin, 3);
+      expect(part3Result.vsSmoothAuto[1]).toBeCloseTo(shopDefaultRev.revenueMax, 3);
+      expect(part3Result.densitySmoothAuto).toMatchObject({
+        kind: 'exact',
+        reason: 'area_counts_and_sums',
+      });
+      expect(part3Result.densitySmoothClipped).toMatchObject({
+        kind: 'estimate',
+        reason: 'clipped_color_domain',
+      });
+      expect(part3Result.vsRestoredAutoP99).toEqual([
+        part3Result.shopImmediateVs.colorMin,
+        part3Result.shopImmediateVs.colorMax,
+      ]);
+      expect(part3Result.vsMode2Auto[0]).toBeCloseTo(shopDefaultRev.revenueMin, 3);
+      expect(part3Result.vsMode2Auto[1]).toBeCloseTo(shopDefaultRev.revenueMax, 3);
+      expect(part3Result.densityMode2Auto).toMatchObject({
+        kind: 'exact',
+        reason: 'area_counts_and_sums',
+      });
+      // Manually clipped `[p01, p99]` in `Mode 2` (`mean_field`) shifts block means (`~7-9 / 255` steps)
+      // because 32x32 area cells average outliers across multi-pixel cells before resolve clamping -> `'estimate' / 'clipped_color_domain'`!
+      expect(part3Result.densityMode2ClippedP99).toMatchObject({
+        kind: 'estimate',
+        reason: 'clipped_color_domain',
+      });
+      expect(part3Result.mode2MinMaxParity.meanStepDiff).toBeLessThanOrEqual(2.5);
+      expect(part3Result.mode2P99Parity.meanStepDiff).toBeGreaterThan(
+        part3Result.mode2MinMaxParity.meanStepDiff
+      );
+      expect(part3Result.mode2P99Parity.meanStepDiff).toBeLessThanOrEqual(12.0);
+
+      // 5. Assert real `lmsys_light.arrowtiles` (`2,835,490` rows, exact `num_of_tokens` `[1, 606]`, `turn` `[1, 45]`):
+      if (part3Result.lmsysCheck) {
+        const lm = part3Result.lmsysCheck;
+        expect(lm.immediateVs.pipeline).toBe('optical');
+        expect(lm.immediateVs.sizeField).toBe('');
+        expect(lm.densitySettled).toMatchObject({
+          kind: 'exact',
+          reason: 'area_counts_and_sums',
+          totalRows: 2_835_490,
+        });
+        expect(Math.abs(lm.immediateVs.colorMin - 1) / 1).toBeLessThanOrEqual(0.1);
+        expect(Math.abs(lm.immediateVs.colorMax - 606) / 606).toBeLessThanOrEqual(0.1);
+        expect(lm.legendInitial.display).toBe('block');
+        expect(lm.legendInitial.hasBar).toBe(true);
+        expect(lm.legendInitial.maxText).toBe(`${lm.immediateVs.colorMax} and more`);
+        expect(lm.afterUpperFrac).toBeGreaterThan(lm.beforeUpperFrac + 0.02);
+        expect(lm.afterMeanGMinusB).toBeGreaterThan(lm.beforeMeanGMinusB + 10.0);
+        expect(Math.abs(lm.lazyTurnVs.colorMin - 1) / 1).toBeLessThanOrEqual(0.1);
+        expect(Math.abs(lm.lazyTurnVs.colorMax - 45) / 45).toBeLessThanOrEqual(0.1);
+        expect(lm.turnLegendMax).toBe(`${lm.lazyTurnVs.colorMax} and more`);
+        expect(lm.mode2P99Parity.meanStepDiff).toBeLessThanOrEqual(12.0);
+      }
+
+      // 6. Assert `fallbackImage` check:
+      expect(part3Result.fallbackCheck.rejectedMsg).toContain('WebGPU is not supported');
+      expect(part3Result.fallbackCheck.hasFallbackBox).toBe(true);
+      expect(part3Result.fallbackCheck.canvasCount).toBe(0);
+      expect(part3Result.fallbackCheck.messageText).toBe(
+        'WebGPU is not available in this browser. Showing a static preview.'
+      );
+
+      // Optional 6-panel Before/After live WebGPU visual proof composition:
+      if (proofOutPath && part3Result.lmsysCheck) {
+        const fbShotBuf = await page.locator('#fallback-stage').screenshot({ type: 'png' });
+        const fbShotDataUrl = `data:image/png;base64,${fbShotBuf.toString('base64')}`;
+
+        const sheetB64 = await page.evaluate(
+          async ({ panels, titleText }) => {
+            const loadImg = (src: string) =>
+              new Promise<HTMLImageElement>((resolve, reject) => {
+                const im = new Image();
+                im.onload = () => resolve(im);
+                im.onerror = reject;
+                im.src = src;
+              });
+
+            const W = 1320;
+            const H = 1480;
+            const c = document.createElement('canvas');
+            c.width = W;
+            c.height = H;
+            const ctx = c.getContext('2d')!;
+            ctx.fillStyle = '#090c10';
+            ctx.fillRect(0, 0, W, H);
+
+            ctx.fillStyle = '#f0f6fc';
+            ctx.font = 'bold 21px system-ui, -apple-system, sans-serif';
+            ctx.fillText(titleText, 28, 38);
+            ctx.fillStyle = '#8b949e';
+            ctx.font = '13px monospace';
+            ctx.fillText(
+              'Live Intel iGPU WebGPU captures — 0 file-format changes, top-tile (0/0/0) quantile_cont(0.01..0.99) + Rule 3/4/5 & fallbackImage',
+              28,
+              60
+            );
+
+            const drawViridisLegendOverlay = (
+              px: number,
+              py: number,
+              pw: number,
+              ph: number,
+              field: string,
+              loLabel: string,
+              hiLabel: string
+            ) => {
+              const boxW = 196;
+              const boxH = 56;
+              const bx = px + pw - boxW - 12;
+              const by = py + ph - boxH - 12;
+              ctx.fillStyle = 'rgba(10, 13, 18, 0.84)';
+              ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.roundRect(bx, by, boxW, boxH, 6);
+              ctx.fill();
+              ctx.stroke();
+
+              ctx.fillStyle = '#f0f6fc';
+              ctx.font = 'bold 11px monospace';
+              ctx.fillText(field, bx + 10, by + 16);
+
+              const grad = ctx.createLinearGradient(bx + 10, 0, bx + boxW - 10, 0);
+              grad.addColorStop(0.0, '#440154');
+              grad.addColorStop(0.25, '#3b528b');
+              grad.addColorStop(0.5, '#21918c');
+              grad.addColorStop(0.75, '#5ec962');
+              grad.addColorStop(1.0, '#fde725');
+              ctx.fillStyle = grad;
+              ctx.fillRect(bx + 10, by + 23, boxW - 20, 11);
+              ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+              ctx.strokeRect(bx + 10, by + 23, boxW - 20, 11);
+
+              ctx.fillStyle = '#dbe2ef';
+              ctx.font = '10.5px monospace';
+              ctx.fillText(loLabel, bx + 10, by + 48);
+              const rw = ctx.measureText(hiLabel).width;
+              ctx.fillText(hiLabel, bx + boxW - 10 - rw, by + 48);
+            };
+
+            const cellW = 616;
+            const imgH = 396;
+            const headerH = 44;
+            for (let idx = 0; idx < panels.length; idx++) {
+              const col = idx % 2;
+              const row = Math.floor(idx / 2);
+              const x = 28 + col * (cellW + 32);
+              const y = 82 + row * (imgH + headerH + 22);
+              const p = panels[idx];
+
+              ctx.fillStyle = '#161b22';
+              ctx.strokeStyle = '#30363d';
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.roundRect(x, y, cellW, headerH + imgH, 8);
+              ctx.fill();
+              ctx.stroke();
+
+              ctx.fillStyle = p.accent || '#58a6ff';
+              ctx.font = 'bold 14px system-ui, -apple-system, sans-serif';
+              ctx.fillText(p.title, x + 12, y + 19);
+              ctx.fillStyle = '#9ca3af';
+              ctx.font = '11.5px monospace';
+              ctx.fillText(p.subtitle, x + 12, y + 36);
+
+              const im = await loadImg(p.src);
+              ctx.drawImage(im, x + 2, y + headerH, cellW - 4, imgH - 2);
+
+              if (p.legend) {
+                drawViridisLegendOverlay(
+                  x + 2,
+                  y + headerH,
+                  cellW - 4,
+                  imgH - 2,
+                  p.legend.field,
+                  p.legend.lo,
+                  p.legend.hi
+                );
+              }
+            }
+
+            return c.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
+          },
+          {
+            titleText:
+              'Deepgraph Part 3 — Default Density View, 1%–99% Colour Scaling & WebGPU Fallback',
+            panels: [
+              {
+                title: '1A. Before — LMSys num_of_tokens ([min, max] = [1, 8113])',
+                subtitle: '2.84M rows: 8,113-token outliers compress 99% of prompts into dark purple',
+                accent: '#f85149',
+                src: part3Result.lmsysCheck.beforePng,
+                legend: { field: 'num_of_tokens', lo: '1', hi: '8113' },
+              },
+              {
+                title: `1B. After — Zero-Config Deepgraph.create({ url }) ([${part3Result.lmsysCheck.immediateVs.colorMin}, ${part3Result.lmsysCheck.immediateVs.colorMax}])`,
+                subtitle: `Top-tile 1%..99% (exact 99% = 606) + "${part3Result.lmsysCheck.immediateVs.formatColorDomainBounds[1]}" legend`,
+                accent: '#3fb950',
+                src: part3Result.lmsysCheck.afterPng,
+                legend: {
+                  field: 'num_of_tokens',
+                  lo: part3Result.lmsysCheck.immediateVs.formatColorDomainBounds[0],
+                  hi: part3Result.lmsysCheck.immediateVs.formatColorDomainBounds[1],
+                },
+              },
+              {
+                title: `2A. Before — shop_sales revenue ([min, max] = [${Math.round(shopDefaultRev.revenueMin)}, ${Math.round(shopDefaultRev.revenueMax)}])`,
+                subtitle: '180k rows: $18k wholesale outliers squash everyday store revenue to purple',
+                accent: '#f85149',
+                src: part3Result.shopBeforePng,
+                legend: {
+                  field: 'revenue',
+                  lo: String(Math.round(shopDefaultRev.revenueMin)),
+                  hi: String(Math.round(shopDefaultRev.revenueMax)),
+                },
+              },
+              {
+                title: `2B. After — Zero-Config Deepgraph.create({ url }) ([${part3Result.shopImmediateVs.formatColorDomainBounds[0]}, ${part3Result.shopImmediateVs.formatColorDomainBounds[1]}])`,
+                subtitle: `Top-tile 1%..99% (exact 99% = ${shopDefaultRev.revenueExactP99.toFixed(1)}) reveals store & metro gradient`,
+                accent: '#3fb950',
+                src: part3Result.shopAfterPng,
+                legend: {
+                  field: 'revenue',
+                  lo: part3Result.shopImmediateVs.formatColorDomainBounds[0],
+                  hi: part3Result.shopImmediateVs.formatColorDomainBounds[1],
+                },
+              },
+              {
+                title: '3A. Rule 3 — 99.5%-Zeros Column (rare_rebate -> Auto [0, 500] Fallback)',
+                subtitle: '1%..99% is [0, 0] (empty) -> falls back to [0, 500] so 0.5% positive rows shine',
+                accent: '#d2a8ff',
+                src: part3Result.rareRebatePng,
+                legend: { field: 'rare_rebate', lo: '0', hi: '500' },
+              },
+              {
+                title: '3B. fallbackImage Without WebGPU (navigator.gpu Unavailable)',
+                subtitle: 'Clean .dg-webgpu-fallback static preview + message inside container',
+                accent: '#79c0ff',
+                src: fbShotDataUrl,
+                legend: null,
+              },
+            ],
+          }
+        );
+
+        fs.mkdirSync(path.dirname(proofOutPath), { recursive: true });
+        fs.writeFileSync(proofOutPath, Buffer.from(sheetB64, 'base64'));
+        console.log('[Part 3 Visual Proof Written]', proofOutPath);
+      }
+
+      await page.evaluate(() => {
+        document.getElementById('fallback-stage')?.replaceChildren();
+      });
       const finalGpu = await page.evaluate(async () => {
         const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
         return getGpuStats();

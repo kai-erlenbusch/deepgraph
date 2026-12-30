@@ -653,6 +653,8 @@ export class TileGpuStore {
         isOpticalPipeline: boolean;
         hasFluxModelConfig: boolean;
         fluxParams: { pow10: number; sampleGain: false | 'tile' | 'local' } | null;
+        mode2EncMin: number;
+        mode2EncSpan: number;
     } {
         const p = this.pendingLanes;
         const cfg = p?.targetConfig ?? this.currentConfig;
@@ -663,6 +665,10 @@ export class TileGpuStore {
             vp && typeof vp.isOpticalPipeline === 'boolean'
                 ? vp.isOpticalPipeline
                 : this.isOpticalPipeline;
+        const mode2EncMin =
+            vp && typeof vp.mode2EncMin === 'number' ? vp.mode2EncMin : this.mode2EncMin;
+        const mode2EncSpan =
+            vp && typeof vp.mode2EncSpan === 'number' ? vp.mode2EncSpan : this.mode2EncSpan;
         const opticalTone: OpticalToneMapping | null =
             vp && 'opticalTone' in vp ? (vp.opticalTone ?? null) : this.opticalTone;
         const fm = opticalTone?.fluxModel;
@@ -684,6 +690,8 @@ export class TileGpuStore {
             isOpticalPipeline,
             hasFluxModelConfig: Boolean(fm),
             fluxParams,
+            mode2EncMin,
+            mode2EncSpan,
         };
     }
 
@@ -1125,6 +1133,47 @@ export class TileGpuStore {
                 s.visible = (s.inView ?? s.visible) ? this.isSlotReadyForCurrentAxes(s) : false;
             }
         }
+    }
+
+    public updateResolvedColorDomain(
+        colorField: string,
+        shiftedDomain: [number, number],
+        mode2EncMin: number,
+        mode2EncSpan: number
+    ): boolean {
+        let updated = false;
+        if (this.pendingLanes?.targetConfig?.color.field === colorField) {
+            this.pendingLanes.targetConfig = {
+                ...this.pendingLanes.targetConfig,
+                color: {
+                    ...this.pendingLanes.targetConfig.color,
+                    domain: [shiftedDomain[0], shiftedDomain[1]],
+                },
+            };
+            if (this.pendingLanes.visualPatch) {
+                this.pendingLanes.visualPatch = {
+                    ...this.pendingLanes.visualPatch,
+                    mode2EncMin,
+                    mode2EncSpan,
+                };
+            }
+            updated = true;
+        }
+        if (this.currentConfig.color.field === colorField) {
+            this.currentConfig = {
+                ...this.currentConfig,
+                color: {
+                    ...this.currentConfig.color,
+                    domain: [shiftedDomain[0], shiftedDomain[1]],
+                },
+            };
+            if (!this.pendingLanes) {
+                this.mode2EncMin = mode2EncMin;
+                this.mode2EncSpan = mode2EncSpan;
+            }
+            updated = true;
+        }
+        return updated;
     }
 
     public updateEncoding(

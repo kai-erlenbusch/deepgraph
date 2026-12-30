@@ -436,6 +436,10 @@ export interface ShopSalesArchiveWithTruth {
   totalRows: number;
   revenueNonNullCount: number;
   revenueTotalSum: number;
+  revenueMin: number;
+  revenueMax: number;
+  revenueExactP01: number;
+  revenueExactP99: number;
   itemsTotalSum: number;
   itemsClamped1To9Mean: number;
   items1To3Count: number;
@@ -461,10 +465,18 @@ export interface ShopSalesArchiveWithTruth {
  */
 export function buildShopSalesV02Archive(
   totalRows = 180_000,
-  opts?: { maxZoom?: number; tileCapacity?: number }
+  opts?: {
+    maxZoom?: number;
+    tileCapacity?: number;
+    defaultColorField?: 'revenue';
+    includeMostlyZeroColumn?: boolean;
+    wholesaleOutlierRate?: number;
+  }
 ): ShopSalesArchiveWithTruth {
   const maxZoom = opts?.maxZoom ?? 3;
   const tileCapacity = opts?.tileCapacity ?? 9_000;
+  const includeMostlyZero = Boolean(opts?.includeMostlyZeroColumn);
+  const wholesaleThreshold = 1.0 - (opts?.wholesaleOutlierRate ?? 0.05);
   const rng = makeRng(987654321);
 
   const rawRows: RawPointRow[] = new Array(totalRows);
@@ -566,8 +578,8 @@ export function buildShopSalesV02Archive(
       it = 3;
     } else if (uBasket < 0.82) {
       it = 4;
-    } else if (uBasket < 0.95) {
-      it = 9;
+    } else if (uBasket < wholesaleThreshold) {
+      it = wholesaleThreshold > 0.96 ? 5 + Math.floor(((uBasket - 0.82) / Math.max(1e-6, wholesaleThreshold - 0.82)) * 18) : 9;
     } else {
       it = 20 + Math.floor(rng() * 11); // 20..30
     }
@@ -576,12 +588,29 @@ export function buildShopSalesV02Archive(
     itemsClamped1To9Sum += Math.min(9, Math.max(1, it));
     if (it >= 1 && it <= 3) items1To3Count++;
 
-    // ~8% NULL revenue; wholesale bulk orders (it >= 20) have huge $8k-$18k revenue outliers!
+    // ~8% NULL revenue; wholesale bulk orders above wholesaleThreshold have huge $8k-$18k revenue outliers!
     if (rng() < 0.08) {
       revenue[i] = null;
       profit[i] = -15.0;
     } else {
-      const unitPrice = it >= 20 ? 400 + 200 * rng() : 12 + 25 * rng();
+      const isWholesaleOutlier = uBasket >= wholesaleThreshold;
+      let unitPrice = isWholesaleOutlier ? 400 + 200 * rng() : 12 + 25 * rng();
+      if (!isWholesaleOutlier && opts?.wholesaleOutlierRate !== undefined) {
+        // Realistic spatial store/metro ticket gradient when testing spatial revenue maps:
+        // Electronics flagship (nx ~ 0.22, dCode=0) -> high ticket ($420..$860),
+        // Home flagship (nx ~ 0.50, dCode=1) -> mid ticket ($210..$440),
+        // Grocery flagship (nx ~ 0.78, dCode=4) -> everyday basket ($14..$65),
+        // Regional metros -> east-to-west ticket gradient + $8k-$18k 0.4% B2B wholesale outliers!
+        const spatialTier =
+          dCode === 0 && ny < 0.42
+            ? 610 + 190 * ((unitPrice - 12) / 25)
+            : dCode === 1 && ny < 0.42
+              ? 350 + 120 * ((unitPrice - 12) / 25)
+              : dCode === 4 && ny < 0.42
+                ? 14 + 26 * ((unitPrice - 12) / 25)
+                : 15 + (1.0 - nx) * 680 * (0.45 + 0.55 * ((unitPrice - 12) / 25));
+        unitPrice = spatialTier / Math.max(1, it);
+      }
       const rev = Math.fround(it * unitPrice);
       revenue[i] = rev;
       revenueNonNullCount++;
@@ -593,7 +622,38 @@ export function buildShopSalesV02Archive(
     }
   }
 
+  if (includeMostlyZero) {
+    // Place 450 rows (~0.25%) in a clean promo outlet at nx=0.50, ny=0.14 (above ny=0.30 stores, 0 overlapping zero rows)
+    // plus 450 scattered positive rows -> strictly 900 / 180,000 = 0.5000% non-zero (`10..500`), 99.5000% strictly `0.0`!
+    const nonZeroTotal = Math.max(2, Math.floor(totalRows * 0.005));
+    const halfCluster = Math.floor(nonZeroTotal / 2);
+    const promoStart = Math.floor(totalRows * 0.85);
+    for (let k = 0; k < halfCluster; k++) {
+      const ang = k * 2.39996323;
+      const rad = 0.014 * Math.sqrt((k + 0.5) / halfCluster);
+      rawRows[promoStart + k].nx = 0.50 + rad * Math.cos(ang);
+      rawRows[promoStart + k].ny = 0.14 + rad * Math.sin(ang);
+    }
+  }
   const tiles = assignRowsToRandomQuadtree(rawRows, maxZoom, tileCapacity, 424242);
+  let rareRebate: Float32Array | null = null;
+  if (includeMostlyZero) {
+    rareRebate = new Float32Array(totalRows); // 99.5% strictly 0.0
+    const nonZeroTotal = Math.max(2, Math.floor(totalRows * 0.005));
+    const halfCluster = Math.floor(nonZeroTotal / 2);
+    const promoStart = Math.floor(totalRows * 0.85);
+    for (let k = 0; k < halfCluster; k++) {
+      rareRebate[promoStart + k] = Math.fround(
+        460.0 + (40.0 * k) / Math.max(1, halfCluster - 1)
+      );
+    }
+    const restCount = nonZeroTotal - halfCluster;
+    const stride = Math.max(1, Math.floor(Math.floor(totalRows * 0.80) / restCount));
+    for (let k = 0; k < restCount; k++) {
+      const idx = Math.min(promoStart - 1, k * stride);
+      rareRebate[idx] = Math.fround(10.0 + (490.0 * k) / Math.max(1, restCount - 1));
+    }
+  }
   const pieces: { lane: number; tileId: number; data: Uint8Array }[] = [];
   let placeSchema = '';
   let rowIdSchema = '';
@@ -602,6 +662,7 @@ export function buildShopSalesV02Archive(
   let itemsSchema = '';
   let profitSchema = '';
   let virSchema = '';
+  let rebateSchema = '';
   let areaGridSchema = '';
   let areaRevSumSchema = '';
   let areaVirSumSchema = '';
@@ -614,6 +675,7 @@ export function buildShopSalesV02Archive(
     const itArr = new Int16Array(n);
     const prArr = new Float32Array(n);
     const virArr = new Float32Array(n);
+    const rebArr = rareRebate ? new Float32Array(n) : null;
     for (let i = 0; i < n; i++) {
       const idx = t.indices[i];
       rIds[i] = BigInt(idx + 1);
@@ -622,6 +684,7 @@ export function buildShopSalesV02Archive(
       itArr[i] = items[idx];
       prArr[i] = profit[idx];
       virArr[i] = valViridis[idx];
+      if (rebArr && rareRebate) rebArr[i] = rareRebate[idx];
     }
 
     const pIpc = encodeIpcPiece({
@@ -654,6 +717,12 @@ export function buildShopSalesV02Archive(
     const virIpc = encodeIpcPiece({ val_viridis: columnFromArray(virArr, float32()) });
     virSchema = virIpc.schemaBase64;
     pieces.push({ lane: 6, tileId: t.tileId, data: virIpc.zstdBody });
+
+    if (rebArr) {
+      const rebIpc = encodeIpcPiece({ rare_rebate: columnFromArray(rebArr, float32()) });
+      rebateSchema = rebIpc.schemaBase64;
+      pieces.push({ lane: 7, tileId: t.tileId, data: rebIpc.zstdBody });
+    }
   }
 
   // Build 32x32 `"area"` grids across Z = 0 .. maxZoom - 1 with stored sums ONLY for `revenue` (with nullable n!)
@@ -720,12 +789,13 @@ export function buildShopSalesV02Archive(
       }
       if (cIdx.length === 0) continue;
       const tid = zxyToTileId(az, ax, ay);
+      const areaBaseLane = includeMostlyZero ? 8 : 7;
       const gIpc = encodeIpcPiece({
         cell: columnFromArray(Uint16Array.from(cIdx), uint16()),
         n: columnFromArray(Uint32Array.from(cN), uint32()),
       });
       areaGridSchema = gIpc.schemaBase64;
-      pieces.push({ lane: 7, tileId: tid, data: gIpc.zstdBody });
+      pieces.push({ lane: areaBaseLane, tileId: tid, data: gIpc.zstdBody });
 
       // Nullable `revenue` sum includes `sum` + `n` (`SPEC.md §7.5.5`: `sum` first, then `n`)!
       const rsIpc = encodeIpcPiece({
@@ -733,13 +803,13 @@ export function buildShopSalesV02Archive(
         n: columnFromArray(Uint32Array.from(rN), uint32()),
       });
       areaRevSumSchema = rsIpc.schemaBase64;
-      pieces.push({ lane: 8, tileId: tid, data: rsIpc.zstdBody });
+      pieces.push({ lane: areaBaseLane + 1, tileId: tid, data: rsIpc.zstdBody });
 
       const vsIpc = encodeIpcPiece({
         sum: columnFromArray(Float64Array.from(vSum), float64()),
       });
       areaVirSumSchema = vsIpc.schemaBase64;
-      pieces.push({ lane: 9, tileId: tid, data: vsIpc.zstdBody });
+      pieces.push({ lane: areaBaseLane + 2, tileId: tid, data: vsIpc.zstdBody });
     }
   }
 
@@ -747,15 +817,30 @@ export function buildShopSalesV02Archive(
   let revMax = -Infinity;
   let prMin = Infinity;
   let prMax = -Infinity;
+  const revFinite = new Float64Array(revenueNonNullCount);
+  let revCursor = 0;
   for (let i = 0; i < totalRows; i++) {
     const rv = revenue[i];
     if (rv !== null) {
       if (rv < revMin) revMin = rv;
       if (rv > revMax) revMax = rv;
+      revFinite[revCursor++] = rv;
     }
     if (profit[i] < prMin) prMin = profit[i];
     if (profit[i] > prMax) prMax = profit[i];
   }
+  revFinite.sort();
+  const evalQCont = (arr: Float64Array, p: number): number => {
+    if (arr.length === 0) return 0;
+    const pos = p * (arr.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.min(arr.length - 1, lo + 1);
+    const f = pos - lo;
+    return f === 0 ? arr[lo] : arr[lo] + f * (arr[hi] - arr[lo]);
+  };
+  const revenueExactP01 = evalQCont(revFinite, 0.01);
+  const revenueExactP99 = evalQCont(revFinite, 0.99);
+  const areaBaseLane = includeMostlyZero ? 8 : 7;
 
   const metadata = {
     format: 'arrowtiles',
@@ -771,7 +856,20 @@ export function buildShopSalesV02Archive(
     sampling: 'proportional',
     priority: { kind: 'random', seed: 424242 },
     bounds: { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 100.0 },
-    view: { preserveAspect: true },
+    view:
+      opts?.defaultColorField === 'revenue'
+        ? {
+            mode: 'Chart Mode',
+            colorField: 'revenue',
+            colorMin: revMin,
+            colorMax: revMax,
+            colorScale: 'viridis',
+            sizeField: 'revenue',
+            sizeMin: revMin,
+            sizeMax: revMax,
+            preserveAspect: true,
+          }
+        : { preserveAspect: true },
     lanes: [
       { name: 'place', kind: 'columns', schema: placeSchema },
       { name: 'row_id', kind: 'columns', schema: rowIdSchema },
@@ -780,6 +878,9 @@ export function buildShopSalesV02Archive(
       { name: 'items', kind: 'columns', schema: itemsSchema },
       { name: 'profit', kind: 'columns', schema: profitSchema },
       { name: 'val_viridis', kind: 'columns', schema: virSchema },
+      ...(includeMostlyZero
+        ? [{ name: 'rare_rebate', kind: 'columns', schema: rebateSchema }]
+        : []),
       { name: 'area.0', kind: 'area', schema: areaGridSchema },
       { name: 'area.0.revenue', kind: 'area', schema: areaRevSumSchema },
       { name: 'area.0.val_viridis', kind: 'area', schema: areaVirSumSchema },
@@ -788,10 +889,10 @@ export function buildShopSalesV02Archive(
       cells,
       grids: [
         {
-          lane: 7,
+          lane: areaBaseLane,
           sums: [
-            { name: 'revenue', column: 'revenue', lane: 8 },
-            { name: 'val_viridis', column: 'val_viridis', lane: 9 },
+            { name: 'revenue', column: 'revenue', lane: areaBaseLane + 1 },
+            { name: 'val_viridis', column: 'val_viridis', lane: areaBaseLane + 2 },
           ],
         },
       ],
@@ -827,6 +928,16 @@ export function buildShopSalesV02Archive(
         max: 100.0,
         null_count: 0,
       },
+      ...(includeMostlyZero
+        ? {
+            rare_rebate: {
+              type: 'numeric',
+              min: 0.0,
+              max: 500.0,
+              null_count: 0,
+            },
+          }
+        : {}),
     },
   };
 
@@ -835,6 +946,10 @@ export function buildShopSalesV02Archive(
     totalRows,
     revenueNonNullCount,
     revenueTotalSum,
+    revenueMin: revMin,
+    revenueMax: revMax,
+    revenueExactP01,
+    revenueExactP99,
     itemsTotalSum,
     itemsClamped1To9Mean: itemsClamped1To9Sum / Math.max(1, totalRows),
     items1To3Count,

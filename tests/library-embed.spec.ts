@@ -531,4 +531,195 @@ test.describe('Phase 8 — Built `dist/index.js` Single-HTML Embed & Public-API 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test('`fallbackImage` renders static preview + message strictly inside container when WebGPU is unavailable, blocks unsafe URL schemes, and rejects cleanly', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+
+    await page.route('**/__fallback_no_webgpu.html', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#111"><div id="stage" style="width:480px;height:300px;border:1px solid #333"></div><div id="outside">untouched</div></body></html>`,
+      });
+    });
+    await page.goto('/__fallback_no_webgpu.html', { waitUntil: 'domcontentloaded' });
+
+    const res = await page.evaluate(async () => {
+      const { Deepgraph } = await import('/src/index.ts');
+      const stage = document.getElementById('stage')!;
+      const initialStageStyle = stage.getAttribute('style');
+
+      // Generate a real 64x40 PNG data URL via OffscreenCanvas:
+      const oc = new OffscreenCanvas(64, 40);
+      const ctx = oc.getContext('2d')!;
+      ctx.fillStyle = '#1b263b';
+      ctx.fillRect(0, 0, 64, 40);
+      ctx.fillStyle = '#38b000';
+      ctx.fillRect(12, 10, 40, 20);
+      const blob = await oc.convertToBlob({ type: 'image/png' });
+      const pngDataUrl = await new Promise<string>((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result));
+        fr.readAsDataURL(blob);
+      });
+
+      const realGpu = navigator.gpu;
+      try {
+        // 1. `navigator.gpu` absent (`!Deepgraph.isSupported()`):
+        Object.defineProperty(navigator, 'gpu', {
+          value: undefined,
+          configurable: true,
+        });
+        const supportedWhenAbsent = Deepgraph.isSupported();
+
+        // 1a. Unsafe schemes MUST be blocked (`0` fallback DOM elements injected):
+        const blockedSchemes = [
+          'javascript:alert(1)',
+          '  java\tscript:alert(1)',
+          'vbscript:msgbox(1)',
+          'data:text/html,<script>alert(1)</script>',
+        ];
+        const blockedCounts: number[] = [];
+        for (const badSrc of blockedSchemes) {
+          let rejected = false;
+          try {
+            await Deepgraph.create(stage, {
+              url: '/samples/lmsys_sample.arrowtiles',
+              fallbackImage: badSrc,
+            });
+          } catch {
+            rejected = true;
+          }
+          if (!rejected) throw new Error(`Expected rejection for ${badSrc}`);
+          blockedCounts.push(stage.children.length);
+        }
+
+        // 1b. Object form `{ src, alt, message }` renders strictly inside `stage` with 0 `stage.style` mutations:
+        let errNoGpu = '';
+        try {
+          await Deepgraph.create(stage, {
+            url: '/samples/lmsys_sample.arrowtiles',
+            fallbackImage: {
+              src: pngDataUrl,
+              alt: 'Embeddings static preview',
+              message: 'WebGPU unavailable — showing static preview.',
+            },
+          });
+        } catch (err: any) {
+          errNoGpu = String(err?.message ?? err);
+        }
+        const img1 = stage.querySelector('.dg-webgpu-fallback img') as HTMLImageElement | null;
+        if (img1 && !img1.complete) {
+          await new Promise((r) => {
+            img1.onload = r;
+            img1.onerror = r;
+          });
+        }
+        const objCheck = {
+          errNoGpu,
+          fallbackCount: stage.querySelectorAll('.dg-webgpu-fallback').length,
+          canvasCount: stage.querySelectorAll('canvas').length,
+          alt: img1?.alt ?? '',
+          naturalWidth: img1?.naturalWidth ?? 0,
+          message: stage.querySelector('.dg-webgpu-fallback-message')?.textContent ?? '',
+          stageStyleUnchanged: stage.getAttribute('style') === initialStageStyle,
+          outsideUnchanged: document.getElementById('outside')?.textContent === 'untouched',
+        };
+
+        // 2. `navigator.gpu` present, but `requestAdapter() -> null` (must dispose blank `<canvas>`,
+        //    replace previous `.dg-webgpu-fallback` without stacking duplicates, and reject cleanly!):
+        Object.defineProperty(navigator, 'gpu', {
+          value: {
+            requestAdapter: async () => null,
+            getPreferredCanvasFormat: () => 'bgra8unorm',
+          },
+          configurable: true,
+        });
+        let errNullAdapter = '';
+        try {
+          await Deepgraph.create(stage, {
+            url: '/samples/lmsys_sample.arrowtiles',
+            fallbackImage: pngDataUrl,
+          });
+        } catch (err: any) {
+          errNullAdapter = String(err?.message ?? err);
+        }
+        const img2 = stage.querySelector('.dg-webgpu-fallback img') as HTMLImageElement | null;
+        if (img2 && !img2.complete) {
+          await new Promise((r) => {
+            img2.onload = r;
+            img2.onerror = r;
+          });
+        }
+        const nullAdapterCheck = {
+          errNullAdapter,
+          fallbackCount: stage.querySelectorAll('.dg-webgpu-fallback').length,
+          canvasCount: stage.querySelectorAll('canvas').length,
+          alt: img2?.alt ?? '',
+          naturalWidth: img2?.naturalWidth ?? 0,
+          defaultMessage: stage.querySelector('.dg-webgpu-fallback-message')?.textContent ?? '',
+          stageStyleUnchanged: stage.getAttribute('style') === initialStageStyle,
+        };
+
+        // 3. Restoring real WebGPU on the same container removes the stale `.dg-webgpu-fallback` element cleanly:
+        Object.defineProperty(navigator, 'gpu', {
+          value: realGpu,
+          configurable: true,
+        });
+        let recoveryFallbackCount = -1;
+        let recoveryCanvasCount = -1;
+        if (Deepgraph.isSupported()) {
+          const recoveredPlot = await Deepgraph.create(stage, {
+            powerPreference: 'low-power',
+          });
+          recoveryFallbackCount = stage.querySelectorAll('.dg-webgpu-fallback').length;
+          recoveryCanvasCount = stage.querySelectorAll('canvas').length;
+          recoveredPlot.destroy();
+        }
+
+        return {
+          supportedWhenAbsent,
+          blockedCounts,
+          objCheck,
+          nullAdapterCheck,
+          recoveryFallbackCount,
+          recoveryCanvasCount,
+        };
+      } finally {
+        Object.defineProperty(navigator, 'gpu', {
+          value: realGpu,
+          configurable: true,
+        });
+      }
+    });
+
+    expect(res.supportedWhenAbsent).toBe(false);
+    expect(res.blockedCounts).toEqual([0, 0, 0, 0]);
+    expect(res.objCheck.errNoGpu).toContain('WebGPU is not supported');
+    expect(res.objCheck.fallbackCount).toBe(1);
+    expect(res.objCheck.canvasCount).toBe(0);
+    expect(res.objCheck.alt).toBe('Embeddings static preview');
+    expect(res.objCheck.naturalWidth).toBe(64);
+    expect(res.objCheck.message).toBe('WebGPU unavailable — showing static preview.');
+    expect(res.objCheck.stageStyleUnchanged).toBe(true);
+    expect(res.objCheck.outsideUnchanged).toBe(true);
+
+    expect(res.nullAdapterCheck.errNullAdapter).toContain('Failed to acquire a WebGPU adapter');
+    expect(res.nullAdapterCheck.fallbackCount).toBe(1);
+    expect(res.nullAdapterCheck.canvasCount).toBe(0);
+    expect(res.nullAdapterCheck.alt).toBe('Static plot preview');
+    expect(res.nullAdapterCheck.naturalWidth).toBe(64);
+    expect(res.nullAdapterCheck.defaultMessage).toBe(
+      'WebGPU is not available in this browser. Showing a static preview.'
+    );
+    expect(res.nullAdapterCheck.stageStyleUnchanged).toBe(true);
+    if (res.recoveryFallbackCount >= 0) {
+      expect(res.recoveryFallbackCount).toBe(0);
+      expect(res.recoveryCanvasCount).toBe(1);
+    }
+    expect(pageErrors).toEqual([]);
+  });
 });

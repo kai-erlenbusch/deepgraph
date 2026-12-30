@@ -8,6 +8,7 @@ import {
     decodeRowFromTables,
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
+    extractTopTileColumnQuantilesFromTables,
     inspectArchiveMetadata,
     isKnownV02LaneKind,
     mergeSpatialSelectionChunksInWorker,
@@ -592,6 +593,38 @@ if (isWorkerScope) {
             return;
         }
 
+        if (data.action === 'compute_top_tile_quantiles') {
+            try {
+                const bufs = Array.isArray(data.buffers)
+                    ? data.buffers
+                    : data.buffer
+                      ? [data.buffer]
+                      : [];
+                const tables = parseWorkerTables(
+                    bufs,
+                    Array.isArray(data.laneIndices) ? data.laneIndices : undefined
+                );
+                const quantiles =
+                    extractTopTileColumnQuantilesFromTables(
+                        tables,
+                        Array.isArray(data.columns) ? data.columns : undefined,
+                        data.colOrigins
+                    ) ?? {};
+                self.postMessage({
+                    id: data.id,
+                    action: 'compute_top_tile_quantiles',
+                    quantiles,
+                });
+            } catch (error: any) {
+                self.postMessage({
+                    id: data.id,
+                    action: 'compute_top_tile_quantiles',
+                    error: error.message || String(error),
+                });
+            }
+            return;
+        }
+
         if (data.action === 'index_tile_rowids') {
             try {
                 const { id, key, buffers, laneIndices, forceReindex, needCategories } = data;
@@ -1031,6 +1064,14 @@ if (isWorkerScope) {
                         ? { retainXY: false, areaColumns: workerMode2AreaCols }
                         : undefined
                 );
+                const topTileQuantiles =
+                    Boolean(data.computeTopTileQuantiles) && key === '0/0/0'
+                        ? extractTopTileColumnQuantilesFromTables(
+                              tables,
+                              undefined,
+                              colOrigins
+                          )
+                        : undefined;
                 self.postMessage(
                     {
                         action: 'decode_append',
@@ -1042,6 +1083,7 @@ if (isWorkerScope) {
                         wasWarm,
                         dictionaries: extracted.dictionaries,
                         areaColBuffers: extracted.areaColBuffers,
+                        ...(topTileQuantiles ? { topTileQuantiles } : {}),
                     },
                     { transfer: extracted.transferables }
                 );
@@ -1122,6 +1164,11 @@ if (isWorkerScope) {
                 }
             }
 
+            const topTileQuantiles =
+                Boolean(data.computeTopTileQuantiles) && key === '0/0/0'
+                    ? extractTopTileColumnQuantilesFromTables(tables, undefined, colOrigins)
+                    : undefined;
+
             const decodeMs = performance.now() - tDecode0;
             self.postMessage(
                 {
@@ -1139,6 +1186,7 @@ if (isWorkerScope) {
                     rowIndexHasAllCats,
                     areaXyBuffer: extracted.areaXyBuffer,
                     areaColBuffers: extracted.areaColBuffers,
+                    ...(topTileQuantiles ? { topTileQuantiles } : {}),
                 },
                 { transfer: extracted.transferables }
             );

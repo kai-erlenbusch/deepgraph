@@ -556,6 +556,12 @@ export interface ViewStateSnapshot {
     colorField: string;
     colorMin: number;
     colorMax: number;
+    /** `true` when numeric `stats[colorField].min < min(colorMin, colorMax) - 1e-9` (values at or below the low bound clamp to the end colour). */
+    colorMinClamped: boolean;
+    /** `true` when numeric `stats[colorField].max > max(colorMin, colorMax) + 1e-9` (values at or above the high bound clamp to the end colour, e.g. `"606 and more"`). */
+    colorMaxClamped: boolean;
+    /** Formatted `[colorMinLabel, colorMaxLabel]` legend labels for numeric `colorField` (e.g. `["5 or less", "606 and more"]`). */
+    formatColorDomainBounds: [string, string];
     colorScale: ColorScaleName | CustomColorStops;
     invertScale: boolean;
     pointShape: PointShape;
@@ -773,6 +779,12 @@ export interface DeepgraphOptions {
      * firing sidecar/backend requests during rapid pointer movement.
      */
     resolveRowAttributesOnHover?: boolean;
+    /**
+     * Optional static fallback preview (image URL or `{ src, alt?, message? }`) rendered inside
+     * `container` with a short message when WebGPU is unavailable or fails to initialize, before
+     * `Deepgraph.create(...)` rejects.
+     */
+    fallbackImage?: string | { src: string; alt?: string; message?: string };
 }
 
 export interface LoadDatasetOptions {
@@ -798,6 +810,7 @@ export type DensityReason =
     | 'area_counts_and_sums'
     | 'row_filter'
     | 'missing_column_sums'
+    | 'clipped_color_domain'
     | 'no_dataset'
     | 'area_loading'
     | 'area_failed'

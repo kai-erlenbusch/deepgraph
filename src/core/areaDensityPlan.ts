@@ -42,6 +42,12 @@ export interface AreaDensityPlanInput {
     drawnYField?: string;
     colorField: string;
     colorScale?: ColorScaleName | CustomColorStops;
+    /** Active `[colorMin, colorMax]` domain in true data units (used to detect clipped stored colour sums). */
+    colorDomain?: readonly [number, number];
+    /** Archive `[min, max]` bounds of `colorField` in true data units (used to detect clipped stored colour sums). */
+    colorStatBounds?: readonly [number, number] | null;
+    /** Active `Mode 2` unclamped accumulation span `[encMin, encMax]` in true data units (optional). */
+    mode2EncBounds?: readonly [number, number] | null;
     sizeField: string;
     isCategorical: boolean;
     computeMode: number;
@@ -90,6 +96,8 @@ const DENSITY_MESSAGES: Record<DensityReason, string> = {
     row_filter: 'Estimated density using total area row counts under an active row filter.',
     missing_column_sums:
         'Estimated density using area row counts because the size column has no stored sums.',
+    clipped_color_domain:
+        'Estimated colours: stored area sums include values outside the clipped colour range.',
     no_dataset: 'No dataset is loaded.',
     area_loading: 'Loaded rows only: area summary counts are still loading.',
     area_failed: 'Loaded rows only: area summary counts could not be loaded.',
@@ -260,6 +268,19 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
         } else if (!canColorUseMode0Area || !hasEffectiveMode0Match) {
             densityKind = 'loaded_only';
             densityReason = 'missing_summary_lane';
+        } else if (
+            !fp.sampleGain &&
+            !input.isCategorical &&
+            Boolean(mode0ColorField) &&
+            input.colorDomain != null &&
+            input.colorStatBounds != null &&
+            (Math.min(input.colorDomain[0], input.colorDomain[1]) >
+                Math.min(input.colorStatBounds[0], input.colorStatBounds[1]) + 1e-9 ||
+                Math.max(input.colorDomain[0], input.colorDomain[1]) <
+                    Math.max(input.colorStatBounds[0], input.colorStatBounds[1]) - 1e-9)
+        ) {
+            densityKind = 'estimate';
+            densityReason = 'clipped_color_domain';
         } else {
             densityKind = 'exact';
             densityReason = 'area_counts_and_sums';
@@ -271,6 +292,22 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
         } else if (input.isCategorical || !hasMode2Match) {
             densityKind = 'loaded_only';
             densityReason = 'missing_summary_lane';
+        } else if (
+            Boolean(input.colorField) &&
+            input.colorStatBounds != null &&
+            ((input.colorDomain != null &&
+                (Math.min(input.colorDomain[0], input.colorDomain[1]) >
+                    Math.min(input.colorStatBounds[0], input.colorStatBounds[1]) + 1e-9 ||
+                    Math.max(input.colorDomain[0], input.colorDomain[1]) <
+                        Math.max(input.colorStatBounds[0], input.colorStatBounds[1]) - 1e-9)) ||
+                (input.mode2EncBounds != null &&
+                    (Math.min(input.mode2EncBounds[0], input.mode2EncBounds[1]) >
+                        Math.min(input.colorStatBounds[0], input.colorStatBounds[1]) + 1e-9 ||
+                        Math.max(input.mode2EncBounds[0], input.mode2EncBounds[1]) <
+                            Math.max(input.colorStatBounds[0], input.colorStatBounds[1]) - 1e-9)))
+        ) {
+            densityKind = 'estimate';
+            densityReason = 'clipped_color_domain';
         } else {
             densityKind = 'exact';
             densityReason = 'area_counts_and_sums';

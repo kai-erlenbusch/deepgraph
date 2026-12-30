@@ -5,6 +5,7 @@ import {
     formatColorHexCss,
     normalizeMaxDiscPixels,
     parseColorHex24,
+    resolveEffectiveSampleGain,
     srgbRelativeLuminance,
     type AnyColorScaleName,
     type TileGpuStore,
@@ -12,6 +13,7 @@ import {
 import type { DatasetSession } from './DatasetSession.ts';
 import type {
     AggregationStrategy,
+    ColorChannelEncoding,
     DeepgraphEncoding,
     DeepgraphPreset,
     OpticalToneMapping,
@@ -37,6 +39,28 @@ function normalizeSpatialField(
         return null;
     }
     return raw;
+}
+
+const AUTO_DOMAIN_COLOR_SNAPSHOTS = new WeakMap<
+    object,
+    { field: string; domain: [number, number] }
+>();
+
+export function formatColorBoundValue(val: number): string {
+    if (!Number.isFinite(val)) return String(val);
+    if (Object.is(val, -0) || Math.abs(val) < 1e-12) return '0';
+    const rounded = Math.round(val);
+    if (Math.abs(val - rounded) <= 1e-9 * Math.max(1.0, Math.abs(val))) {
+        return String(rounded);
+    }
+    const abs = Math.abs(val);
+    if (abs >= 1000) {
+        return String(Number(val.toFixed(1)));
+    }
+    if (abs >= 1) {
+        return String(Number(val.toFixed(2)));
+    }
+    return String(Number(val.toPrecision(3)));
 }
 
 export class ViewState {
@@ -75,6 +99,12 @@ export class ViewState {
     private pointOpacity: 'auto' | number = 'auto';
     private exposure: 'auto' | number = 'auto';
     private opticalTone: OpticalToneMapping | null = null;
+    private autoDefaultDensityLook = false;
+    private hasUserColorDomain = false;
+    private isSessionRandomPriority = false;
+    private boundSession: DatasetSession | null = null;
+    private lastKnownStats: Record<string, { type?: string; min?: number; max?: number }> = {};
+    private lastKnownCategories: Record<string, string[]> = {};
 
     constructor(initialDetailOffset = 2) {
         this.detailOffset = initialDetailOffset;
@@ -106,6 +136,104 @@ export class ViewState {
         return this.detailOffset;
     }
 
+    public get isAutoDefaultDensityLook(): boolean {
+        return this.autoDefaultDensityLook;
+    }
+
+    private getActiveStatsMap(): Record<string, { type?: string; min?: number; max?: number }> {
+        return (
+            (this.boundSession?.summary.stats as
+                | Record<string, { type?: string; min?: number; max?: number }>
+                | undefined) ?? this.lastKnownStats
+        );
+    }
+
+    private getActiveCategoriesMap(): Record<string, string[]> {
+        return this.boundSession?.summary.categories ?? this.lastKnownCategories;
+    }
+
+    public isAutoPercentileColorEligible(): boolean {
+        if (!this.autoDefaultDensityLook || this.hasUserColorDomain) return false;
+        const cf = this.colorField;
+        if (!cf || cf === 'x_u16' || cf === 'y_u16') return false;
+        const cats = this.getActiveCategoriesMap();
+        if (cats[cf]?.length) return false;
+        const stats = this.getActiveStatsMap();
+        const cStat = stats[cf];
+        if (
+            !cStat ||
+            cStat.type === 'categorical' ||
+            !Number.isFinite(cStat.min) ||
+            !Number.isFinite(cStat.max)
+        ) {
+            return false;
+        }
+        if (this.pipeline !== 'optical') return false;
+        const fm = this.opticalTone?.fluxModel;
+        if (!fm) return false;
+        const pow10 = Number.isFinite(fm.pow10) ? fm.pow10! : 0.0;
+        if (pow10 === 0 && this.sizeField) {
+            if (cats[this.sizeField]?.length) return false;
+            const sStat = stats[this.sizeField];
+            if (
+                sStat &&
+                sStat.type !== 'categorical' &&
+                Number.isFinite(sStat.min) &&
+                sStat.min! < 0
+            ) {
+                return false;
+            }
+        }
+        const effGain = resolveEffectiveSampleGain(
+            pow10,
+            fm.sampleGain,
+            this.isSessionRandomPriority
+        );
+        return effGain !== false;
+    }
+
+    public needsTopTileColorQuantiles(session: DatasetSession = this.boundSession!): boolean {
+        if (!session || !this.isAutoPercentileColorEligible()) return false;
+        return typeof session.hasTopTileQuantiles === 'function'
+            ? !session.hasTopTileQuantiles(this.colorField)
+            : false;
+    }
+
+    public syncAutoColorDomain(): boolean {
+        if (!this.autoDefaultDensityLook || this.hasUserColorDomain) return false;
+        const cf = this.colorField;
+        if (!cf || cf === 'x_u16' || cf === 'y_u16') return false;
+        const cats = this.getActiveCategoriesMap();
+        if (cats[cf]?.length) return false;
+        const stats = this.getActiveStatsMap();
+        const cStat = stats[cf];
+        if (
+            !cStat ||
+            cStat.type === 'categorical' ||
+            !Number.isFinite(cStat.min) ||
+            !Number.isFinite(cStat.max)
+        ) {
+            return false;
+        }
+
+        let targetMin = cStat.min!;
+        let targetMax = cStat.max!;
+        if (this.isAutoPercentileColorEligible()) {
+            const q = this.boundSession?.getTopTileQuantiles?.(cf);
+            if (q && Number.isFinite(q[0]) && Number.isFinite(q[1]) && q[1] > q[0]) {
+                targetMin = q[0];
+                targetMax = q[1];
+            }
+        }
+
+        if (this.colorMin !== targetMin || this.colorMax !== targetMax) {
+            this.colorMin = targetMin;
+            this.colorMax = targetMax;
+            return true;
+        }
+        return false;
+    }
+
     public initFromSession(
         session: DatasetSession,
         preset?: DeepgraphPreset,
@@ -115,7 +243,39 @@ export class ViewState {
         const schemaFields = summary.schemaFields;
         const defaultField = schemaFields.length > 0 ? schemaFields[0] : 'x_u16';
 
-        this.pipeline = preset?.renderPipeline ?? 'cartesian';
+        const rawPrio = (summary.rawMetadata as Record<string, any> | undefined)?.priority;
+        const isRandomPriority =
+            typeof (session as any).isRandomPriority === 'boolean'
+                ? Boolean(session.isRandomPriority)
+                : Boolean(rawPrio && typeof rawPrio === 'object' && rawPrio.kind === 'random');
+        const hasAnyAreaGrids = Boolean((session as any).hasAnyAreaGrids);
+        const hasPresetModeOverride =
+            preset?.renderPipeline !== undefined ||
+            preset?.defaultEncoding?.pipeline !== undefined ||
+            preset?.defaultEncoding?.aggregation !== undefined ||
+            preset?.defaultEncoding?.size !== undefined ||
+            preset?.defaultEncoding?.opticalTone !== undefined;
+        const hasUserModeOverride =
+            encodingOverride?.pipeline !== undefined ||
+            encodingOverride?.aggregation !== undefined ||
+            encodingOverride?.size !== undefined;
+
+        this.boundSession = session;
+        this.lastKnownStats = summary.stats as Record<
+            string,
+            { type?: string; min?: number; max?: number }
+        >;
+        this.lastKnownCategories = summary.categories;
+        this.isSessionRandomPriority = isRandomPriority;
+        this.autoDefaultDensityLook =
+            hasAnyAreaGrids &&
+            isRandomPriority &&
+            !hasPresetModeOverride &&
+            !hasUserModeOverride;
+
+        this.pipeline = this.autoDefaultDensityLook
+            ? 'optical'
+            : (preset?.renderPipeline ?? 'cartesian');
         this.xField = normalizeSpatialField(embeddedView.xField, 'x_u16');
         this.yField = normalizeSpatialField(embeddedView.yField, 'y_u16');
         this.xTransform = 'linear';
@@ -131,10 +291,31 @@ export class ViewState {
         };
         const initialColorField = embeddedView.colorField || defaultField;
         const initialSizeField = embeddedView.sizeField || defaultField;
+        const cMinStat = statNum(initialColorField, 'min');
+        const cMaxStat = statNum(initialColorField, 'max');
 
         this.colorField = initialColorField;
-        this.colorMin = embeddedView.colorMin ?? statNum(initialColorField, 'min') ?? 0.0;
-        this.colorMax = embeddedView.colorMax ?? statNum(initialColorField, 'max') ?? 100.0;
+        this.colorMin = embeddedView.colorMin ?? cMinStat ?? 0.0;
+        this.colorMax = embeddedView.colorMax ?? cMaxStat ?? 100.0;
+        if (this.autoDefaultDensityLook) {
+            if (
+                embeddedView.colorMin !== undefined &&
+                embeddedView.colorMax !== undefined &&
+                cMinStat !== undefined &&
+                cMaxStat !== undefined
+            ) {
+                const tol = 1e-6 * Math.max(1.0, Math.abs(cMinStat), Math.abs(cMaxStat));
+                const matchesStats =
+                    Math.abs(embeddedView.colorMin - cMinStat) <= tol &&
+                    Math.abs(embeddedView.colorMax - cMaxStat) <= tol;
+                this.hasUserColorDomain = !matchesStats;
+            } else {
+                this.hasUserColorDomain =
+                    embeddedView.colorMin !== undefined || embeddedView.colorMax !== undefined;
+            }
+        } else {
+            this.hasUserColorDomain = false;
+        }
         this.colorScale = embeddedView.colorScale || 'viridis';
         this.invertScale = false;
         this.pointShape = 'soft';
@@ -142,7 +323,7 @@ export class ViewState {
         this.lightBackground = false;
         this.backgroundColorHex = null;
         this.smoothingKernel = 1;
-        this.sizeField = initialSizeField;
+        this.sizeField = this.autoDefaultDensityLook ? '' : initialSizeField;
         this.sizeMin = embeddedView.sizeMin ?? statNum(initialSizeField, 'min') ?? 0.0;
         this.sizeMax = embeddedView.sizeMax ?? statNum(initialSizeField, 'max') ?? 100.0;
         this.sizeRange = [0.5, 3.0];
@@ -151,23 +332,23 @@ export class ViewState {
         this.zoomBalance = 0.22;
         this.pointOpacity = 'auto';
         this.exposure = 'auto';
-        this.opticalTone = null;
+        this.opticalTone = this.autoDefaultDensityLook ? { fluxModel: {} } : null;
         this.flipY = summary.isLegacyV00;
 
         // Precedence: `options.encoding` > `preset.defaultEncoding` > archive `metadata.view` > `stats`
         if (preset?.defaultEncoding) {
-            this.applyEncoding(preset.defaultEncoding, summary.stats, summary.categories);
+            this.applyEncoding(preset.defaultEncoding, summary.stats, summary.categories, true);
         }
 
         if (preset?.defaultEncoding?.aggregation === undefined) {
             const isInitialCategorical = Boolean(summary.categories[this.colorField]);
-            this.aggregation =
-                this.pipeline === 'cartesian' && isInitialCategorical ? 'points' : 'mean_field';
+            this.aggregation = isInitialCategorical ? 'points' : 'mean_field';
         }
 
         if (encodingOverride) {
-            this.applyEncoding(encodingOverride, summary.stats, summary.categories);
+            this.applyEncoding(encodingOverride, summary.stats, summary.categories, true);
         }
+        this.syncAutoColorDomain();
     }
 
     private applyCommonOpts(
@@ -228,8 +409,15 @@ export class ViewState {
     public applyEncoding(
         encoding: DeepgraphEncoding,
         stats?: Record<string, { type?: string; min?: number; max?: number }>,
-        categories?: Record<string, string[]>
+        categories?: Record<string, string[]>,
+        isInitialOverride = false
     ): void {
+        if (stats) this.lastKnownStats = stats;
+        if (categories) this.lastKnownCategories = categories;
+        const effStats = stats ?? this.getActiveStatsMap();
+        const effCategories = categories ?? this.getActiveCategoriesMap();
+
+        const prevPipeline = this.pipeline;
         if (encoding.pipeline !== undefined) {
             this.pipeline = encoding.pipeline;
         }
@@ -291,7 +479,7 @@ export class ViewState {
         }
 
         const statBounds = (f: string): [number, number] | null => {
-            const st = stats?.[f];
+            const st = effStats?.[f];
             return st &&
                 st.type !== 'categorical' &&
                 Number.isFinite(st.min) &&
@@ -304,24 +492,55 @@ export class ViewState {
             const c = encoding.color;
             if (c === null) {
                 this.colorField = '';
+                this.hasUserColorDomain = false;
             } else {
                 const obj = typeof c === 'string' ? null : c;
                 const nextF = typeof c === 'string' ? c : c.field;
                 const chg = nextF !== this.colorField;
+                const prevMin = this.colorMin;
+                const prevMax = this.colorMax;
+                const wasUserDomain = this.hasUserColorDomain;
                 this.colorField = nextF;
                 if (obj?.scale !== undefined) {
                     this.colorScale = Array.isArray(obj.scale) ? [...obj.scale] : obj.scale;
                 }
                 if (obj?.invert !== undefined) this.invertScale = obj.invert;
-                if (obj?.domain) [this.colorMin, this.colorMax] = obj.domain;
-                else if (!obj || chg) {
+                if (obj?.domain) {
+                    [this.colorMin, this.colorMax] = obj.domain;
+                    const autoSnap = AUTO_DOMAIN_COLOR_SNAPSHOTS.get(obj);
+                    const isUnmodifiedAutoSnapshot =
+                        autoSnap !== undefined &&
+                        autoSnap.field === nextF &&
+                        autoSnap.domain[0] === obj.domain[0] &&
+                        autoSnap.domain[1] === obj.domain[1];
+                    const isClonedIdempotentSnapshot =
+                        !wasUserDomain &&
+                        !chg &&
+                        !isInitialOverride &&
+                        obj.domain[0] === prevMin &&
+                        obj.domain[1] === prevMax &&
+                        'pipeline' in encoding &&
+                        'pointShape' in encoding &&
+                        'zoomBalance' in encoding &&
+                        'smoothingKernel' in encoding;
+                    if (isUnmodifiedAutoSnapshot) {
+                        this.hasUserColorDomain = false;
+                    } else if (!isClonedIdempotentSnapshot) {
+                        this.hasUserColorDomain = true;
+                    }
+                } else if (
+                    !obj ||
+                    chg ||
+                    (obj !== null && 'domain' in obj && obj.domain === undefined)
+                ) {
+                    this.hasUserColorDomain = false;
                     const b = statBounds(nextF);
                     if (b) [this.colorMin, this.colorMax] = b;
                 }
             }
             if (
                 encoding.aggregation === undefined &&
-                categories?.[this.colorField] &&
+                effCategories?.[this.colorField] &&
                 this.aggregation === 'mean_field'
             ) {
                 this.aggregation = 'points';
@@ -358,7 +577,15 @@ export class ViewState {
                 this.pipeline = 'cartesian';
             }
         }
+        if (
+            prevPipeline === 'optical' &&
+            this.pipeline === 'cartesian' &&
+            encoding.opticalTone === undefined
+        ) {
+            this.opticalTone = null;
+        }
         this.applyCommonOpts(encoding);
+        this.syncAutoColorDomain();
     }
 
     public patch(patch: ViewOptionsPatch): void {
@@ -381,9 +608,30 @@ export class ViewState {
             }
             this.yField = nextY;
         }
+        const colorFieldChanged =
+            patch.colorField !== undefined && patch.colorField !== this.colorField;
         if (patch.colorField !== undefined) this.colorField = patch.colorField;
+        const hasExplicitPatchColorBounds =
+            patch.colorMin !== undefined || patch.colorMax !== undefined;
         if (patch.colorMin !== undefined) this.colorMin = patch.colorMin;
         if (patch.colorMax !== undefined) this.colorMax = patch.colorMax;
+        if (hasExplicitPatchColorBounds) {
+            this.hasUserColorDomain = true;
+        } else if (colorFieldChanged) {
+            this.hasUserColorDomain = false;
+            if (this.autoDefaultDensityLook) {
+                const st = this.getActiveStatsMap()[this.colorField];
+                if (
+                    st &&
+                    st.type !== 'categorical' &&
+                    Number.isFinite(st.min) &&
+                    Number.isFinite(st.max)
+                ) {
+                    this.colorMin = st.min!;
+                    this.colorMax = st.max!;
+                }
+            }
+        }
         if (patch.colorScale !== undefined) {
             this.colorScale = Array.isArray(patch.colorScale)
                 ? [...patch.colorScale]
@@ -400,6 +648,7 @@ export class ViewState {
             this.sizeZoomReveal = cloneZoomReveal(patch.sizeZoomReveal);
         }
         this.applyCommonOpts(patch);
+        this.syncAutoColorDomain();
     }
 
     public resolveAxisMapping(session: DatasetSession): {
@@ -511,14 +760,21 @@ export class ViewState {
 
     public toEncoding(): DeepgraphEncoding {
         const base = this.exportVisualBase();
+        const colorEnc: ColorChannelEncoding = {
+            field: this.colorField,
+            scale: Array.isArray(this.colorScale) ? [...this.colorScale] : this.colorScale,
+            domain: [this.colorMin, this.colorMax],
+            invert: this.invertScale,
+        };
+        if (!this.hasUserColorDomain) {
+            AUTO_DOMAIN_COLOR_SNAPSHOTS.set(colorEnc, {
+                field: this.colorField,
+                domain: [this.colorMin, this.colorMax],
+            });
+        }
         const out: DeepgraphEncoding = {
             ...base,
-            color: {
-                field: this.colorField,
-                scale: Array.isArray(this.colorScale) ? [...this.colorScale] : this.colorScale,
-                domain: [this.colorMin, this.colorMax],
-                invert: this.invertScale,
-            },
+            color: colorEnc,
             size: this.sizeField
                 ? {
                       field: this.sizeField,
@@ -553,7 +809,48 @@ export class ViewState {
         return out;
     }
 
+    private computeColorClampMetadata(): {
+        colorMinClamped: boolean;
+        colorMaxClamped: boolean;
+        formatColorDomainBounds: [string, string];
+    } {
+        const cats = this.getActiveCategoriesMap();
+        const stats = this.getActiveStatsMap();
+        const cf = this.colorField;
+        const isCat = Boolean(cf && cats[cf]?.length);
+        const st = cf && !isCat ? stats[cf] : undefined;
+        const lo = Math.min(this.colorMin, this.colorMax);
+        const hi = Math.max(this.colorMin, this.colorMax);
+        let colorMinClamped = false;
+        let colorMaxClamped = false;
+        if (
+            st &&
+            st.type !== 'categorical' &&
+            Number.isFinite(st.min) &&
+            Number.isFinite(st.max)
+        ) {
+            const statLo = Math.min(st.min!, st.max!);
+            const statHi = Math.max(st.min!, st.max!);
+            colorMinClamped = statLo < lo - 1e-9;
+            colorMaxClamped = statHi > hi + 1e-9;
+        }
+        const loText = colorMinClamped
+            ? `${formatColorBoundValue(lo)} or less`
+            : formatColorBoundValue(lo);
+        const hiText = colorMaxClamped
+            ? `${formatColorBoundValue(hi)} and more`
+            : formatColorBoundValue(hi);
+        const formatColorDomainBounds: [string, string] =
+            this.colorMin <= this.colorMax ? [loText, hiText] : [hiText, loText];
+        return {
+            colorMinClamped,
+            colorMaxClamped,
+            formatColorDomainBounds,
+        };
+    }
+
     public snapshot(): ViewStateSnapshot {
+        const clampMeta = this.computeColorClampMetadata();
         return {
             ...this.exportVisualBase(),
             detailOffset: this.detailOffset,
@@ -569,6 +866,7 @@ export class ViewState {
             colorField: this.colorField,
             colorMin: this.colorMin,
             colorMax: this.colorMax,
+            ...clampMeta,
             colorScale: Array.isArray(this.colorScale) ? [...this.colorScale] : this.colorScale,
             invertScale: this.invertScale,
             sizeField: this.sizeField,
@@ -579,6 +877,57 @@ export class ViewState {
             effectiveFlipY: this.effectiveFlipY,
             opticalTone: cloneOpticalTone(this.opticalTone),
         };
+    }
+
+    private computeMode2EncRange(
+        session: DatasetSession,
+        cOrig: number
+    ): { mode2EncMin: number; mode2EncSpan: number } {
+        const cMinShifted = this.colorMin - cOrig;
+        const cMaxShifted = this.colorMax - cOrig;
+        const cLo = Math.min(cMinShifted, cMaxShifted);
+        const cHi = Math.max(cMinShifted, cMaxShifted);
+        const absCSpan = Math.max(1e-6, cHi - cLo);
+        let encLo = cLo - absCSpan;
+        let encHi = cHi + absCSpan;
+        if (this.colorField && this.colorField !== 'x_u16' && this.colorField !== 'y_u16') {
+            const st = session.summary.stats[this.colorField];
+            if (
+                st &&
+                st.type !== 'categorical' &&
+                Number.isFinite(st.min) &&
+                Number.isFinite(st.max)
+            ) {
+                const statLo = Math.min(st.min - cOrig, st.max - cOrig);
+                const statHi = Math.max(st.min - cOrig, st.max - cOrig);
+                encLo = Math.min(cLo, Math.max(cLo - 128.0 * absCSpan, statLo));
+                encHi = Math.max(cHi, Math.min(cHi + 128.0 * absCSpan, statHi));
+            }
+        }
+        return {
+            mode2EncMin: encLo,
+            mode2EncSpan: Math.max(1e-6, encHi - encLo),
+        };
+    }
+
+    public syncResolvedColorDomainToTileStore(
+        tileStore: TileGpuStore,
+        session: DatasetSession
+    ): boolean {
+        const origins = session.colOrigins ?? {};
+        const cOrig =
+            this.colorField !== 'x_u16' && this.colorField !== 'y_u16'
+                ? (origins[this.colorField] ?? 0)
+                : 0;
+        const { mode2EncMin, mode2EncSpan } = this.computeMode2EncRange(session, cOrig);
+        return (
+            tileStore.updateResolvedColorDomain?.(
+                this.colorField,
+                [this.colorMin - cOrig, this.colorMax - cOrig],
+                mode2EncMin,
+                mode2EncSpan
+            ) ?? false
+        );
     }
 
     public syncToTileStore(
@@ -619,29 +968,7 @@ export class ViewState {
         const cOrig = orig(this.colorField);
         const sOrig = orig(this.sizeField);
 
-        const cMinShifted = this.colorMin - cOrig;
-        const cMaxShifted = this.colorMax - cOrig;
-        const cLo = Math.min(cMinShifted, cMaxShifted);
-        const cHi = Math.max(cMinShifted, cMaxShifted);
-        const absCSpan = Math.max(1e-6, cHi - cLo);
-        let encLo = cLo - absCSpan;
-        let encHi = cHi + absCSpan;
-        if (this.colorField && this.colorField !== 'x_u16' && this.colorField !== 'y_u16') {
-            const st = session.summary.stats[this.colorField];
-            if (
-                st &&
-                st.type !== 'categorical' &&
-                Number.isFinite(st.min) &&
-                Number.isFinite(st.max)
-            ) {
-                const statLo = Math.min(st.min - cOrig, st.max - cOrig);
-                const statHi = Math.max(st.min - cOrig, st.max - cOrig);
-                encLo = Math.min(cLo, Math.max(cLo - 32.0 * absCSpan, statLo));
-                encHi = Math.max(cHi, Math.min(cHi + 32.0 * absCSpan, statHi));
-            }
-        }
-        const mode2EncMin = encLo;
-        const mode2EncSpan = Math.max(1e-6, encHi - encLo);
+        const { mode2EncMin, mode2EncSpan } = this.computeMode2EncRange(session, cOrig);
 
         const nextConfig = {
             x: {

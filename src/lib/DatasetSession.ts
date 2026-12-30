@@ -43,6 +43,10 @@ export class DatasetSession {
     public readonly colOrigins: Record<string, number>;
     public readonly keepColumns: readonly string[];
     public readonly v02Catalog: ValidatedV02Catalog | null;
+    public readonly isRandomPriority: boolean;
+    public onTopTileQuantilesUpdated: ((changedColumns: string[]) => void) | null = null;
+    private readonly topTileQuantiles = new Map<string, [number, number] | null>();
+    private readonly inflightTopTileQuantiles = new Map<string, Promise<void>>();
 
     private constructor(
         tileClient: PMTilesClient,
@@ -60,6 +64,130 @@ export class DatasetSession {
         this.keepColumns = keepColumns;
         this.preset = preset;
         this.v02Catalog = v02Catalog;
+        const rawPrio = (summary.rawMetadata as Record<string, any> | undefined)?.priority;
+        this.isRandomPriority = Boolean(
+            rawPrio && typeof rawPrio === 'object' && rawPrio.kind === 'random'
+        );
+        if (this.hasAnyAreaGrids && this.isRandomPriority) {
+            this.tileClient.enableTopTileQuantiles = true;
+            this.tileClient.onTopTileQuantiles = (quantiles) => {
+                this.recordTopTileQuantiles(quantiles, true);
+            };
+        }
+    }
+
+    public hasTopTileQuantiles(columnName: string): boolean {
+        return this.topTileQuantiles.has(columnName);
+    }
+
+    public getTopTileQuantiles(columnName: string): [number, number] | null | undefined {
+        return this.topTileQuantiles.get(columnName);
+    }
+
+    public recordTopTileQuantiles(
+        quantiles: Record<string, [number, number] | null>,
+        notify = false
+    ): string[] {
+        const changed: string[] = [];
+        for (const [colName, rawPair] of Object.entries(quantiles)) {
+            if (this.topTileQuantiles.has(colName)) continue;
+            let resolved: [number, number] | null = null;
+            if (
+                Array.isArray(rawPair) &&
+                rawPair.length >= 2 &&
+                Number.isFinite(rawPair[0]) &&
+                Number.isFinite(rawPair[1])
+            ) {
+                let lo = rawPair[0];
+                let hi = rawPair[1];
+                const st = this.summary.stats[colName];
+                if (
+                    st &&
+                    st.type !== 'categorical' &&
+                    Number.isFinite(st.min) &&
+                    Number.isFinite(st.max)
+                ) {
+                    const sLo = Math.min(st.min, st.max);
+                    const sHi = Math.max(st.min, st.max);
+                    lo = Math.max(sLo, Math.min(sHi, lo));
+                    hi = Math.max(sLo, Math.min(sHi, hi));
+                }
+                const cOrig =
+                    typeof this.colOrigins[colName] === 'number' &&
+                    Number.isFinite(this.colOrigins[colName])
+                        ? this.colOrigins[colName]
+                        : 0;
+                const shiftedScale = Math.max(1.0, Math.abs(lo - cOrig), Math.abs(hi - cOrig));
+                const absScale = Math.max(1.0, Math.abs(lo), Math.abs(hi));
+                const minSpan = Math.max(1e-12 * shiftedScale, 4 * Number.EPSILON * absScale);
+                if (hi - lo > minSpan) {
+                    resolved = [lo, hi];
+                }
+            }
+            this.topTileQuantiles.set(colName, resolved);
+            changed.push(colName);
+        }
+        if (notify && changed.length > 0) {
+            this.onTopTileQuantilesUpdated?.(changed);
+        }
+        return changed;
+    }
+
+    public async ensureTopTileColumnQuantiles(
+        columnName: string,
+        signal?: AbortSignal,
+        notify = false
+    ): Promise<void> {
+        if (
+            !columnName ||
+            columnName === 'x_u16' ||
+            columnName === 'y_u16' ||
+            this.topTileQuantiles.has(columnName) ||
+            Boolean(this.summary.categories[columnName])
+        ) {
+            return;
+        }
+        const st = this.summary.stats[columnName];
+        if (!st || st.type === 'categorical') return;
+
+        if (!signal) {
+            const existing = this.inflightTopTileQuantiles.get(columnName);
+            if (existing) {
+                await existing;
+                return;
+            }
+        }
+
+        const run = async () => {
+            try {
+                const res = await this.tileClient.computeTopTileColumnQuantiles(
+                    columnName,
+                    signal
+                );
+                if (Object.prototype.hasOwnProperty.call(res, columnName)) {
+                    this.recordTopTileQuantiles(res, notify);
+                } else {
+                    this.recordTopTileQuantiles({ ...res, [columnName]: null }, notify);
+                }
+            } catch (err: any) {
+                if (signal?.aborted || err?.name === 'AbortError') {
+                    throw err;
+                }
+                // Non-abort fetch/decode failure on 0/0/0: lock fallback to [stats.min, stats.max]
+                // so load() still succeeds and colour range never shifts mid-session.
+                this.recordTopTileQuantiles({ [columnName]: null }, notify);
+            }
+        };
+
+        if (signal) {
+            await run();
+            return;
+        }
+        const p = run().finally(() => {
+            this.inflightTopTileQuantiles.delete(columnName);
+        });
+        this.inflightTopTileQuantiles.set(columnName, p);
+        await p;
     }
 
     public get isLanesArchive(): boolean {

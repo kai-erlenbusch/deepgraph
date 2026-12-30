@@ -405,7 +405,114 @@ describe('areaDensityPlan — Shared "area" eligibility, activeAreaData matching
             ''
         );
 
-        assert.equal(seenReasons.size, 9, 'all 9 static plan DensityReason values must be exercised');
+        // 9b. clipped_color_domain (Rule 5):
+        // - Smooth `sampleGain: false` (`Mode 0`) with non-constant numeric ramp and clipped `colorDomain`
+        //   narrower than `colorStatBounds` keeps `areaKind: 'mode0_split'` active, while reporting
+        //   `'estimate' / 'clipped_color_domain'` because stored sums contain unclamped outlier values!
+        check(
+            baseInput({
+                colorField: 'val_viridis',
+                colorScale: 'viridis',
+                colorDomain: [10, 80],
+                colorStatBounds: [0, 100],
+                isCategorical: false,
+                sizeField: '',
+                fluxParams: { pow10: 0, sampleGain: false },
+            }),
+            'estimate',
+            'clipped_color_domain',
+            'mode0_split',
+            ''
+        );
+        // - Unclipped `[0, 100]` domain in smooth `sampleGain: false` stays `'exact' / 'area_counts_and_sums'`:
+        check(
+            baseInput({
+                colorField: 'val_viridis',
+                colorScale: 'viridis',
+                colorDomain: [0, 100],
+                colorStatBounds: [0, 100],
+                isCategorical: false,
+                sizeField: '',
+                fluxParams: { pow10: 0, sampleGain: false },
+            }),
+            'exact',
+            'area_counts_and_sums',
+            'mode0_split',
+            ''
+        );
+        // - Constant monochrome ramp `[0xffffff, 0xffffff]` with clipped `colorDomain` stays `'exact'`:
+        check(
+            baseInput({
+                colorField: 'val_viridis',
+                colorScale: [0xffffff, 0xffffff],
+                colorDomain: [10, 80],
+                colorStatBounds: [0, 100],
+                isCategorical: false,
+                sizeField: '',
+                fluxParams: { pow10: 0, sampleGain: false },
+            }),
+            'exact',
+            'area_counts_and_sums',
+            'mode0_split',
+            ''
+        );
+        // - `sampleGain: 'local'` with clipped `[p01, p99]` `colorDomain` stays `'exact'` (points clamp individually; only area counts used!):
+        check(
+            baseInput({
+                colorField: 'revenue',
+                colorScale: 'viridis',
+                colorDomain: [12, 832],
+                colorStatBounds: [0, 18000],
+                isCategorical: false,
+                sizeField: '',
+                fluxParams: { pow10: 0, sampleGain: 'local' },
+            }),
+            'exact',
+            'area_counts_and_sums',
+            'mode0_split',
+            ''
+        );
+        // - `Mode 2` (`mean_field`) stays `'exact'` when `colorDomain` covers `colorStatBounds` (`[min, max]`),
+        //   and reports `'estimate' / 'clipped_color_domain'` when `colorDomain` is manually clipped narrower than
+        //   `colorStatBounds` (because 32x32 area cells average outliers across multi-pixel cells before resolve clamping!):
+        check(
+            baseInput({
+                colorField: 'revenue',
+                colorScale: 'viridis',
+                colorDomain: [0, 18000],
+                colorStatBounds: [0, 18000],
+                mode2EncBounds: [0, 18000],
+                isCategorical: false,
+                computeMode: 2,
+                isOpticalPipeline: false,
+                hasFluxModelConfig: false,
+                fluxParams: null,
+            }),
+            'exact',
+            'area_counts_and_sums',
+            'mode2',
+            'revenue'
+        );
+        check(
+            baseInput({
+                colorField: 'revenue',
+                colorScale: 'viridis',
+                colorDomain: [12, 832],
+                colorStatBounds: [0, 18000],
+                mode2EncBounds: [0, 18000],
+                isCategorical: false,
+                computeMode: 2,
+                isOpticalPipeline: false,
+                hasFluxModelConfig: false,
+                fluxParams: null,
+            }),
+            'estimate',
+            'clipped_color_domain',
+            'mode2',
+            'revenue'
+        );
+
+        assert.equal(seenReasons.size, 10, 'all 10 static plan DensityReason values must be exercised');
 
         // 10. all_rows_loaded (`allArchiveRowsDrawn: true` right after `no_dataset`)
         const allLoadedPlan = evaluateAreaDensityPlan(
@@ -453,7 +560,7 @@ describe('areaDensityPlan — Shared "area" eligibility, activeAreaData matching
         );
         seenReasons.add('area_failed');
 
-        assert.equal(seenReasons.size, 12, 'all 12 DensityReason enum values must be exercised');
+        assert.equal(seenReasons.size, 13, 'all 13 DensityReason enum values must be exercised');
     });
 
     it('matches activeAreaData identically for catalog-aware and GPU-only callers and gates GPU area on hasPendingLanesState', () => {
@@ -818,5 +925,40 @@ describe('areaDensityPlan — Shared "area" eligibility, activeAreaData matching
         assert.equal(store.areAllArchiveRowsDrawn(3_009, { maxTileZoom: 4 }), true);
         assert.equal(store.areAllArchiveRowsDrawn(3_009, { maxTileZoom: 2 }), false);
         assert.equal(store.areAllArchiveRowsDrawn(3_009, { maxTileZoom: 0 }), false);
+
+        // 3. `Mode 0` with `pow10 !== 0` (`pow10: -0.4`) only flags `clipped_color_domain` when `sampleGain === false`
+        //    (when `sampleGain !== false`, stored colour sums are not used):
+        const logFluxGainCatalog = {
+            hasAnyAreaGrids: true,
+            hasMode2AreaMatch: () => true,
+            hasMode0SplitAreaMatch: () => true,
+        };
+        const logFluxGainPlan = evaluateAreaDensityPlan(
+            baseInput({
+                sizeField: 'revenue',
+                colorField: 'revenue',
+                isCategorical: false,
+                colorDomain: [20, 800],
+                colorStatBounds: [14, 17968],
+                fluxParams: { pow10: -0.4, sampleGain: 'local' },
+                catalog: logFluxGainCatalog,
+            })
+        );
+        assert.equal(logFluxGainPlan.densityKind, 'exact');
+        assert.equal(logFluxGainPlan.densityReason, 'area_counts_and_sums');
+
+        const logFluxSmoothClippedPlan = evaluateAreaDensityPlan(
+            baseInput({
+                sizeField: 'revenue',
+                colorField: 'revenue',
+                isCategorical: false,
+                colorDomain: [20, 800],
+                colorStatBounds: [14, 17968],
+                fluxParams: { pow10: -0.4, sampleGain: false },
+                catalog: logFluxGainCatalog,
+            })
+        );
+        assert.equal(logFluxSmoothClippedPlan.densityKind, 'estimate');
+        assert.equal(logFluxSmoothClippedPlan.densityReason, 'clipped_color_domain');
     });
 });

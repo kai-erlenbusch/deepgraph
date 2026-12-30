@@ -536,13 +536,107 @@ export class ViewerLayer implements DeepgraphPlot {
         return typeof navigator !== 'undefined' && 'gpu' in navigator && Boolean(navigator.gpu);
     }
 
+    private static clearWebGpuFallback(container: HTMLElement | null | undefined): void {
+        if (!container?.children) return;
+        for (const child of Array.from(container.children)) {
+            if (child.classList?.contains('dg-webgpu-fallback')) {
+                child.remove();
+            }
+        }
+    }
+
+    private static renderWebGpuFallback(
+        container: HTMLElement,
+        fallbackImage: DeepgraphOptions['fallbackImage']
+    ): void {
+        if (!fallbackImage || typeof document === 'undefined' || !container) return;
+        const rawSrc =
+            typeof fallbackImage === 'string'
+                ? fallbackImage
+                : typeof fallbackImage === 'object'
+                  ? fallbackImage.src
+                  : '';
+        if (typeof rawSrc !== 'string') return;
+        const src = rawSrc.trim();
+        if (!src) return;
+
+        // Strip ASCII control characters & whitespace before scheme inspection to block obfuscated `javascript:` / `vbscript:` URLs
+        const normalizedSchemeCheck = src.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+        const colonIdx = normalizedSchemeCheck.indexOf(':');
+        const slashIdx = normalizedSchemeCheck.search(/[/?#]/);
+        if (colonIdx >= 0 && (slashIdx < 0 || colonIdx < slashIdx)) {
+            const scheme = normalizedSchemeCheck.slice(0, colonIdx);
+            const isAllowedDataImage =
+                scheme === 'data' && /^data:image\/[a-z0-9.+-]+[,;]/i.test(normalizedSchemeCheck);
+            const isAllowedHttpOrBlob =
+                scheme === 'https' || scheme === 'http' || scheme === 'blob';
+            if (!isAllowedHttpOrBlob && !isAllowedDataImage) {
+                return;
+            }
+        }
+
+        ViewerLayer.clearWebGpuFallback(container);
+
+        const altText =
+            typeof fallbackImage === 'object' && typeof fallbackImage.alt === 'string'
+                ? fallbackImage.alt
+                : 'Static plot preview';
+        const msgText =
+            typeof fallbackImage === 'object' && typeof fallbackImage.message === 'string'
+                ? fallbackImage.message
+                : 'WebGPU is not available in this browser. Showing a static preview.';
+
+        const wrapper = document.createElement('div');
+        wrapper.className = 'dg-webgpu-fallback';
+        wrapper.style.width = '100%';
+        wrapper.style.height = '100%';
+        wrapper.style.display = 'flex';
+        wrapper.style.flexDirection = 'column';
+        wrapper.style.alignItems = 'center';
+        wrapper.style.justifyContent = 'center';
+        wrapper.style.boxSizing = 'border-box';
+        wrapper.style.padding = '16px';
+        wrapper.style.gap = '10px';
+        wrapper.style.background = '#0f131a';
+        wrapper.style.color = '#dbe2ef';
+        wrapper.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+        wrapper.style.textAlign = 'center';
+        wrapper.style.overflow = 'hidden';
+
+        const img = document.createElement('img');
+        img.className = 'dg-webgpu-fallback-image';
+        img.src = src;
+        img.alt = altText;
+        img.style.maxWidth = '100%';
+        img.style.maxHeight = msgText.length > 0 ? 'calc(100% - 36px)' : '100%';
+        img.style.objectFit = 'contain';
+        img.style.borderRadius = '4px';
+        img.style.display = 'block';
+        wrapper.appendChild(img);
+
+        if (msgText.length > 0) {
+            const p = document.createElement('p');
+            p.className = 'dg-webgpu-fallback-message';
+            p.textContent = msgText;
+            p.style.margin = '0';
+            p.style.fontSize = '13px';
+            p.style.lineHeight = '1.4';
+            p.style.opacity = '0.9';
+            wrapper.appendChild(p);
+        }
+
+        container.appendChild(wrapper);
+    }
+
     public static async create(
         container: HTMLElement,
         options: DeepgraphOptions = {}
     ): Promise<DeepgraphPlot> {
         if (!ViewerLayer.isSupported()) {
+            ViewerLayer.renderWebGpuFallback(container, options.fallbackImage);
             throw new Error('WebGPU is not supported by your browser.');
         }
+        ViewerLayer.clearWebGpuFallback(container);
         const rendererWrapper = new Renderer(
             container,
             options.powerPreference ?? 'high-performance'
@@ -551,12 +645,14 @@ export class ViewerLayer implements DeepgraphPlot {
             await rendererWrapper.init();
         } catch (err) {
             rendererWrapper.dispose();
+            ViewerLayer.renderWebGpuFallback(container, options.fallbackImage);
             throw err;
         }
 
         const device = rendererWrapper.device;
         if (!device) {
             rendererWrapper.dispose();
+            ViewerLayer.renderWebGpuFallback(container, options.fallbackImage);
             throw new Error('Failed to initialize WebGPU device.');
         }
 
@@ -1044,6 +1140,27 @@ export class ViewerLayer implements DeepgraphPlot {
                     this.emit('error', err);
                 },
             });
+            if (this.destroyed || gen !== this.loadGeneration || loadController.signal.aborted) {
+                session.destroy();
+                if (this.destroyed) {
+                    throw new Error('Deepgraph instance was destroyed during dataset load.');
+                }
+                throw new DOMException('Dataset load superseded', 'AbortError');
+            }
+            const probeViewState = new ViewState(this.viewState.currentDetailOffset);
+            probeViewState.initFromSession(session, session.preset, options.encoding);
+            if (probeViewState.needsTopTileColorQuantiles(session)) {
+                try {
+                    await session.ensureTopTileColumnQuantiles(
+                        probeViewState.snapshot().colorField,
+                        loadController.signal,
+                        false
+                    );
+                } catch (qErr) {
+                    session.destroy();
+                    throw qErr;
+                }
+            }
         } catch (err) {
             if (this.destroyed) {
                 throw new Error('Deepgraph instance was destroyed during dataset load.');
@@ -1068,6 +1185,15 @@ export class ViewerLayer implements DeepgraphPlot {
         }
 
         this.session = session;
+        session.onTopTileQuantilesUpdated = () => {
+            if (this.destroyed || this.session !== session) return;
+            if (this.viewState.syncAutoColorDomain()) {
+                this.viewState.syncResolvedColorDomainToTileStore(this.tileStore, session);
+                this.syncActiveAreaHandover(false);
+                this.emitDensityIfChanged();
+                this.renderLoop.markDirty();
+            }
+        };
         session.setAreaDataListener((areaData) => {
             if (this.destroyed || this.session !== session) return;
             this.computeRasterizer.setAreaGridData(areaData);
@@ -1974,12 +2100,27 @@ export class ViewerLayer implements DeepgraphPlot {
             this.rendererWrapper.camera.zoom /
             Math.max(1e-30, this.rendererWrapper.baseZoom);
         const zp = this.tileStore.evaluateLinearFluxZoomParams(relZoom);
+        const cOrig = this.tileStore.colOrigins[cf] ?? 0;
+        const cStat = cf ? session.summary.stats[cf] : undefined;
+        const colorStatBounds: [number, number] | null =
+            cStat &&
+            cStat.type !== 'categorical' &&
+            Number.isFinite(cStat.min) &&
+            Number.isFinite(cStat.max)
+                ? [cStat.min, cStat.max]
+                : null;
         const areaPlan = evaluateAreaDensityPlan({
             hasDataset: true,
             xField: cfg.x.field,
             yField: cfg.y.field,
             colorField: cf,
             colorScale: cfg.color.range,
+            colorDomain: [cfg.color.domain[0] + cOrig, cfg.color.domain[1] + cOrig],
+            colorStatBounds,
+            mode2EncBounds: [
+                this.tileStore.mode2EncMin + cOrig,
+                this.tileStore.mode2EncMin + this.tileStore.mode2EncSpan + cOrig,
+            ],
             sizeField: cfg.size.field ?? '',
             isCategorical: isCat,
             computeMode: this.tileStore.computeMode,
@@ -2082,6 +2223,15 @@ export class ViewerLayer implements DeepgraphPlot {
             allowOffscreenReadySlots,
             maxTileZoom: targetMaxZ,
         });
+        const cOrig = this.tileStore.colOrigins[cf] ?? 0;
+        const cStat = cf ? session.summary.stats[cf] : undefined;
+        const colorStatBounds: [number, number] | null =
+            cStat &&
+            cStat.type !== 'categorical' &&
+            Number.isFinite(cStat.min) &&
+            Number.isFinite(cStat.max)
+                ? [cStat.min, cStat.max]
+                : null;
         const plan = evaluateAreaDensityPlan({
             hasDataset: true,
             xField: eff.config.x.field,
@@ -2090,6 +2240,15 @@ export class ViewerLayer implements DeepgraphPlot {
             drawnYField: eff.drawnConfig.y.field,
             colorField: cf,
             colorScale: eff.config.color.range,
+            colorDomain: [
+                eff.config.color.domain[0] + cOrig,
+                eff.config.color.domain[1] + cOrig,
+            ],
+            colorStatBounds,
+            mode2EncBounds: [
+                eff.mode2EncMin + cOrig,
+                eff.mode2EncMin + eff.mode2EncSpan + cOrig,
+            ],
             sizeField: eff.config.size.field ?? '',
             isCategorical: isCat,
             computeMode: eff.computeMode,
@@ -2136,6 +2295,13 @@ export class ViewerLayer implements DeepgraphPlot {
         if (!this.session) return;
         const hadPending = this.tileStore.hasPendingLanesState;
         this.viewState.syncToTileStore(this.tileStore, this.session, true, resetExhaustedCols);
+        if (this.viewState.needsTopTileColorQuantiles(this.session)) {
+            void this.session.ensureTopTileColumnQuantiles(
+                this.viewState.snapshot().colorField,
+                undefined,
+                true
+            );
+        }
         if (!hadPending && this.tileStore.hasPendingLanesState && prevEncodingSnap) {
             this.prePendingEncoding = prevEncodingSnap;
         } else if (!this.tileStore.hasPendingLanesState) {

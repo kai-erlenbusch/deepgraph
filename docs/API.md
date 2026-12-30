@@ -13,33 +13,41 @@ The core library exports **only** `Deepgraph` (`create`, `isSupported`) and pure
 ```ts
 import { Deepgraph } from 'deepgraph';
 
-if (!Deepgraph.isSupported()) {
-  throw new Error('WebGPU is required');
-}
-
 // Host container should have explicit non-zero CSS dimensions (e.g. width: 100%; height: 600px)
 const container = document.getElementById('plot')!;
 
+// Zero-config on .arrowtiles v0.2: automatically starts in the density-accurate view
+// with 1%–99% numeric colour scaling, 'auto' exposure, and optional static WebGPU fallback:
 const plot = await Deepgraph.create(container, {
   url: 'https://cdn.example.com/embeddings.arrowtiles',
-  encoding: {
-    // Omitting x/y uses the archive's spatial quadtree positions automatically
-    color: { field: 'clusters_14', scale: 'viridis' },
-    size: { field: 'num_of_tokens', domain: [0, 4096], range: [0.5, 3.0] },
+  fallbackImage: {
+    src: 'https://cdn.example.com/embeddings-preview.png',
+    alt: 'Embeddings preview',
+    message: 'WebGPU is not available in this browser. Showing a static preview.',
   },
+});
+
+// Inspect density accuracy ('exact', 'estimate', or 'loaded_only') and formatted legend bounds
+console.log(plot.getDensityInfo());
+console.log(plot.getViewState().formatColorDomainBounds); // e.g. ["5 or less", "606 and more"]
+
+// Adjust colour channel or brightness (`exposure` is the primary brightness control):
+plot.setEncoding({
+  color: { field: 'clusters_14', scale: 'viridis' },
+  exposure: 1.2,
 });
 
 // Switch to custom 2D chart axes (smooth 2-second WGSL transition), then reset back to spatial positions:
 plot.setEncoding({ x: 'num_of_tokens', y: 'turn', color: 'model' });
 plot.setEncoding({ x: null, y: null });
 
-// Subscribe to point interactions (9x9 CSS px GPU PickingLayer) & frame telemetry
+// Subscribe to point interactions (9x9 CSS px GPU PickingLayer) & density updates
 const offClick = plot.on('click', (hit) => {
   if (!hit) return;
   console.log('Clicked row_id:', hit.rowId, hit.attributes);
 });
 
-// Clean up all WebGPU buffers (accumBuffer, slot GPUBuffers, uniforms), Web Workers, and DOM canvas
+// Clean up all WebGPU buffers, Web Workers, and DOM canvas
 plot.destroy();
 offClick();
 ```
@@ -54,7 +62,7 @@ Synchronously checks whether `navigator.gpu` is available in the current browser
 
 ### `Deepgraph.create(container, options?) => Promise<DeepgraphPlot>`
 
-Creates a WebGPU canvas inside `container` (which **should have explicit non-zero CSS `width` and `height`**, observed automatically via `ResizeObserver`), initializes the Web Worker pool, and optionally loads an initial `.arrowtiles` source. If `options.url` fails validation, `create()` automatically cleans up all allocated resources before rejecting.
+Creates a WebGPU canvas inside `container` (which **should have explicit non-zero CSS `width` and `height`**, observed automatically via `ResizeObserver`), initializes the Web Worker pool, and optionally loads an initial `.arrowtiles` source. If WebGPU is unavailable or fails to initialize and `options.fallbackImage` is supplied, `create()` renders a `.dg-webgpu-fallback` static preview and message strictly inside `container` (`0` `innerHTML`, `0` mutations to `container.style` or outside `container`) before rejecting. If `options.url` fails validation, `create()` automatically cleans up all allocated resources before rejecting.
 
 ```ts
 interface CustomRangeSource {
@@ -148,6 +156,11 @@ interface DeepgraphOptions {
    * pointer movement never triggers sidecar query storms.
    */
   resolveRowAttributesOnHover?: boolean;
+  /**
+   * Optional static preview image (URL string or `{ src, alt?, message? }`) rendered inside
+   * `container` when WebGPU is unavailable or device creation fails, before `create()` rejects.
+   */
+  fallbackImage?: string | { src: string; alt?: string; message?: string };
 }
 ```
 
@@ -155,16 +168,14 @@ interface DeepgraphOptions {
 
 ## 3. Declarative Encoding (`DeepgraphEncoding`)
 
-- **Spatial Coordinates by Default:** Omitting `x` and `y` on `create()` / `load()` uses the archive's built-in spatial quadtree coordinates. Calling `plot.setEncoding({ x: null, y: null })` transitions any custom chart axis back to spatial positions without exposing internal tile column names.
-- **Multiscale Zoom-Adaptive Density & Optical RGB / Log-Density Resolve (`Phase 8b`):**
-  - **Optical Additive RGB (`pipeline: 'optical'`):** Supports two data-agnostic accumulation & tone-mapping paths:
-    - **Baseline 16-bit ACES Optical (`opticalTone.fluxModel` omitted):** Evaluates per-point RGB from any `ColorScaleName` (including `'turbo'`) or `CustomColorStops` (`2..16` `0xRRGGBB` stops) + signed `size.domain` (`[min, max]` ascending or `[max, min]` reversed, with optional `size.zoomReveal`), applies `three_aces_filmic` + `linear_to_srgb`, and accumulates 16-bit integer channels (`word0 = R16 | (G16 << 16)`, `word1 = B16 | (fluxTickets16 << 16)`, scale `1.0 = 1024.0`, flux-proportional atomic ticket `ceil(max(rU, gU, bU) / 16) <= 3,840`) resolved via `min(ch, 1024u) / 1024.0` (`0.0000%` stationary shimmer).
-    - **Physical Linear-Flux + Lupton `arcsinh` + `"area"` Residual / Sample Gain (`opticalTone.fluxModel` set):** Accumulates additive linear light into `4 × atomic<u32>` (`16 B/px`) storage buffers with energy-conserving Gaussian spread splatting and self-computed live GPU screen-percentile Lupton `arcsinh` stretch (`[4%, 50%, 99.7%]` `(lo, k, w)`, `0` `mapAsync` stalls, `linearPalette: true` by default so categorical swatches match exact legend sRGB colours and numeric ramps evaluate on the flux-weighted mean value). Supports three light weighting modes (`SPEC.md §7.5.6`):
-      1. **Every row counts `1` (`size: null`):** Reuses row counts (`n`) and colour sums from any `.arrowtiles v0.2` `"area"` grid — works out of the box with every archive built with `--area auto`.
-      2. **Plain numeric weight (`size` column, `pow10` omitted or `0`, requires `stats[size].min >= 0`):** Linear weight equals the column value itself (`unit` auto-derived from `stats` and `totalRows` when omitted). *Archive requirement:* light from a numeric column requires stored sums of that column in `"area"` (`--area auto` only adds the default colour column). On random-order archives (`metadata.priority.kind === 'random'`), `sampleGain` defaults to `'local'` (5×5 smoothed per-cell gain rescaled to exact region totals so categorical and numeric views keep crisp point grain with zero overview squares).
-      3. **Logarithmic weight (`size` column and non-zero `pow10`):** Maps `v` to `10^(pow10 * v)` with optional zoom-dependent bright-point knee compression and `grid.split` `"area"` residual subtraction (`Float64`, nullable `range: Int16` guard, atomic `subtractedTileKeys` handover).
-  - **Log-Density Points (`'points'` / `D10`):** Both categorical and generic numeric `'points'` modes accumulate into the same `2 × u32` compute buffer and resolve via `log2(1 + count)` brightness with a continuous zoom-adaptive `refCount` (`96 → 1.15` across `Z=0..12+`): categorical Mode 1 packs `word0 = rSum_u16 | (wRgbSum_u16 << 16)` and `word1 = gSum_u16 | (bSum_u16 << 16)` (`Q = 12.0`, `64/64` unique palette colors, `wRgbSum < 5,120` = `2,560` center hits with `0.0000%` shimmer), while numeric Mode 1 accumulates an order-independent `1,024`-level normalized value sum (`word1 = Σ(tU * wVal)`, `prevW < 1,048,576`) and evaluates the colormap on the exact mean scalar in Resolve (`0.0000%` stationary shimmer, `1,024` levels, preventing dense cores from saturating to white).
-  - **Continuous Log-Zoom Point Sizing & `'auto'` Exposure/Opacity Semantics:** Rendered point diameter scales smoothly past `zoom = 64` via `pointSize` (`1.0` default) and `zoomBalance` (`0.22` default). When `exposure: 'auto'` or `pointOpacity: 'auto'` is active, gain follows a deterministic `log2(zoom)` curve — preserving the baseline optical exposure/opacity across `Z=0..7` (`zoom <= 36`) and ramping exposure smoothly above `zoom > 36` so deep-zoom starfields (`Z >= 8`) and faint extragalactic overdensities remain crisp without pan-induced brightness pumping.
+- **Density-Accurate View by Default on `.arrowtiles v0.2`:** Random-order `.arrowtiles v0.2` archives containing `"area"` summary counts start automatically in the linear-flux density-accurate view (each row counts `1` with local sample-gain density scaling, so overview brightness reflects all rows in the table). Archives without `"area"` counts (`.arrowtiles v0.1`, `v0.2 --area none`), column-ordered archives, preset-configured datasets, or calls that explicitly set `pipeline`, `aggregation`, or `size` keep their classic behavior unchanged.
+- **Automatic `1%–99%` Numeric Colour Scaling:** In the default density-accurate view on random-order `v0.2` archives, numeric colour columns automatically scale from the `1%` to `99%` quantiles of top tile `0/0/0`:
+  - Computed once per column in the Web Worker (`Float64`, `quantile_cont` interpolation) and locked across zooming, panning, and filtering so colours never shift during navigation.
+  - Falls back automatically to `[stats.min, stats.max]` if the `1%–99%` interval is degenerate (e.g. a column that is `99.5%` zeros).
+  - Switches automatically to `[stats.min, stats.max]` when viewing unscaled stored colour sums (`sampleGain: false` or `aggregation: 'mean_field'`), and always defers to any explicit user `color.domain` or `setViewOptions({ colorMin, colorMax })`.
+  - `plot.getViewState()` exposes `colorMinClamped`, `colorMaxClamped`, and `formatColorDomainBounds` (e.g. `["5 or less", "606 and more"]`) for continuous colour-bar legends.
+- **Spatial Coordinates by Default:** Omitting `x` and `y` on `create()` / `load()` uses the archive's built-in spatial quadtree coordinates. Calling `plot.setEncoding({ x: null, y: null })` transitions any custom chart axis back to spatial positions over 2 seconds in WGSL.
+- **One Brightness Setting (`exposure`):** `exposure` (`'auto'` default, or a numeric multiplier such as `0.7`..`2.0`) is the primary brightness control across views. Low-level transfer-curve and shader controls live under [Advanced: Custom Tone Mapping & Shader Controls](#8-advanced-custom-tone-mapping--shader-controls).
 
 ```ts
 type ColorScaleName =
@@ -177,8 +188,6 @@ type CustomColorStops = ReadonlyArray<number>;
 type AggregationStrategy = 'points' | 'mean_field';
 
 interface DeepgraphEncoding {
-  /** Rendering pipeline (`'cartesian'` default, or `'optical'` for 16-bit additive RGB splatting). */
-  pipeline?: 'cartesian' | 'optical';
   /** Column name for chart mode, `null` to reset to archive spatial X, or full axis descriptor. */
   x?: string | null | {
     field?: string | null;
@@ -196,6 +205,7 @@ interface DeepgraphEncoding {
   color?: string | null | {
     field: string;
     scale?: ColorScaleName | CustomColorStops;
+    /** Explicit `[min, max]` colour range; omit to use automatic `1%–99%` scaling (on default v0.2 views) or archive `[min, max]`. */
     domain?: [number, number];
     invert?: boolean;
   };
@@ -204,67 +214,30 @@ interface DeepgraphEncoding {
     /** Signed `[start, end]` mapped to `[0..1]` (`[max, min]` reverses polarity so smaller values render larger/brighter). */
     domain?: [number, number];
     range?: [number, number];
-    /** Optional `[overviewMinT, deepMinT]` or `ZoomRevealConfig` zoom-progressive low-end reveal in `'optical'` mode (`null`/omitted renders 100% of finite rows). */
     zoomReveal?: [number, number] | ZoomRevealConfig | null;
   };
-  /** Optional HDR overview/deep-zoom contrast & exposure curve for `pipeline: 'optical'` (`null`/omitted uses neutral linear sizing and unit exposure). */
-  opticalTone?: OpticalToneMapping | null;
-  /** Invert the Y axis (`true` for inverted-magnitude / HR diagrams). */
-  flipY?: boolean;
-  /** Spatial/pixel aggregation mode (`'points'` log-density or `'mean_field'` per-pixel mean). */
+  /** Spatial/pixel aggregation mode in Cartesian mode (`'points'` log-density or `'mean_field'` per-pixel mean). */
   aggregation?: AggregationStrategy;
-  /** Point glyph profile in `'points'` mode: `'soft'` radial density kernel (`'soft'` default) or `'disc'` flat-opaque 1px SDF circular node (`<= 20 CSS px`). */
+  /** Point glyph profile in `'points'` mode: `'soft'` radial density kernel (`'soft'` default) or `'disc'` crisp circular node (`<= 20 CSS px`). */
   pointShape?: 'soft' | 'disc';
-  /** Painted-pixel area ceiling per frame (`12_000_000` default) for `pointShape: 'disc'` in `'points'` mode (`null` or `<= 0` disables). */
-  maxDiscPixels?: number | null;
-  /** Explicit 24-bit canvas background color (`0xRRGGBB` or `'#RRGGBB'`, e.g. `'#121621'` slate dark or `'#f8f9fb'` paper light; auto-derives `lightBackground` contrast). */
+  /** User multiplier on rendered point diameter (`1.0` default). */
+  pointSize?: number;
+  /** Explicit 24-bit canvas background color (`0xRRGGBB` or `'#RRGGBB'`; auto-derives `lightBackground` contrast). */
   backgroundColor?: number | string | null;
   /** Switch canvas background + blending to high-contrast light mode (`false` default). */
   lightBackground?: boolean;
-  /** Pixel kernel radius (`0..2`) for `'mean_field'` aggregation. */
-  smoothingKernel?: number;
-  /** User multiplier on rendered point diameter (`1.0` default). */
-  pointSize?: number;
-  /** Continuous log-zoom point growth exponent in `pow(zoom, zoomBalance)` (`0.22` default). */
-  zoomBalance?: number;
-  /** Per-point opacity override (`0..1`), or `'auto'` (`'auto'` default) for zoom-adaptive opacity. */
-  pointOpacity?: 'auto' | number;
-  /** Tone-mapping exposure multiplier, or `'auto'` (`'auto'` default). */
+  /** Invert the Y axis (`false` default). */
+  flipY?: boolean;
+  /** Primary brightness / tone-mapping exposure multiplier, or `'auto'` (`'auto'` default). */
   exposure?: 'auto' | number;
-}
 
-interface OpticalFluxModel {
-  pow10?: number;
-  unit?: number;
-  sampleGain?: boolean | 'tile' | 'local';
-  brightCompression?: boolean;
-  brightKnee?: {
-    base: number;
-    log10ZoomSlope?: number;
-    limit?: number;
-    exponent?: number;
-    deepZoomLog10Range?: [number, number];
-    minGate?: number;
-  };
-  spread?: {
-    baseSigma?: number;
-    deepSigmaAdd?: number;
-    brightGrow?: number;
-    maxSigma?: number;
-  };
-}
-
-interface OpticalArcsinhStretch {
-  gamma?: number;
-  saturation?: number;
-  linearPalette?: boolean;
-  blackPoint?: number;
-  whiteRange?: number;
-  peakWeight?: number;
-  stretchK?: number;
-  maxK?: number;
-  topScale?: number;
-  highlightKnee?: number;
+  // Advanced shader & tone-mapping controls (see Section 8):
+  pipeline?: 'cartesian' | 'optical';
+  opticalTone?: OpticalToneMapping | null;
+  maxDiscPixels?: number | null;
+  smoothingKernel?: number;
+  zoomBalance?: number;
+  pointOpacity?: 'auto' | number;
 }
 ```
 
@@ -322,8 +295,8 @@ interface LabelStyleOptions {
 | **`setEncoding`** | `setEncoding(encoding: DeepgraphEncoding): void` | Updates visual channel mappings, axis/color/size domains, `flipY`, or aggregation mode. Axis changes animate smoothly over 2 seconds in WGSL; domain/scale tweaks apply in `0 ms` via GPU uniforms. |
 | **`getEncoding`** | `getEncoding(): DeepgraphEncoding` | Returns a copy of the active declarative encoding. |
 | **`setViewOptions`** | `setViewOptions(patch: ViewOptionsPatch): void` | Low-level pipeline (`'cartesian' \| 'optical'`), channel/domain, multiscale (`pointSize`, `zoomBalance`, `pointOpacity`, `exposure`), and `detailOffset` controls. |
-| **`getViewState`** | `getViewState(): ViewStateSnapshot` | Returns a read-only snapshot of active view parameters (including canonical `effectiveFlipY`, `pointSize`, `zoomBalance`, `pointOpacity`, and `exposure`). |
-| **`getDensityInfo`** | `getDensityInfo(): DensityInfo` | Reports whether the active picture represents all archive rows (`'exact'` — either `'all_rows_loaded'` when every row of the dataset is loaded and drawn, or `'area_counts_and_sums'` once covering `"area"` grids are active on screen), a count-scaled Horvitz–Thompson estimate under a row filter or unsummarized `size` column (`'estimate'` — `'row_filter'` or `'missing_column_sums'`, gated on `"area"` grids being active on screen), or loaded rows only (`'loaded_only'` — `'no_dataset'`, `'area_loading'`, `'area_failed'`, `'no_area_summaries'`, `'non_spatial_axes'`, `'points_mode'`, `'row_filter_uncorrected'`, or `'missing_summary_lane'`), alongside `message`, `loadedRows`, and `totalRows`. |
+| **`getViewState`** | `getViewState(): ViewStateSnapshot` | Returns a read-only snapshot of active view parameters (including `colorMinClamped`, `colorMaxClamped`, `formatColorDomainBounds`, canonical `effectiveFlipY`, and `exposure`). |
+| **`getDensityInfo`** | `getDensityInfo(): DensityInfo` | Reports whether the active picture represents all archive rows (`'exact'` — either `'all_rows_loaded'` when every row of the dataset is loaded and drawn, or `'area_counts_and_sums'` once covering `"area"` grids are active on screen), an `"area"`-assisted estimate (`'estimate'` — `'row_filter'`, `'missing_column_sums'`, or `'clipped_color_domain'` when stored `"area"` colour sums include values outside a manually clipped colour domain, gated on `"area"` grids being active on screen), or loaded rows only (`'loaded_only'` — `'no_dataset'`, `'area_loading'`, `'area_failed'`, `'no_area_summaries'`, `'non_spatial_axes'`, `'points_mode'`, `'row_filter_uncorrected'`, or `'missing_summary_lane'`), alongside `message`, `loadedRows`, and `totalRows`. |
 | **`getMetadata`** | `getMetadata(): DatasetMetadataSummary \| null` | Returns parsed archive metadata (`format`, `version`, `tiling`, `archiveMaxZoom`, `totalRows`, `droppedColumns`, `schemaFields`, `stats`, `categories`, `dataBounds`, `areaColumns`, `splitAreaColumns`, `groupsColumns`). |
 | **`getCategories`** | `getCategories(field: string): string[] \| undefined` | Returns ordered category labels (`0..K-1`) for a categorical column. |
 | **`getCategoryCounts`** | `getCategoryCounts(field: string): Promise<CategoryCountsSummary \| null>` | Returns whole-table (`stats[field].counts`) and per-loaded-tile own-row category counts (`groups[field].lane` on `v0.2` archives). |
@@ -457,3 +430,94 @@ const skySurveyPreset: DeepgraphPreset = {
 - **Self-Contained Worker + Inlined `zstd.wasm`:**
   1. `dist/index.js` instantiates its Web Worker pool via `new Worker(new URL("assets/pmtiles.worker-*.js", import.meta.url), { type: "module" })` (`0` bare specifiers, inlined `data:application/wasm;base64,...` `zstd.wasm`), while `dist/standalone.js` inlines that worker directly as a cached `Blob` URL (`0` secondary network asset fetches).
   2. Consumers never hit broken `/assets/*.wasm` 404s or need custom worker/WASM bundler plugins.
+
+---
+
+## 8. Advanced: Custom Tone Mapping & Shader Controls
+
+For domain presets, scientific dynamic-range profiles, and custom multiscale shader tuning, `DeepgraphEncoding` and `plot.setViewOptions(patch)` expose ~20 low-level rendering controls beneath the default `exposure` knob:
+
+- **Pipeline & Multiscale Point Controls:**
+  - `pipeline`: `'cartesian' | 'optical'` — switches between Cartesian (`'points'` log-density / `'mean_field'` per-pixel mean) and `'optical'` additive accumulation.
+  - `zoomBalance` (`0.22` default): continuous log-zoom point diameter growth exponent in `pow(zoom, zoomBalance)`.
+  - `pointOpacity` (`'auto'` default, or `0.004..1.0`): per-point opacity override (`'auto'` adapts continuously with zoom).
+  - `smoothingKernel` (`1` default, `0..2`): pixel neighborhood kernel radius for `'mean_field'` (`Mode 2`) splatting.
+  - `maxDiscPixels` (`12_000_000` default, or `null` to disable): painted-pixel area ceiling per frame for `pointShape: 'disc'` in `'points'` mode, scaling disc radius uniformly across rendering, highlight rings, and GPU picking when exceeded.
+  - `size.zoomReveal` (`[overviewMinT, deepMinT]` or `ZoomRevealConfig`, `null` default): zoom-progressive low-end reveal schedule in normalized `size.domain` units for baseline 16-bit ACES `'optical'` views.
+- **Baseline 16-bit ACES Optical vs. Physical Linear-Flux (`opticalTone`):**
+  - **Baseline 16-bit ACES (`opticalTone.fluxModel` omitted):** Evaluates per-point RGB, applies `three_aces_filmic` + `linear_to_srgb`, and accumulates 16-bit integer channels (`2 × u32`, `0.0000%` stationary shimmer) with optional `overviewContrast`, `deepHighlightBoost`, and `autoExposure` log-zoom curves.
+  - **Physical Linear-Flux + Lupton `arcsinh` + `"area"` Summaries (`opticalTone.fluxModel` set):** Accumulates additive linear light into `4 × atomic<u32>` (`16 B/px`) storage buffers with energy-conserving Gaussian spread splatting and self-computed live GPU screen-percentile Lupton `arcsinh` stretch (`[4%, 50%, 99.7%]` `(lo, k, w)`, `0` `mapAsync` stalls, `linearPalette: true` by default so categorical swatches match exact legend sRGB colours and numeric ramps evaluate on the flux-weighted mean value). Supports three weighting modes (`SPEC.md §7.5.6`):
+    1. **Count = `1` per row (`size: null`):** Uses row counts (`n`) from any `.arrowtiles v0.2` `"area"` grid.
+    2. **Plain numeric weight (`size` column, `pow10` omitted or `0`, requires `stats[size].min >= 0`):** Linear weight equals the column value (`unit` auto-derived when omitted). On random-order archives (`metadata.priority.kind === 'random'`), `sampleGain` defaults to `'local'` (5×5 smoothed per-cell gain rescaled to exact region totals); set `sampleGain: false` for smooth filled `"area"` cells (requires stored sums of `size` and `size * color` in `"area"`).
+    3. **Logarithmic weight (`size` column and non-zero `pow10`):** Maps `v` to `10^(pow10 * v)` with optional zoom-dependent `brightKnee` compression and `grid.split` `"area"` residual subtraction.
+
+```ts
+interface ZoomRevealConfig {
+  thresholds: [number, number];
+  logZoomStops?: [number, number] | [number, number, number];
+  midProgress?: number;
+  feather?: number;
+}
+
+interface OpticalFluxModel {
+  pow10?: number;
+  unit?: number;
+  sampleGain?: boolean | 'tile' | 'local';
+  brightCompression?: boolean;
+  brightKnee?: {
+    base: number;
+    log10ZoomSlope?: number;
+    limit?: number;
+    exponent?: number;
+    deepZoomLog10Range?: [number, number];
+    minGate?: number;
+  };
+  spread?: {
+    baseSigma?: number;
+    deepSigmaAdd?: number;
+    brightGrow?: number;
+    maxSigma?: number;
+  };
+}
+
+interface OpticalArcsinhStretch {
+  gamma?: number;
+  saturation?: number;
+  linearPalette?: boolean;
+  blackPoint?: number;
+  whiteRange?: number;
+  peakWeight?: number;
+  stretchK?: number;
+  maxK?: number;
+  topScale?: number;
+  highlightKnee?: number;
+}
+
+interface OpticalToneMapping {
+  overviewContrast?: {
+    logZoomFade: [number, number];
+    sizeRamp: [number, number];
+    sizeGain: [number, number];
+    opacityRamp: [number, number];
+    opacityGain: [number, number];
+  };
+  deepHighlightBoost?: {
+    logZoomRange: [number, number];
+    minT: number;
+    slope: number;
+  };
+  autoExposure?: {
+    midZoomDip?: {
+      logZoomRange: [number, number];
+      minExposure: number;
+    };
+    deepLifts?: ReadonlyArray<{
+      logZoomRange: [number, number];
+      gain: number;
+      power?: number;
+    }>;
+  };
+  fluxModel?: OpticalFluxModel | null;
+  arcsinhStretch?: OpticalArcsinhStretch | null;
+}
+```

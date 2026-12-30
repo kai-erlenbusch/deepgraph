@@ -9,7 +9,9 @@ import type {
     PointHitEvent,
     TelemetrySnapshot,
     ViewOptionsPatch,
+    ViewStateSnapshot,
 } from '../../src/index.ts';
+import { evaluateColorRampHex24 } from '../../src/core/TileGpuStore.ts';
 import {
     buildScienceLensPatch,
     GAIA_OPTICAL_TONE,
@@ -96,6 +98,68 @@ export function renderCategoricalLegend(
         more.textContent = `+${dict.length - maxItems} more...`;
         container.appendChild(more);
     }
+
+    container.style.display = 'block';
+}
+
+export function renderNumericLegend(
+    container: HTMLElement | null,
+    vs: ViewStateSnapshot
+): void {
+    if (!container) return;
+    if (!vs.colorField) {
+        container.style.display = 'none';
+        return;
+    }
+    container.replaceChildren();
+
+    const header = document.createElement('div');
+    header.style.fontWeight = 'bold';
+    header.style.marginBottom = '6px';
+    header.textContent = vs.colorField;
+    container.appendChild(header);
+
+    const customStops = Array.isArray(vs.colorScale) ? vs.colorScale : [];
+    const stopsCss: string[] = [];
+    const nSamples = 16;
+    for (let i = 0; i <= nSamples; i++) {
+        const rawT = i / nSamples;
+        const effT = vs.invertScale ? 1.0 - rawT : rawT;
+        const hex = evaluateColorRampHex24(effT, vs.colorScale, customStops);
+        const pct = ((rawT * 1000) / 10).toFixed(1);
+        stopsCss.push(`#${hex.toString(16).padStart(6, '0')} ${pct}%`);
+    }
+
+    const bar = document.createElement('div');
+    bar.className = 'dg-numeric-legend-bar';
+    bar.style.width = '180px';
+    bar.style.height = '12px';
+    bar.style.borderRadius = '3px';
+    bar.style.border = '1px solid rgba(255, 255, 255, 0.24)';
+    bar.style.marginBottom = '5px';
+    bar.style.background = `linear-gradient(to right, ${stopsCss.join(', ')})`;
+    container.appendChild(bar);
+
+    const boundsRow = document.createElement('div');
+    boundsRow.className = 'dg-numeric-legend-bounds';
+    boundsRow.style.display = 'flex';
+    boundsRow.style.justifyContent = 'space-between';
+    boundsRow.style.gap = '12px';
+    boundsRow.style.fontSize = '11px';
+    boundsRow.style.color = '#e6edf3';
+
+    const [leftText, rightText] = vs.formatColorDomainBounds;
+    const leftSpan = document.createElement('span');
+    leftSpan.className = 'dg-numeric-legend-min';
+    leftSpan.textContent = leftText;
+
+    const rightSpan = document.createElement('span');
+    rightSpan.className = 'dg-numeric-legend-max';
+    rightSpan.textContent = rightText;
+
+    boundsRow.appendChild(leftSpan);
+    boundsRow.appendChild(rightSpan);
+    container.appendChild(boundsRow);
 
     container.style.display = 'block';
 }
@@ -196,9 +260,16 @@ export class ControlsPanel {
     private gui: GUI | null = null;
     private legendContainer: HTMLElement;
     private guiState: any = null;
+    private userEditedColorDomain = false;
+    private activeIsGaia = false;
+    private activeColorFieldCtrl: any = null;
+    private activeColorMinCtrl: any = null;
+    private activeColorMaxCtrl: any = null;
+    private activeTrueLightCtrl: any = null;
     private lastLegendKey = '';
     private unsubLoad: (() => void) | null = null;
     private unsubTelemetry: (() => void) | null = null;
+    private unsubDensity: (() => void) | null = null;
     private unsubClick: (() => void) | null = null;
     private unsubHover: (() => void) | null = null;
     private unsubBrush: (() => void) | null = null;
@@ -243,14 +314,38 @@ export class ControlsPanel {
                 }
             }
         });
-        this.unsubTelemetry = this.plot.on('telemetry', () => {
-            const curField = this.plot.getViewState().colorField;
-            const dictLen = curField ? (this.plot.getCategories(curField)?.length ?? 0) : 0;
-            const key = `${curField}:${dictLen}`;
+        const syncLegendIfViewChanged = () => {
+            const vs = this.plot.getViewState();
+            const dictLen = vs.colorField ? (this.plot.getCategories(vs.colorField)?.length ?? 0) : 0;
+            const scaleSig = Array.isArray(vs.colorScale)
+                ? vs.colorScale.join(',')
+                : vs.colorScale;
+            const key = `${vs.colorField}:${dictLen}:${vs.colorMin}:${vs.colorMax}:${vs.colorMinClamped ? 1 : 0}:${vs.colorMaxClamped ? 1 : 0}:${vs.invertScale ? 1 : 0}:${scaleSig}`;
             if (key !== this.lastLegendKey) {
+                if (this.guiState) {
+                    if (vs.colorField && this.guiState.colorField !== vs.colorField) {
+                        this.guiState.colorField = vs.colorField;
+                        this.activeColorFieldCtrl?.updateDisplay();
+                    }
+                    if (!this.activeIsGaia) {
+                        const nextTrueLight = Boolean(vs.opticalTone?.fluxModel);
+                        if (this.guiState.trueLightFlux !== nextTrueLight) {
+                            this.guiState.trueLightFlux = nextTrueLight;
+                            this.activeTrueLightCtrl?.updateDisplay();
+                        }
+                        if (!this.userEditedColorDomain) {
+                            this.guiState.colorMin = vs.colorMin;
+                            this.guiState.colorMax = vs.colorMax;
+                            this.activeColorMinCtrl?.updateDisplay();
+                            this.activeColorMaxCtrl?.updateDisplay();
+                        }
+                    }
+                }
                 this.refreshLegend();
             }
-        });
+        };
+        this.unsubTelemetry = this.plot.on('telemetry', syncLegendIfViewChanged);
+        this.unsubDensity = this.plot.on('density', syncLegendIfViewChanged);
     }
 
     public getGui(): GUI | null {
@@ -260,13 +355,20 @@ export class ControlsPanel {
     public refreshLegend(): void {
         const vs = this.plot.getViewState();
         const dict = vs.colorField ? this.plot.getCategories(vs.colorField) : undefined;
-        this.lastLegendKey = `${vs.colorField}:${dict?.length ?? 0}`;
-        renderCategoricalLegend(
-            this.legendContainer,
-            vs.colorField,
-            dict,
-            (idx) => this.plot.getCategoryColorHex(idx)
-        );
+        const scaleSig = Array.isArray(vs.colorScale) ? vs.colorScale.join(',') : vs.colorScale;
+        this.lastLegendKey = `${vs.colorField}:${dict?.length ?? 0}:${vs.colorMin}:${vs.colorMax}:${vs.colorMinClamped ? 1 : 0}:${vs.colorMaxClamped ? 1 : 0}:${vs.invertScale ? 1 : 0}:${scaleSig}`;
+        if (dict && dict.length > 0) {
+            renderCategoricalLegend(
+                this.legendContainer,
+                vs.colorField,
+                dict,
+                (idx) => this.plot.getCategoryColorHex(idx)
+            );
+        } else if (vs.colorField) {
+            renderNumericLegend(this.legendContainer, vs);
+        } else {
+            this.legendContainer.style.display = 'none';
+        }
     }
 
     public rebuild(summary: DatasetMetadataSummary, isGaia: boolean): void {
@@ -274,6 +376,12 @@ export class ControlsPanel {
             this.gui.destroy();
             this.gui = null;
         }
+        this.activeIsGaia = isGaia;
+        this.userEditedColorDomain = false;
+        this.activeColorFieldCtrl = null;
+        this.activeColorMinCtrl = null;
+        this.activeColorMaxCtrl = null;
+        this.activeTrueLightCtrl = null;
 
         const vs = this.plot.getViewState();
         const schemaFields = summary.schemaFields;
@@ -306,7 +414,7 @@ export class ControlsPanel {
 
         const state = {
             scienceLens: 'Sky in Colour (G, BP-RP)',
-            mode: vs.pipeline === 'optical' ? 'Gaia Baseline' : 'Chart Mode',
+            mode: isGaia && vs.pipeline === 'optical' ? 'Gaia Baseline' : 'Chart Mode',
             detailOffset: vs.detailOffset,
             aggregationMode:
                 vs.aggregation === 'points'
@@ -449,8 +557,12 @@ export class ControlsPanel {
                 xField: state.xAxisLabel === SPATIAL_X_OPTION ? null : state.xAxisLabel,
                 yField: state.yAxisLabel === SPATIAL_Y_OPTION ? null : state.yAxisLabel,
                 colorField: state.colorField,
-                colorMin: state.colorMin,
-                colorMax: state.colorMax,
+                ...(isGaia || this.userEditedColorDomain
+                    ? {
+                          colorMin: state.colorMin,
+                          colorMax: state.colorMax,
+                      }
+                    : {}),
                 colorScale: resolveEffectiveColorScale(),
                 invertScale: state.invertScale,
                 lightBackground: state.lightBackground,
@@ -472,6 +584,13 @@ export class ControlsPanel {
             };
 
             this.plot.setViewOptions(patch);
+            if (!isGaia && !this.userEditedColorDomain) {
+                const nextVs = this.plot.getViewState();
+                state.colorMin = nextVs.colorMin;
+                state.colorMax = nextVs.colorMax;
+                colorMinCtrl?.updateDisplay();
+                colorMaxCtrl?.updateDisplay();
+            }
             this.refreshLegend();
         };
 
@@ -643,6 +762,7 @@ export class ControlsPanel {
             .name('Fit View');
 
         const handleColorFieldChange = (newField: string) => {
+            this.userEditedColorDomain = false;
             const st = summary.stats[newField];
             if (
                 st &&
@@ -654,11 +774,11 @@ export class ControlsPanel {
                 state.colorMax = st.max;
                 syncSliderRange(colorMinCtrl, st.min, st.max);
                 syncSliderRange(colorMaxCtrl, st.min, st.max);
-                if (this.gui) {
-                    this.gui.controllersRecursive().forEach((c: any) => c.updateDisplay());
-                }
             }
             pushStateToPlot();
+            if (this.gui) {
+                this.gui.controllersRecursive().forEach((c: any) => c.updateDisplay());
+            }
         };
 
         const handleSizeFieldChange = (newField: string) => {
@@ -686,7 +806,7 @@ export class ControlsPanel {
             .add(state, 'aggregationMode', ['Mean Field (Per-Pixel Mean)', 'Log-Density Points'])
             .name('Field Blending')
             .onChange(pushStateToPlot);
-        chartFolder
+        this.activeColorFieldCtrl = chartFolder
             .add(state, 'colorField', colorSizeOptions)
             .name('Color By')
             .onChange(handleColorFieldChange);
@@ -740,11 +860,19 @@ export class ControlsPanel {
         colorMinCtrl = chartFolder
             .add(state, 'colorMin', initColorBounds.min, initColorBounds.max)
             .name('Color Min')
-            .onChange(pushStateToPlot);
+            .onChange(() => {
+                this.userEditedColorDomain = true;
+                pushStateToPlot();
+            });
         colorMaxCtrl = chartFolder
             .add(state, 'colorMax', initColorBounds.min, initColorBounds.max)
             .name('Color Max')
-            .onChange(pushStateToPlot);
+            .onChange(() => {
+                this.userEditedColorDomain = true;
+                pushStateToPlot();
+            });
+        this.activeColorMinCtrl = colorMinCtrl;
+        this.activeColorMaxCtrl = colorMaxCtrl;
 
         let initSizeBounds = {
             min: Math.min(state.sizeMin, state.sizeMax, -2.0),
@@ -803,7 +931,7 @@ export class ControlsPanel {
                 }
                 pushStateToPlot();
             };
-            multiscaleFolder
+            this.activeTrueLightCtrl = multiscaleFolder
                 .add(state, 'trueLightFlux')
                 .name('True-Light Flux')
                 .onChange(pushStateToPlot);
@@ -900,6 +1028,7 @@ export class ControlsPanel {
         }
         if (this.unsubLoad) this.unsubLoad();
         if (this.unsubTelemetry) this.unsubTelemetry();
+        if (this.unsubDensity) this.unsubDensity();
         if (this.unsubClick) this.unsubClick();
         if (this.unsubHover) this.unsubHover();
         if (this.unsubBrush) this.unsubBrush();

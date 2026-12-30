@@ -589,6 +589,10 @@ export class PMTilesClient {
     areaResolvedHasGain = false;
     areaResolvedData: ResolvedMode2AreaData | null = null;
     public onAreaDataUpdated: ((data: ResolvedMode2AreaData | null) => void) | null = null;
+    public enableTopTileQuantiles = false;
+    public onTopTileQuantiles:
+        | ((quantiles: Record<string, [number, number] | null>) => void)
+        | null = null;
     private nextReqId = 0;
     destroyed = false;
     directoryWarm = false;
@@ -1288,6 +1292,48 @@ export class PMTilesClient {
             this.allWorkers[0]
         );
         return mk(true, res);
+    }
+
+    public async computeTopTileColumnQuantiles(
+        columnName: string,
+        signal?: AbortSignal
+    ): Promise<Record<string, [number, number] | null>> {
+        if (this.destroyed || this.allWorkers.length === 0) return {};
+        const laneIdx = this.v02Lanes ? this.colToLane.get(columnName) : 0;
+        if (laneIdx === undefined) return {};
+        const rawBuf = await this.fetchSingleV02Piece(
+            0,
+            0,
+            laneIdx,
+            '0/0/0',
+            1_000_000,
+            signal,
+            true,
+            true
+        );
+        if (!rawBuf || this.destroyed) {
+            return { [columnName]: null };
+        }
+        const copy = rawBuf.slice(0);
+        try {
+            const res = await this.sendRpc(
+                {
+                    action: 'compute_top_tile_quantiles',
+                    buffers: [copy],
+                    ...(this.v02Lanes ? { laneIndices: [laneIdx] } : {}),
+                    colOrigins: this.colOrigins,
+                },
+                [copy],
+                undefined,
+                signal
+            );
+            return res?.quantiles && typeof res.quantiles === 'object' ? res.quantiles : {};
+        } catch (err: any) {
+            if (err?.name !== 'AbortError' && !signal?.aborted) {
+                this.evictPickPiece('0/0/0', laneIdx);
+            }
+            throw err;
+        }
     }
 
     private cachePickPiece(
@@ -2818,7 +2864,8 @@ export class PMTilesClient {
                 : act === 'index_tile_rowids' ||
                   act === 'decompress' ||
                   act === 'get_schema' ||
-                  act === 'inspect_archive_metadata';
+                  act === 'inspect_archive_metadata' ||
+                  act === 'compute_top_tile_quantiles';
             if (resolver) {
                 this.rowDecodeResolvers.delete(data.id);
                 if (data.cacheMiss && resolver.onCacheMiss) resolver.onCacheMiss();
@@ -2843,6 +2890,9 @@ export class PMTilesClient {
                 } else {
                     if (data.dictionaries && this.onDictionariesLoaded) {
                         this.onDictionariesLoaded(data.dictionaries);
+                    }
+                    if (data.topTileQuantiles && typeof data.topTileQuantiles === 'object') {
+                        this.onTopTileQuantiles?.(data.topTileQuantiles);
                     }
                     if (data.areaColBuffers && typeof data.areaColBuffers === 'object') {
                         this.pendingAppendAreaCols.set(data.columns, data.areaColBuffers);
@@ -2902,6 +2952,9 @@ export class PMTilesClient {
                 const numRows = data.numRows;
                 if (data.dictionaries && this.onDictionariesLoaded) {
                     this.onDictionariesLoaded(data.dictionaries);
+                }
+                if (data.topTileQuantiles && typeof data.topTileQuantiles === 'object') {
+                    this.onTopTileQuantiles?.(data.topTileQuantiles);
                 }
                 if (typeof data.rowIndexBytes === 'number' && data.rowIndexBytes > 0) {
                     this.indexedRowIdTileKeys.add(data.key);
@@ -3262,6 +3315,9 @@ export class PMTilesClient {
                 pooledColumns,
                 colOrigins: this.colOrigins,
                 retainRowIds: shouldRetainRowIds,
+                ...(this.enableTopTileQuantiles && key === '0/0/0'
+                    ? { computeTopTileQuantiles: true }
+                    : {}),
             };
             this.dispatchToWorker(payload, transferables, signal);
         });

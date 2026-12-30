@@ -154,12 +154,31 @@ export class RenderLoop {
         const fluxParams = store.evaluateLinearFluxZoomParams
             ? store.evaluateLinearFluxZoomParams(relZoom)
             : null;
+        const cOrigin = store.colOrigins?.[cf] ?? 0;
+        const cStat = cf ? session.summary?.stats?.[cf] : undefined;
+        const colorStatBounds: [number, number] | null =
+            cStat &&
+            cStat.type !== 'categorical' &&
+            Number.isFinite(cStat.min) &&
+            Number.isFinite(cStat.max)
+                ? [cStat.min, cStat.max]
+                : null;
+        const colorDomain: [number, number] | undefined = cfg?.color?.domain
+            ? [cfg.color.domain[0] + cOrigin, cfg.color.domain[1] + cOrigin]
+            : undefined;
+        const mode2EncBounds: [number, number] = [
+            (store.mode2EncMin ?? 0) + cOrigin,
+            (store.mode2EncMin ?? 0) + (store.mode2EncSpan ?? 1) + cOrigin,
+        ];
         const areaPlan = evaluateAreaDensityPlan({
             hasDataset: true,
             xField: xf,
             yField: yf,
             colorField: cf,
             colorScale: cfg?.color?.range,
+            colorDomain,
+            colorStatBounds,
+            mode2EncBounds,
             sizeField: rawSf,
             isCategorical,
             computeMode: store.computeMode,
@@ -207,7 +226,6 @@ export class RenderLoop {
 
         const readyInViewKeys = store.getReadyInViewTileKeys();
         const targetAreaZ = Math.max(currentZ + 1, Math.max(0, Math.floor(currentZoom)) + 1);
-        const cOrigin = store.colOrigins?.[cf] ?? 0;
         const expKind = areaPlan.areaKind;
 
         const sharedSpec = {

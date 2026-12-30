@@ -43,11 +43,13 @@ import {
     compileSlotBitmaskSlices,
     compileTileCategoryBitsets,
     computeAreaResidualCells,
+    computeColumnPercentileDomain,
     computeMode0SplitAreaCells,
     decodeRowFromTables,
     evaluateWorkerColorRampRgb,
     extractTileColumnsFromTables,
     extractTileRowIndexFromTables,
+    extractTopTileColumnQuantilesFromTables,
     FLECHETTE_IPC_OPTIONS,
     getPackedByteWidth,
     listMode0PlainAreaMatches,
@@ -2731,6 +2733,240 @@ describe('Any-Number-As-Light — Plain Weights, Count-1 Nullable Grids, Local S
             assert.equal(header.maxZoom >= 4, true);
         } finally {
             fs.closeSync(fd);
+        }
+    });
+
+    it('computes 1%..99% top-tile quantiles (quantile_cont) across skewed distributions, 99.5% zeros, constants, NULL/NaN, N<2, 1D RTO & real lmsys_light', async () => {
+        // 1. Exact DuckDB `quantile_cont` (`pos = p * (N - 1)`) on continuous Float64 skewed distribution:
+        const nSkew = 1001; // pos(0.01) = 10, pos(0.99) = 990
+        const skewFloats = new Float64Array(nSkew);
+        for (let i = 0; i < nSkew; i++) {
+            skewFloats[i] = Math.exp(i * 0.008) + 0.125;
+        }
+        const qFloat = computeColumnPercentileDomain(skewFloats);
+        assert.ok(qFloat);
+        assert.ok(Math.abs(qFloat[0] - skewFloats[10]) < 1e-12);
+        assert.ok(Math.abs(qFloat[1] - skewFloats[990]) < 1e-12);
+
+        // 2. Integer column cleans fractional `.01` / `.99` endpoints while matching exact quantiles:
+        const skewInts = new Float64Array(1000);
+        for (let i = 0; i < 990; i++) skewInts[i] = 1 + Math.floor((i / 990) * 605);
+        for (let i = 990; i < 1000; i++) skewInts[i] = 606 + (i - 990) * 750; // outliers up to 7,356
+        const qInt = computeColumnPercentileDomain(skewInts, { statBounds: [1, 8113] });
+        assert.ok(qInt);
+        assert.equal(Number.isInteger(qInt[0]), true);
+        assert.equal(Number.isInteger(qInt[1]), true);
+        assert.ok(qInt[0] >= 5 && qInt[0] <= 8);
+        assert.ok(qInt[1] >= 605 && qInt[1] <= 606);
+
+        // 3. 99.5% zeros (`9,950` zeros + `50` positive values `10..500`) AND 99.00% zeros on all-integer
+        //    indicator/rebate columns (`24,750` zeros + `250` ones or `10..500`, where `0.99 * 24999 = 24749.01`
+        //    straddles `0` and `1`/`10` and rounds to `[0, 0]`) -> `null` fallback (never fractional `[0, 0.01]`!):
+        const mostlyZeros = new Float64Array(10_000);
+        for (let i = 9_950; i < 10_000; i++) {
+            mostlyZeros[i] = 10 + ((i - 9_950) / 49) * 490;
+        }
+        assert.equal(
+            computeColumnPercentileDomain(mostlyZeros),
+            null,
+            '99.5% zeros has empty 1%..99% interval and must return null for [min, max] fallback'
+        );
+        const binary99PctZeros = new Float64Array(25_000);
+        binary99PctZeros.fill(1, 24_750);
+        assert.equal(
+            computeColumnPercentileDomain(binary99PctZeros),
+            null,
+            '99.00% zeros binary 0/1 integer column must fall back to null ([0, 1]) instead of fractional [0, 0.01]'
+        );
+        const intRebate99PctZeros = new Float64Array(25_000);
+        for (let i = 24_750; i < 25_000; i++) {
+            intRebate99PctZeros[i] = 10 + ((i - 24_750) % 491);
+        }
+        assert.equal(
+            computeColumnPercentileDomain(intRebate99PctZeros),
+            null,
+            '99.00% zeros integer column where p99 < 0.5 must fall back to null ([0, 500]) instead of fractional [0, 0.1]'
+        );
+
+        // 3b. High-offset 1D RTO (`colOrigin >= 2^53`, e.g. `1e16` or nanosecond `1.7e18` Int64 timestamps):
+        //     Sorting & `quantile_cont` interpolation run on shifted residuals before adding `colOrigin` back!
+        const rtoResiduals = Float64Array.from({ length: 101 }, (_, i) => i);
+        const qHighRto = computeColumnPercentileDomain(rtoResiduals, {
+            colOrigin: 18_014_398_509_481_984, // 2^54 (> Number.MAX_SAFE_INTEGER)
+            roundIfAllIntegers: false,
+        });
+        assert.ok(qHighRto);
+        assert.ok(qHighRto[1] > qHighRto[0], '2^54 1D-RTO residual span must remain non-degenerate');
+        const nsBase = 1_704_067_200_000_000_000n; // ~1.704e18 ns (> 2^60)
+        const nsOriginNum = Number(nsBase);
+        const nsExactOrigin = BigInt(nsOriginNum);
+        const tNs = tableFromColumns({
+            ts_ns: columnFromArray(
+                Array.from({ length: 101 }, (_, i) => nsExactOrigin + BigInt(i * 1_000)),
+                int64()
+            ),
+        });
+        const extractedNs = extractTopTileColumnQuantilesFromTables([tNs], undefined, {
+            ts_ns: nsOriginNum,
+        });
+        assert.ok(extractedNs?.ts_ns);
+        assert.ok(extractedNs!.ts_ns![1] > extractedNs!.ts_ns![0]);
+
+        // 4. All-equal constant column & N < 2 (0 rows, 1 row, or 99 NaNs + 1 finite row) -> `null`:
+        assert.equal(computeColumnPercentileDomain(new Float64Array(500).fill(42.0)), null);
+        assert.equal(computeColumnPercentileDomain([]), null);
+        assert.equal(computeColumnPercentileDomain([123.4]), null);
+        const oneFiniteAmongNaNs = new Float64Array(100).fill(Number.NaN);
+        oneFiniteAmongNaNs[37] = 99.5;
+        assert.equal(computeColumnPercentileDomain(oneFiniteAmongNaNs), null);
+
+        // 5. NaN / NULL / Infinity exclusion + 1D RTO `colOrigin` restoration in Arrow IPC lane tables:
+        const baseEpoch = 1_710_000_000_000n;
+        const tMetric = tableFromColumns({
+            metric_f64: columnFromArray(
+                [null, 10.5, Number.NaN, 20.5, 30.5, null, 40.5, 5000.25],
+                float64()
+            ),
+        });
+        const tTs = tableFromColumns({
+            ts_i64: columnFromArray(
+                [
+                    baseEpoch + 100n,
+                    null,
+                    baseEpoch + 200n,
+                    baseEpoch + 300n,
+                    baseEpoch + 400n,
+                    baseEpoch + 90_000n,
+                ],
+                int64()
+            ),
+        });
+        const tMostlyZero = tableFromColumns({
+            mostly_zero: columnFromArray(
+                Array.from({ length: 400 }, (_, i) => (i === 399 ? 500 : 0)),
+                int32()
+            ),
+        });
+        const tCat = tableFromColumns({
+            cat_col: columnFromArray(['a', 'b', 'a', 'c', 'b', 'a'], dictionary(utf8(), int8())),
+        });
+        const extractedQ = extractTopTileColumnQuantilesFromTables(
+            [tMetric, tTs, tMostlyZero, tCat],
+            undefined,
+            { ts_i64: Number(baseEpoch) }
+        );
+        assert.ok(extractedQ);
+        // `cat_col` is dictionary-encoded -> skipped!
+        assert.equal('cat_col' in extractedQ, false);
+        // `mostly_zero` (399/400 = 99.75% zeros) -> `null`!
+        assert.equal(extractedQ.mostly_zero, null);
+        // `metric_f64` has 5 finite values `[10.5, 20.5, 30.5, 40.5, 5000.25]` (`N = 5`, `0.01*4 = 0.04`, `0.99*4 = 3.96`):
+        assert.ok(extractedQ.metric_f64);
+        assert.ok(Math.abs(extractedQ.metric_f64![0] - (10.5 + 0.04 * 10.0)) < 1e-9);
+        assert.ok(Math.abs(extractedQ.metric_f64![1] - (40.5 + 0.96 * (5000.25 - 40.5))) < 1e-9);
+        // `ts_i64` restored `baseEpoch` (`1.71e12`) in Float64:
+        assert.ok(extractedQ.ts_i64);
+        assert.ok(extractedQ.ts_i64![0] >= Number(baseEpoch) + 100);
+        assert.ok(extractedQ.ts_i64![1] <= Number(baseEpoch) + 90_000);
+
+        // 6. Real `lmsys_light.arrowtiles` top-tile `0/0/0` vs full 2,835,490-row `quantile_cont` (`<= 10%` on both 1% & 99%):
+        const siblingLmsys = path.resolve(
+            path.dirname(fileURLToPath(import.meta.url)),
+            '..',
+            '..',
+            '..',
+            'duckdb-arrowtiles',
+            'logs',
+            'assets',
+            'v02_test_files',
+            'lmsys_light.arrowtiles'
+        );
+        const zstdDec = (zlib as any).zstdDecompressSync as
+            | ((buf: Uint8Array) => Buffer)
+            | undefined;
+        if (fs.existsSync(siblingLmsys) && typeof zstdDec === 'function') {
+            const { parseLaneTablesFromPayloads } = await import('../../src/workerCodec.ts');
+            const { V02_LANE_STEP } = await import('../../src/PMTilesClient.ts');
+            const fd = fs.openSync(siblingLmsys, 'r');
+            try {
+                const src = {
+                    getKey: () => siblingLmsys,
+                    getBytes: async (offset: number, length: number) => {
+                        const buf = Buffer.alloc(length);
+                        const n = fs.readSync(fd, buf, 0, length, offset);
+                        return {
+                            data: buf.buffer.slice(
+                                buf.byteOffset,
+                                buf.byteOffset + n
+                            ) as ArrayBuffer,
+                        };
+                    },
+                };
+                const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+                    const code = comp as number;
+                    if (comp === Compression.None || code === 1) return ab;
+                    if (comp === Compression.Gzip || code === 2) {
+                        return decompressSync(new Uint8Array(ab)).slice().buffer as ArrayBuffer;
+                    }
+                    return zstdDec(new Uint8Array(ab)).slice().buffer as ArrayBuffer;
+                };
+                const cache = new SharedPromiseCache(256, true, decomp);
+                const pm = new PMTiles(src, cache, decomp);
+                const header = await pm.getHeader();
+                const metadata: any = await pm.getMetadata();
+                const hdrMeta = validateArchiveHeaderMetadata(metadata);
+                const laneConfigs = hdrMeta.rawLaneSpecs.map((s) => ({
+                    index: s.index,
+                    name: s.name,
+                    kind: s.kind,
+                    isKnown: s.isKnown,
+                    schemaBytes: s.schemaBytes,
+                    packing: s.packing,
+                    requireChecksum: true,
+                }));
+
+                const readPieceRaw = async (pieceId: number): Promise<ArrayBuffer | null> => {
+                    const walk = async (dirOff: number, dirLen: number): Promise<ArrayBuffer | null> => {
+                        const entries = await cache.getDirectory(src, dirOff, dirLen, header);
+                        const hit = findTile(entries, pieceId);
+                        if (!hit) return null;
+                        if (hit.runLength === 0) {
+                            return walk(header.leafDirectoryOffset + hit.offset, hit.length);
+                        }
+                        const r = await src.getBytes(header.tileDataOffset + hit.offset, hit.length);
+                        return r.data;
+                    };
+                    return walk(header.rootDirectoryOffset, header.rootDirectoryLength);
+                };
+
+                for (const [colName, laneIdx, trueP01Ref, trueP99Ref] of [
+                    ['num_of_tokens', 2, 1, 606],
+                    ['turn', 3, 1, 45],
+                ] as const) {
+                    const topBuf = await readPieceRaw(laneIdx * V02_LANE_STEP + 0);
+                    assert.ok(topBuf, `expected 0/0/0 piece for ${colName}`);
+                    const topTables = parseLaneTablesFromPayloads(
+                        [topBuf],
+                        [laneIdx],
+                        laneConfigs,
+                        (u8) => new Uint8Array(zstdDec(u8))
+                    );
+                    const qTop = extractTopTileColumnQuantilesFromTables(topTables)?.[colName];
+                    assert.ok(qTop, `expected valid [p01, p99] on 0/0/0 ${colName}`);
+                    const relErr01 = Math.abs(qTop[0] - trueP01Ref) / Math.max(1, Math.abs(trueP01Ref));
+                    const relErr99 = Math.abs(qTop[1] - trueP99Ref) / Math.max(1, Math.abs(trueP99Ref));
+                    assert.ok(
+                        relErr01 <= 0.1,
+                        `${colName} p01=${qTop[0]} vs exact=${trueP01Ref} (relErr=${relErr01})`
+                    );
+                    assert.ok(
+                        relErr99 <= 0.1,
+                        `${colName} p99=${qTop[1]} vs exact=${trueP99Ref} (relErr=${relErr99})`
+                    );
+                }
+            } finally {
+                fs.closeSync(fd);
+            }
         }
     });
 });
