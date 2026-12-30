@@ -3501,6 +3501,8 @@ export function selectDisjointAreaRegions(params: {
     regions: AreaSubRegion[];
     distinctAreaTiles: AreaTileCoord[];
     neededTiles: AreaTileCoord[];
+    fullyCovered: boolean;
+    hasFailedUncovered: boolean;
 } {
     const {
         normBounds,
@@ -3516,8 +3518,27 @@ export function selectDisjointAreaRegions(params: {
     const minV = Math.max(0.0, normBounds.minV);
     const maxV = Math.min(1.0, normBounds.maxV);
 
-    if (archiveMaxZoom <= 0 || minU >= maxU || minV >= maxV) {
-        return { effectiveAreaZ: 0, regions: [], distinctAreaTiles: [], neededTiles: [] };
+    if (minU >= maxU || minV >= maxV) {
+        return {
+            effectiveAreaZ: 0,
+            regions: [],
+            distinctAreaTiles: [],
+            neededTiles: [],
+            fullyCovered: true,
+            hasFailedUncovered: false,
+        };
+    }
+    if (archiveMaxZoom <= 0) {
+        const rootDone =
+            renderedPointKeys.has('0/0/0') || knownEmptyPointKeys.has('0/0/0');
+        return {
+            effectiveAreaZ: 0,
+            regions: [],
+            distinctAreaTiles: [],
+            neededTiles: [],
+            fullyCovered: rootDone,
+            hasFailedUncovered: false,
+        };
     }
 
     const maxTilesCap =
@@ -3613,6 +3634,7 @@ export function selectDisjointAreaRegions(params: {
     };
 
     type WalkStatus = 'nothing_hidden' | 'covered' | 'fallback';
+    let rootUncoveredFallback = false;
 
     const walk = (
         z: number,
@@ -3713,6 +3735,7 @@ export function selectDisjointAreaRegions(params: {
         // Parent `key` is not ready yet: at z > 0 discard partial child regions so an ancestor
         // fallback never overlaps a ready deeper grandchild; at root z === 0 keep any ready descendants.
         if (z === 0 && childRegions.length > 0) {
+            rootUncoveredFallback = true;
             return { status: 'covered', regions: childRegions };
         }
         return { status: 'fallback', regions: [] };
@@ -3739,11 +3762,20 @@ export function selectDisjointAreaRegions(params: {
     const neededTiles = Array.from(neededMap.values()).sort(
         (a, b) => a.z - b.z || a.ty - b.ty || a.tx - b.tx
     );
+    const fullyCovered =
+        (rootRes.status === 'nothing_hidden' || rootRes.status === 'covered') &&
+        !rootUncoveredFallback;
+    const hasFailedUncovered =
+        !fullyCovered &&
+        neededTiles.length === 0 &&
+        (failedAreaKeys?.size ?? 0) > 0;
     return {
         effectiveAreaZ,
         regions: rootRes.regions,
         distinctAreaTiles,
         neededTiles,
+        fullyCovered,
+        hasFailedUncovered,
     };
 }
 

@@ -68,6 +68,10 @@ export interface Mode0AreaSyncSpec {
 export interface ResolvedMode2AreaData {
     areaKind?: 'mode2' | 'mode0_split';
     column: string;
+    colorColumn?: string;
+    hasGain?: boolean;
+    fullyCovered?: boolean;
+    hasFailedUncovered?: boolean;
     cells: number;
     cellsStride?: 2 | 4;
     regions: AreaSubRegion[];
@@ -543,6 +547,7 @@ export class PMTilesClient {
         string,
         Map<string, { attempts: number; nextRetryAt: number }>
     >();
+    areaStickyFailedPairs = new Set<string>();
     areaFetchInflight = new Map<string, Promise<void>>();
     areaFetchCtrls = new Set<AbortController>();
     areaPendingPieces = new Map<string, Map<string, ArrayBuffer[]>>();
@@ -609,6 +614,7 @@ export class PMTilesClient {
     private corePmtiles: PMTiles;
     public currentMaxZ = 0;
     public archiveMaxZoom = 14;
+    private visibleDepthComplete = false;
 
     constructor(
         coreSource: TileSource,
@@ -742,6 +748,7 @@ export class PMTilesClient {
     ): void {
         this.rootBounds = rootBounds;
         this.archiveMaxZoom = Math.max(0, Math.min(20, archiveMaxZoom));
+        this.visibleDepthComplete = false;
         this.v02Lanes = null;
         this.colToLane.clear();
         this.groupsLanes.clear();
@@ -1078,6 +1085,73 @@ export class PMTilesClient {
                 Object.keys(this.mode2AreaMatches).length > 0 ||
                 Object.keys(this.mode0PlainAreaMatches).length > 0 ||
                 Object.keys(this.mode0SplitAreaMatches).length > 0
+        );
+    }
+
+    public get isViewportDepthComplete(): boolean {
+        return this.visibleDepthComplete;
+    }
+
+    public get isAreaResolvedBoundsStale(): boolean {
+        return (
+            this.areaLastBoundsSig !== '' &&
+            this.areaResolvedBoundsSig !== this.areaLastBoundsSig
+        );
+    }
+
+    public get activeAreaPairKey(): string {
+        return this.areaActivePairKey;
+    }
+
+    public get hasExhaustedAreaFailureForActivePair(): boolean {
+        if (!this.areaActivePairKey) return false;
+        return (
+            this.areaStickyFailedPairs.has(this.areaActivePairKey) ||
+            getExhaustedAreaKeys(this, this.areaActivePairKey).length > 0
+        );
+    }
+
+    public resolveExpectedAreaPairKey(params: {
+        areaKind: 'mode0_split' | 'mode2' | null;
+        sizeField: string;
+        reqPow10: number;
+        colorField: string;
+        colorScale?: string | ReadonlyArray<number>;
+        isCategoricalColor: boolean;
+        sampleGain: false | 'tile' | 'local';
+    }): string {
+        if (!params.areaKind || !this.v02Lanes) return '';
+        if (params.areaKind === 'mode2') {
+            const m = this.getMode2AreaMatch(params.colorField);
+            return m ? `${m.gridLane}:${m.sumLane}` : '';
+        }
+        const sm = this.getMode0SplitAreaMatch(
+            params.sizeField,
+            params.reqPow10,
+            params.colorField
+        );
+        if (!sm) return '';
+        const gainMode =
+            sm.pow10 === 0 && (params.sampleGain === 'local' || params.sampleGain === 'tile')
+                ? params.sampleGain
+                : false;
+        const constantColor =
+            !params.isCategoricalColor && isConstantColorScale(params.colorScale);
+        const cLane =
+            !gainMode &&
+            params.colorField &&
+            !constantColor &&
+            Object.prototype.hasOwnProperty.call(sm.colorSumLaneByColumn, params.colorField)
+                ? sm.colorSumLaneByColumn[params.colorField]
+                : -1;
+        return `s0:${sm.gridLane}:${sm.fluxSumLane}:${cLane}`;
+    }
+
+    public hasExhaustedAreaFailureForExpectedPair(expectedPairKey: string): boolean {
+        if (!expectedPairKey || expectedPairKey !== this.areaActivePairKey) return false;
+        return (
+            this.areaStickyFailedPairs.has(expectedPairKey) ||
+            getExhaustedAreaKeys(this, expectedPairKey).length > 0
         );
     }
 
@@ -2721,6 +2795,7 @@ export class PMTilesClient {
         this.deadTiles.clear();
         this.deadTileTimestamps.clear();
         this.tileIndexWorker.clear();
+        this.visibleDepthComplete = false;
     }
 
     private handleWorkerMessage(e: MessageEvent, worker: Worker) {
@@ -3030,6 +3105,10 @@ export class PMTilesClient {
         }
 
         this.enforceCacheLimits();
+        this.visibleDepthComplete =
+            effectiveZ >= this.archiveMaxZoom &&
+            candidateTiles.length <= budget &&
+            this.deadTiles.size === 0;
         if (selectedTiles.length > 0 && this.currentlyVisibleIds.size === 0) {
             this.emitZeroVisibleTilesErrorIfAllDead(true);
         }
@@ -3775,6 +3854,12 @@ function clearExhaustedAreaBackoff(
         return changed;
     };
     let anyChanged = false;
+    if (pairKey !== undefined) {
+        if (c.areaStickyFailedPairs.delete(pairKey)) anyChanged = true;
+    } else if (c.areaStickyFailedPairs.size > 0) {
+        c.areaStickyFailedPairs.clear();
+        anyChanged = true;
+    }
     const targets =
         pairKey !== undefined ? [[pairKey, c.areaBackoffByPair.get(pairKey)] as const] : Array.from(c.areaBackoffByPair.entries());
     for (const [pk, bMap] of targets) {
@@ -3909,6 +3994,7 @@ function resetAllAreaState(c: PMTilesClient, notifyWorker: boolean): void {
     c.workerDecodedAreaGridBytes = 0;
     c.areaAbsentByPair.clear();
     c.areaBackoffByPair.clear();
+    c.areaStickyFailedPairs.clear();
     c.areaPendingPieces.clear();
     if (notifyWorker && c.allWorkers.length > 0) {
         c.allWorkers[0].postMessage({
@@ -4018,17 +4104,18 @@ function syncAreaGridsImpl(
             sMatch.pow10 === 0 && (spec.sampleGain === 'local' || spec.sampleGain === 'tile')
                 ? spec.sampleGain
                 : false;
-        const cLane =
-            !gainMode &&
-            spec.colorField &&
-            Object.prototype.hasOwnProperty.call(sMatch.colorSumLaneByColumn, spec.colorField)
-                ? sMatch.colorSumLaneByColumn[spec.colorField]
-                : -1;
         const isCatColor =
             spec.isCategoricalColor !== undefined
                 ? Boolean(spec.isCategoricalColor)
                 : Boolean(spec.colorField && c.catCols.includes(spec.colorField));
         const constantColor = !isCatColor && isConstantColorScale(spec.colorScale);
+        const cLane =
+            !gainMode &&
+            !constantColor &&
+            spec.colorField &&
+            Object.prototype.hasOwnProperty.call(sMatch.colorSumLaneByColumn, spec.colorField)
+                ? sMatch.colorSumLaneByColumn[spec.colorField]
+                : -1;
         // If colour is categorical or lacks a matching colour sum lane (`cLane < 0`) with a non-constant scale,
         // smooth filled cells cannot reconstruct unloaded cell hues accurately; only run when `sampleGain` is active!
         if (
@@ -4161,7 +4248,11 @@ function syncAreaGridsImpl(
     const boundsSig = `${pairKey}:${evalSig}|${candZ}:${tx0},${tx1},${ty0},${ty1}`;
     const baseSig = `${boundsSig}|${renderedSorted.join(',')}|${c.knownEmptyTiles.size}`;
     const { fullSig, pendingCount, retryReadyCount } = buildAreaFullSig(c, pairKey, baseSig);
-    if (fullSig === c.areaLastResolvedSig && pendingCount === 0 && retryReadyCount === 0) return;
+    if (fullSig === c.areaLastResolvedSig && pendingCount === 0 && retryReadyCount === 0) {
+        c.areaLastBoundsSig = boundsSig;
+        c.areaQueuedJob = null;
+        return;
+    }
 
     c.areaLatestSpec = {
         areaKind,
@@ -4390,13 +4481,27 @@ async function pumpAreaResolveLoop(c: PMTilesClient): Promise<void> {
                 }
             }
 
+            const fullyCovered = Boolean(res.fullyCovered);
+            if (res.hasFailedUncovered) {
+                c.areaStickyFailedPairs.add(job.pairKey);
+            } else if (fullyCovered) {
+                c.areaStickyFailedPairs.delete(job.pairKey);
+            }
+            const hasFailedUncovered =
+                !fullyCovered &&
+                (Boolean(res.hasFailedUncovered) || c.areaStickyFailedPairs.has(job.pairKey));
+            const hasGain = Boolean(job.rpcExtras.gainMode);
             c.areaLastResolvedSig = buildAreaFullSig(c, job.pairKey, job.baseSig).fullSig;
             c.areaResolvedBoundsSig = job.boundsSig;
-            c.areaResolvedHasGain = Boolean(job.rpcExtras.gainMode);
+            c.areaResolvedHasGain = hasGain;
 
             c.areaResolvedData = {
                 areaKind: job.areaKind,
                 column: job.column,
+                colorColumn: String(job.rpcExtras.colorColumn ?? ''),
+                hasGain,
+                fullyCovered,
+                hasFailedUncovered,
                 cells: job.cells,
                 cellsStride: job.areaKind === 'mode0_split' ? 4 : 2,
                 regions: Array.isArray(res.regions) ? res.regions : [],

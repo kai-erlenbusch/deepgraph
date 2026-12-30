@@ -1807,10 +1807,28 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
         return this.activeAreaData;
     }
 
+    public hasAreaCellsBuffer(): boolean {
+        return this.areaCellsBuffer !== null;
+    }
+
     public setAreaGridData(data: ResolvedMode2AreaData | null): void {
         if (this.disposed) return;
-        if (!data || data.regions.length === 0 || data.cellsBuffer.byteLength === 0) {
+        if (!data) {
             this.clearAreaGridData();
+            return;
+        }
+        if (data.regions.length === 0 || data.cellsBuffer.byteLength === 0) {
+            this.areaBindGroup = null;
+            this.areaBindGroupFilterBuf = null;
+            if (this.areaCellsBuffer) {
+                this.areaCellsBuffer.destroy();
+                this.areaCellsBuffer = null;
+            }
+            if (this.areaDispatchBuffer) {
+                this.areaDispatchBuffer.destroy();
+                this.areaDispatchBuffer = null;
+            }
+            this.activeAreaData = data;
             return;
         }
         if (!this.init()) return;

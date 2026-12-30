@@ -9,6 +9,7 @@ import {
   buildEqualRowsV02Archive,
   buildNoAreaV02Archive,
   buildShopSalesV02Archive,
+  buildSmallV01Archive,
 } from './helpers/v02TestArchiveBuilder.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -108,6 +109,61 @@ async function inspectArchivePieces(filePath: string): Promise<{
   }
 }
 
+async function inspectArchiveBufferPieces(memBuf: Buffer): Promise<{
+  header: any;
+  metadata: any;
+  pieces: PieceSpanInfo[];
+}> {
+  const src = {
+    getKey: () => `mem-${memBuf.byteLength}`,
+    getBytes: async (offset: number, length: number) => {
+      const slice = memBuf.subarray(offset, offset + length);
+      const copy = new Uint8Array(slice.byteLength);
+      copy.set(slice);
+      return { data: copy.buffer as ArrayBuffer };
+    },
+  };
+  const decomp = async (ab: ArrayBuffer, comp: Compression): Promise<ArrayBuffer> => {
+    const code = comp as number;
+    if (comp === Compression.None || code === 1) return ab;
+    if (comp === Compression.Gzip || code === 2) {
+      const out = zlib.gunzipSync(new Uint8Array(ab));
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+    }
+    const out = zlibAny.zstdDecompressSync(new Uint8Array(ab));
+    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+  };
+  const cache = new SharedPromiseCache(512, true, decomp);
+  const pm = new PMTiles(src, cache, decomp);
+  const header = await pm.getHeader();
+  const metadata: any = await pm.getMetadata();
+  const lanes: any[] = Array.isArray(metadata?.lanes) ? metadata.lanes : [];
+  const pieces: PieceSpanInfo[] = [];
+  const walkDir = async (dirOff: number, dirLen: number) => {
+    if (!dirLen || dirLen <= 0) return;
+    const entries = await cache.getDirectory(src, dirOff, dirLen, header);
+    for (const e of entries) {
+      if (e.runLength > 0) {
+        const lane = lanes.length > 0 ? Math.floor(e.tileId / V02_LANE_STEP) : 0;
+        const tileId = e.tileId - lane * V02_LANE_STEP;
+        pieces.push({
+          lane,
+          laneName: lanes[lane]?.name ?? `lane_${lane}`,
+          laneKind: lanes[lane]?.kind ?? 'columns',
+          tileId,
+          isTier0: tileId <= 20,
+          start: header.tileDataOffset + e.offset,
+          end: header.tileDataOffset + e.offset + e.length,
+        });
+      } else {
+        await walkDir(header.leafDirectoryOffset + e.offset, e.length);
+      }
+    }
+  };
+  await walkDir(header.rootDirectoryOffset, header.rootDirectoryLength);
+  return { header, metadata, pieces };
+}
+
 /**
  * Same-origin HTTP 206 Range router (`/__range_v02/<routeKey>`) supporting:
  * - Zero-copy read-only `fs.openSync` / `fs.readSync` serving from any disk path (0 file copies)
@@ -129,7 +185,7 @@ async function attachSameOriginRangeRouter(page: Page) {
     | ((
         req: RecordedRangeRequest,
         buf: Buffer
-      ) => { status?: number; body?: Buffer | string } | null)
+      ) => { status?: number; body?: Buffer | string; delayMs?: number } | null)
     | null = null;
 
   await page.route('**/__range_v02/*', async (route) => {
@@ -225,6 +281,9 @@ async function attachSameOriginRangeRouter(page: Page) {
     if (faultInjector) {
       const fault = faultInjector(rec, buf);
       if (fault) {
+        if (fault.delayMs && fault.delayMs > 0) {
+          await new Promise((r) => setTimeout(r, fault.delayMs));
+        }
         const fStatus = fault.status ?? statusCode;
         if (fStatus >= 400) {
           await route.fulfill({
@@ -281,7 +340,7 @@ async function attachSameOriginRangeRouter(page: Page) {
         | ((
             req: RecordedRangeRequest,
             buf: Buffer
-          ) => { status?: number; body?: Buffer | string } | null)
+          ) => { status?: number; body?: Buffer | string; delayMs?: number } | null)
         | null
     ) {
       faultInjector = fn;
@@ -7059,20 +7118,50 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
               totalRows: d.totalRows,
             };
           };
+          const waitDensitySettled = async (
+            wantReason?: string,
+            timeoutMs = 8_000
+          ) => {
+            const dDiag = (densityPlot as any)[INTERNAL_DIAGNOSTICS]();
+            const dTm = dDiag.getTileManager();
+            const dSt = dDiag.tileStore;
+            const dRl = (densityPlot as any).renderLoop;
+            const dl = performance.now() + timeoutMs;
+            while (performance.now() < dl) {
+              const cur = densityPlot.getDensityInfo();
+              const idle =
+                !dSt.hasPendingLanesState &&
+                !dRl.hasPendingUpdates &&
+                (!dTm ||
+                  (!dTm.cacheChanged &&
+                    dTm.loadingTiles.size === 0 &&
+                    !dTm.hasPendingColumnAppends &&
+                    !dTm.hasPendingAreaWork));
+              if (idle && (!wantReason || cur.reason === wantReason)) break;
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          };
           const densityStates: Record<string, any> = {};
           // (0) Before load:
           densityStates.beforeLoad = snapDensity();
-          // (1) Load `.arrowtiles v0.1` archive:
+          // (1) Load `.arrowtiles v0.1` archive (immediately after load, before tiles stream):
           await densityPlot.load('/samples/lmsys_sample.arrowtiles');
           densityStates.v01Sample = snapDensity();
           const eventsAfterV01 = densityEvents.length;
-          // (2) Load `v0.2` `--area none` archive (same kind/reason -> 0 duplicate events!):
+          // (2) Load `v0.2` `--area none` archive (immediately `'no_area_summaries'` -> 0 duplicate events; once all 512 rows upload -> `'exact' / 'all_rows_loaded'`!):
           if (uSmallPlain) {
             await densityPlot.load(uSmallPlain);
             densityStates.v02NoArea = snapDensity();
           }
           const eventsAfterV02NoArea = densityEvents.length;
-          // (3) Load `shop_sales` `v0.2` with counts & sums in linear-flux Mode 0 -> `'exact' / 'area_counts_and_sums'`!
+          if (uSmallPlain) {
+            await waitDensitySettled('all_rows_loaded');
+            densityStates.v02NoAreaAllLoaded = snapDensity();
+          }
+          // (3) Load `shop_sales` `v0.2` (`180k` rows) with counts & sums in linear-flux Mode 0:
+          //     immediately after `load()` before `"area"` settles -> `'loaded_only' / 'area_loading'`,
+          //     then once `"area"` settles -> `'exact' / 'area_counts_and_sums'`!
           await densityPlot.load(uShop, {
             encoding: {
               pipeline: 'optical',
@@ -7081,13 +7170,16 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
               opticalTone: { fluxModel: {} },
             },
           });
+          densityStates.areaLoadingInitial = snapDensity();
+          await waitDensitySettled('area_counts_and_sums');
           densityStates.exactCounts = snapDensity();
           const eventsBeforePan = densityEvents.length;
           densityPlot.setViewport({ zoom: densityPlot.getViewport().zoom * 1.5 });
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          await waitDensitySettled('area_counts_and_sums');
           const eventsAfterPan = densityEvents.length;
           // (4) Row filters (`ranges`, `categories`, `setFilteredRowIds`) with `sampleGain: 'local'` -> `'estimate' / 'row_filter'` (deduplicated!)
           densityPlot.setFilter({ ranges: { items: [1, 3] } });
+          await waitDensitySettled('row_filter');
           densityStates.estimateRangeFilter = snapDensity();
           const eventsAfterRangeFilter = densityEvents.length;
           densityPlot.setFilter({ categories: { department: ['Electronics'] } });
@@ -7105,6 +7197,8 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           });
           densityStates.smoothWithRowFilter = snapDensity();
           await densityPlot.setFilteredRowIds(null);
+          densityStates.smoothLoadingAfterClearFilter = snapDensity();
+          await waitDensitySettled('area_counts_and_sums');
           densityStates.smoothExactAfterClearFilter = snapDensity();
           // (6) Unsummarized `size: 'items'` with `sampleGain: 'local'` -> `'estimate' / 'missing_column_sums'`!
           densityPlot.setEncoding({
@@ -7113,10 +7207,11 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             size: { field: 'items' },
             opticalTone: { fluxModel: { sampleGain: 'local' } },
           });
+          await waitDensitySettled('missing_column_sums');
           densityStates.estimateMissingSums = snapDensity();
           // (7) Smooth `sampleGain: false` on unsummarized `size: 'items'`, AND cross-column `size: 'revenue' + color: 'val_viridis'`
           //     without `revenue * val_viridis` weighted sum -> `'loaded_only' / 'missing_summary_lane'` (0 fake t=0.5 teal!),
-          //     whereas constant monochrome custom ramp `[0xffffff, 0xffffff]` with `size: 'revenue'` -> `'exact'`!
+          //     whereas constant monochrome custom ramp `[0xffffff, 0xffffff]` with `size: 'revenue'` -> settles to `'exact'`!
           densityPlot.setEncoding({
             pipeline: 'optical',
             color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100] },
@@ -7137,6 +7232,8 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             size: { field: 'revenue' },
             opticalTone: { fluxModel: { sampleGain: false } },
           });
+          densityStates.smoothConstantWhiteLoading = snapDensity();
+          await waitDensitySettled('area_counts_and_sums');
           densityStates.smoothConstantWhiteExact = snapDensity();
           // Failed `load()` on invalid source transitions cleanly back to `'loaded_only' / 'no_dataset'` and emits `'density'`:
           let failedLoadThrew = false;
@@ -7155,7 +7252,9 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
               opticalTone: null,
             },
           });
-          // (8) Mode 2 (`mean_field`): summarized `revenue` (`'exact'`), unsummarized `items` (`'missing_summary_lane'`), and filtered `revenue` (`'row_filter_uncorrected'`)!
+          // (8) Mode 2 (`mean_field`): starts `'area_loading'`, settles to summarized `revenue` (`'exact'`), unsummarized `items` (`'missing_summary_lane'`), and filtered `revenue` (`'row_filter_uncorrected'`)!
+          densityStates.mode2LoadingInitial = snapDensity();
+          await waitDensitySettled('area_counts_and_sums');
           densityStates.mode2Exact = snapDensity();
           densityPlot.setEncoding({ color: { field: 'items', scale: 'viridis' } });
           densityStates.mode2Unsummarized = snapDensity();
@@ -7177,6 +7276,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             size: null,
             opticalTone: { fluxModel: {} },
           });
+          await waitDensitySettled('area_counts_and_sums');
           densityStates.backToExactBeforeChart = snapDensity();
           densityPlot.setEncoding({ x: 'items', y: 'revenue' });
           densityStates.chartAxesImmediate = snapDensity();
@@ -7192,13 +7292,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           densityPlot.setEncoding({ x: null, y: null });
           densityStates.duringReturnTransition = snapDensity();
           dStore.transitionDurationMs = 60;
-          const tWaitReturn = performance.now() + 4_000;
-          while (
-            performance.now() < tWaitReturn &&
-            densityPlot.getDensityInfo().kind !== 'exact'
-          ) {
-            await new Promise((r) => setTimeout(r, 15));
-          }
+          await waitDensitySettled('area_counts_and_sums', 4_000);
           densityStates.settledSpatialAfterChart = snapDensity();
           offDensity();
           densityPlot.destroy();
@@ -7357,6 +7451,17 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(dc.eventsAfterV01).toBe(1);
       expect(dc.states.v02NoArea).toMatchObject({ kind: 'loaded_only', reason: 'no_area_summaries' });
       expect(dc.eventsAfterV02NoArea).toBe(1);
+      expect(dc.states.v02NoAreaAllLoaded).toMatchObject({
+        kind: 'exact',
+        reason: 'all_rows_loaded',
+        loadedRows: 512,
+        totalRows: 512,
+      });
+      expect(dc.states.areaLoadingInitial).toMatchObject({
+        kind: 'loaded_only',
+        reason: 'area_loading',
+        totalRows: shopTruth.totalRows,
+      });
       expect(dc.states.exactCounts).toMatchObject({ kind: 'exact', reason: 'area_counts_and_sums', totalRows: shopTruth.totalRows });
       expect(dc.eventsAfterPan).toBe(dc.eventsBeforePan);
       expect(dc.states.estimateRangeFilter).toMatchObject({ kind: 'estimate', reason: 'row_filter' });
@@ -7364,12 +7469,17 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(dc.states.estimateRowIdFilter).toMatchObject({ kind: 'estimate', reason: 'row_filter' });
       expect(dc.eventsAfterAllRowFilters).toBe(dc.eventsAfterRangeFilter);
       expect(dc.states.smoothWithRowFilter).toMatchObject({ kind: 'loaded_only', reason: 'row_filter_uncorrected' });
+      expect(dc.states.smoothLoadingAfterClearFilter).toMatchObject({ kind: 'loaded_only', reason: 'area_loading' });
       expect(dc.states.smoothExactAfterClearFilter).toMatchObject({ kind: 'exact', reason: 'area_counts_and_sums' });
       expect(dc.states.estimateMissingSums).toMatchObject({ kind: 'estimate', reason: 'missing_column_sums' });
       expect(dc.states.smoothMissingSums).toMatchObject({ kind: 'loaded_only', reason: 'missing_summary_lane' });
       expect(dc.states.smoothCrossColumnMissingWeightedColor).toMatchObject({
         kind: 'loaded_only',
         reason: 'missing_summary_lane',
+      });
+      expect(dc.states.smoothConstantWhiteLoading).toMatchObject({
+        kind: 'loaded_only',
+        reason: 'area_loading',
       });
       expect(dc.states.smoothConstantWhiteExact).toMatchObject({
         kind: 'exact',
@@ -7380,6 +7490,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
         reason: 'no_dataset',
         failedLoadThrew: true,
       });
+      expect(dc.states.mode2LoadingInitial).toMatchObject({ kind: 'loaded_only', reason: 'area_loading' });
       expect(dc.states.mode2Exact).toMatchObject({ kind: 'exact', reason: 'area_counts_and_sums' });
       expect(dc.states.mode2Unsummarized).toMatchObject({ kind: 'loaded_only', reason: 'missing_summary_lane' });
       expect(dc.states.mode2Filtered).toMatchObject({ kind: 'loaded_only', reason: 'row_filter_uncorrected' });
@@ -8578,6 +8689,753 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       }
       expect(gaiaCheck4.omegaTiming.bestFullMs).toBeLessThan(40);
       expect(gaiaCheck4.lmcTiming.bestFullMs).toBeLessThan(55);
+
+      const finalGpu = await page.evaluate(async () => {
+        const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+        return getGpuStats();
+      });
+      expect(finalGpu.liveDevices).toBe(0);
+      expect(finalGpu.liveBuffers).toBe(0);
+      expect(finalGpu.liveTextures).toBe(0);
+      expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('getDensityInfo() runtime truth: 250ms slow-link area_loading, HTTP-500 area_failed + 15s automatic self-heal across all 4 modes (+ sticky dead server), and ~3,000-row all_rows_loaded across all 6 modes & 3x zoom', async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(120_000);
+    const pref = testInfo.project.name.includes('discrete')
+      ? 'high-performance'
+      : 'low-power';
+
+    const shopLarge = buildShopSalesV02Archive(180_000);
+    const shopPieces = await inspectArchiveBufferPieces(shopLarge.archive);
+    const areaSpans = shopPieces.pieces.filter((p) => p.laneKind === 'area');
+    expect(areaSpans.length).toBeGreaterThan(0);
+    const minAreaByte = Math.min(...areaSpans.map((p) => p.start));
+    const maxAreaByte = Math.max(...areaSpans.map((p) => p.end));
+    const virAreaSpans = shopPieces.pieces.filter((p) => p.laneName === 'area.0.val_viridis');
+    expect(virAreaSpans.length).toBeGreaterThan(0);
+    const minVirAreaByte = Math.min(...virAreaSpans.map((p) => p.start));
+    const maxVirAreaByte = Math.max(...virAreaSpans.map((p) => p.end));
+
+    // ~3,000-row archives (`Z = 0..2`, multi-tile `tileCapacity = 400`, plus real `small_plain.arrowtiles` `3,009` rows):
+    const smallV01Buf = buildSmallV01Archive(3_000);
+    const smallNoAreaV02Buf = buildNoAreaV02Archive(3_000);
+    const smallWithAreaV02 = buildShopSalesV02Archive(3_000, {
+      maxZoom: 2,
+      tileCapacity: 400,
+    });
+
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    const urlShopSlow = rangeSrv.registerBuffer('shop_slow_250ms.arrowtiles', shopLarge.archive);
+    const urlShop500Heal1 = rangeSrv.registerBuffer('shop_500_m1.arrowtiles', shopLarge.archive);
+    const urlShop500Heal2 = rangeSrv.registerBuffer('shop_500_m2.arrowtiles', shopLarge.archive);
+    const urlShop500Heal3 = rangeSrv.registerBuffer('shop_500_m3.arrowtiles', shopLarge.archive);
+    const urlShop500Heal4 = rangeSrv.registerBuffer('shop_500_m4.arrowtiles', shopLarge.archive);
+    const urlShop500Sticky = rangeSrv.registerBuffer('shop_500_sticky.arrowtiles', shopLarge.archive);
+    const urlShop500PerLane = rangeSrv.registerBuffer('shop_500_per_lane.arrowtiles', shopLarge.archive);
+    const urlSmallV01 = rangeSrv.registerBuffer('small_3k_v01.arrowtiles', smallV01Buf);
+    const urlSmallNoAreaV02 = rangeSrv.registerBuffer('small_3k_no_area_v02.arrowtiles', smallNoAreaV02Buf);
+    const urlSmallWithAreaV02 = rangeSrv.registerBuffer('small_3k_with_area_v02.arrowtiles', smallWithAreaV02.archive);
+    const urlRealSmallPlain = rangeSrv.registerFile(
+      'real_small_plain_3009.arrowtiles',
+      path.join(FIXTURES_DIR, 'small_plain.arrowtiles')
+    );
+
+    const overlapsAreaPiece = (req: RecordedRangeRequest) =>
+      req.end > minAreaByte && req.start < maxAreaByte;
+
+    try {
+      const pageErrors: string[] = [];
+      const consoleErrors: string[] = [];
+      let allowExpectedArea500 = false;
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+          if (
+            allowExpectedArea500 &&
+            (m.text().includes('500') || m.text().includes('Failed to load resource'))
+          ) {
+            return;
+          }
+          consoleErrors.push(m.text());
+        }
+      });
+
+      await page.route('**/__v02_density_truth.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#0d1117"><div id="stage" style="width:640px;height:400px"></div></body></html>`,
+        });
+      });
+      await page.goto('/__v02_density_truth.html', { waitUntil: 'domcontentloaded' });
+      await page.evaluate(async () => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+      });
+
+      // =====================================================================
+      // Part 1: Slow-connection `250 ms` latency check on `"area"` pieces
+      // =====================================================================
+      let delayedAreaReqs = 0;
+      let releaseAreaAfterPointsObserved!: () => void;
+      const pointsObservedGate = new Promise<void>((resolve) => {
+        releaseAreaAfterPointsObserved = resolve;
+      });
+      await page.exposeFunction('__notifySlowLinkPointsObserved', () => {
+        releaseAreaAfterPointsObserved();
+      });
+      await page.route('**/__range_v02/shop_slow_250ms.arrowtiles*', async (route, request) => {
+        const rangeHdr = request.headers()['range'] ?? request.headers()['Range'];
+        if (typeof rangeHdr === 'string') {
+          const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHdr.trim());
+          if (m) {
+            const s = parseInt(m[1], 10);
+            const e = m[2] ? parseInt(m[2], 10) + 1 : shopLarge.archive.byteLength;
+            if (e > minAreaByte && s < maxAreaByte) {
+              delayedAreaReqs++;
+              await Promise.all([
+                new Promise((r) => setTimeout(r, 250)),
+                Promise.race([
+                  pointsObservedGate,
+                  new Promise((r) => setTimeout(r, 4_000)),
+                ]),
+              ]);
+            }
+          }
+        }
+        await route.fallback();
+      });
+
+      const slowLinkCheck = await page.evaluate(
+        async ({ u, p, totalRows }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const events: { kind: string; reason: string; loadedRows: number; tMs: number }[] = [];
+          const t0 = performance.now();
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            powerPreference: p,
+          });
+          plot.on('density', (info) => {
+            events.push({
+              kind: info.kind,
+              reason: info.reason,
+              loadedRows: info.loadedRows,
+              tMs: Math.round(performance.now() - t0),
+            });
+          });
+          await plot.load(u, {
+            encoding: {
+              pipeline: 'optical',
+              color: { field: 'department' },
+              size: null,
+              opticalTone: { fluxModel: {} },
+            },
+          });
+          const immediateAfterLoad = plot.getDensityInfo();
+          let sawPointsWithAreaStillLoading = false;
+          let pointsDuringLoading = 0;
+          let prematureExactOrEstimate = false;
+          let notifiedGate = false;
+
+          const dl = performance.now() + 8_000;
+          while (performance.now() < dl) {
+            const cur = plot.getDensityInfo();
+            if (cur.kind === 'exact') break;
+            if (cur.kind === 'estimate') prematureExactOrEstimate = true;
+            if (
+              cur.loadedRows > 0 &&
+              cur.loadedRows < totalRows &&
+              cur.kind === 'loaded_only' &&
+              cur.reason === 'area_loading'
+            ) {
+              sawPointsWithAreaStillLoading = true;
+              pointsDuringLoading = Math.max(pointsDuringLoading, cur.loadedRows);
+              if (!notifiedGate) {
+                notifiedGate = true;
+                await (window as any).__notifySlowLinkPointsObserved();
+              }
+            }
+            await new Promise((r) => setTimeout(r, 12));
+          }
+          if (!notifiedGate) {
+            await (window as any).__notifySlowLinkPointsObserved();
+          }
+          const settled = plot.getDensityInfo();
+          plot.destroy();
+          return {
+            immediateAfterLoad,
+            sawPointsWithAreaStillLoading,
+            pointsDuringLoading,
+            prematureExactOrEstimate,
+            settled,
+            events,
+          };
+        },
+        { u: urlShopSlow, p: pref, totalRows: shopLarge.totalRows }
+      );
+      await page.unroute('**/__range_v02/shop_slow_250ms.arrowtiles*');
+
+      expect(delayedAreaReqs).toBeGreaterThan(0);
+      expect(slowLinkCheck.immediateAfterLoad).toMatchObject({
+        kind: 'loaded_only',
+        reason: 'area_loading',
+      });
+      expect(slowLinkCheck.prematureExactOrEstimate).toBe(false);
+      expect(slowLinkCheck.sawPointsWithAreaStillLoading).toBe(true);
+      expect(slowLinkCheck.pointsDuringLoading).toBeGreaterThan(10_000);
+      expect(slowLinkCheck.settled).toMatchObject({
+        kind: 'exact',
+        reason: 'area_counts_and_sums',
+        totalRows: shopLarge.totalRows,
+      });
+      expect(slowLinkCheck.events.map((e) => `${e.kind}:${e.reason}`)).toEqual([
+        'loaded_only:area_loading',
+        'exact:area_counts_and_sums',
+      ]);
+
+      // =====================================================================
+      // Part 2: ~3,000-row `all_rows_loaded` across all 6 modes + `3x` spatial zoom
+      // =====================================================================
+      const allRowsCheck = await page.evaluate(
+        async ({ uV01, uNoArea, uRealSmallPlain, uWithArea, p }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const plot = await Deepgraph.create(document.getElementById('stage')!, {
+            powerPreference: p,
+          });
+          const events: { kind: string; reason: string }[] = [];
+          plot.on('density', (info) => {
+            events.push({ kind: info.kind, reason: info.reason });
+          });
+
+          const waitIdlePlot = async () => {
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            const tm = diag.getTileManager();
+            const st = diag.tileStore;
+            const rl = (plot as any).renderLoop;
+            await new Promise((r) => requestAnimationFrame(r));
+            const dl = performance.now() + 8_000;
+            while (
+              performance.now() < dl &&
+              (st.hasPendingLanesState ||
+                rl.hasPendingUpdates ||
+                (tm &&
+                  (tm.cacheChanged ||
+                    tm.loadingTiles.size > 0 ||
+                    tm.hasPendingColumnAppends ||
+                    tm.hasPendingAreaWork)))
+            ) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          };
+
+          // (a) `.arrowtiles 0.1` (`3,000` rows across `Z = 0..2`):
+          await plot.load(uV01);
+          const v01BeforeTiles = plot.getDensityInfo();
+          await waitIdlePlot();
+          const v01AllLoaded = plot.getDensityInfo();
+
+          // (b1) `.arrowtiles 0.2` without counts (`--area none`, `3,000` rows):
+          await plot.load(uNoArea);
+          const v02NoAreaBeforeTiles = plot.getDensityInfo();
+          await waitIdlePlot();
+          const v02NoAreaAllLoaded = plot.getDensityInfo();
+
+          // (b2) Real `duckdb-arrowtiles` `small_plain.arrowtiles` (`3,009` rows across 80 `Z=0..4` tiles):
+          //      Probe synchronous `setEncoding` to cached non-spatial chart axes (`Z` clamped to 2 while Z=3..4 sit in VRAM!)
+          //      and synchronous `setViewOptions({ detailOffset: 0 })` drop-out from `'all_rows_loaded'`:
+          await plot.load(uRealSmallPlain, {
+            keepColumns: ['val_f32', 'val_f64', 'val_i16', 'x', 'y'],
+          });
+          await waitIdlePlot();
+          const realSmallAtZ2 = plot.getDensityInfo(); // only Z=0..2 (< 3,009 rows) drawn!
+          const realNonSpatialCols = plot
+            .getMetadata()!
+            .schemaFields.filter((f) => f !== 'x_u16' && f !== 'y_u16' && f !== 'row_id');
+          // Pre-warm two non-spatial payload columns across all 80 tiles so `hasPendingLanesState === false` on switch!
+          plot.setViewOptions({ detailOffset: plot.getMetadata()!.archiveMaxZoom });
+          plot.setEncoding({
+            color: { field: realNonSpatialCols[0] },
+            size: { field: realNonSpatialCols[1] },
+          });
+          await waitIdlePlot();
+          const realSmallAll80Loaded = plot.getDensityInfo(); // all 80 tiles = 3,009 rows drawn!
+          const eventsBeforeRealChart = events.length;
+          plot.setEncoding({ x: realNonSpatialCols[0], y: realNonSpatialCols[1] });
+          const realSmallSyncChartAxes = plot.getDensityInfo(); // 0 ms synchronous!
+          const eventsAfterRealChartSync = events.length;
+          const stReal = (plot as any)[INTERNAL_DIAGNOSTICS]().tileStore;
+          stReal.transitionDurationMs = 20;
+          await new Promise((r) => setTimeout(r, 45));
+          await waitIdlePlot();
+          const realSmallSettledChartAxes = plot.getDensityInfo();
+          plot.setEncoding({ x: null, y: null, size: null });
+          stReal.transitionDurationMs = 20;
+          await new Promise((r) => setTimeout(r, 45));
+          await waitIdlePlot();
+          const realSmallRestoredSpatial = plot.getDensityInfo();
+          const eventsBeforeDetail0 = events.length;
+          plot.setViewOptions({ detailOffset: 0 });
+          const realSmallSyncDetail0 = plot.getDensityInfo(); // 0 ms synchronous!
+          const eventsAfterDetail0Sync = events.length;
+          plot.setViewOptions({ detailOffset: 2 });
+
+          // (c) `.arrowtiles 0.2` WITH counts (`3,000` rows across `Z = 0..2`) + row filters (`ranges`, `categories`, `setFilteredRowIds`):
+          await plot.load(uWithArea, {
+            keepColumns: ['department', 'revenue', 'items', 'val_viridis'],
+            encoding: {
+              pipeline: 'optical',
+              color: { field: 'department' },
+              size: null,
+              opticalTone: { fluxModel: {} },
+            },
+          });
+          const v02WithAreaBeforeTiles = plot.getDensityInfo();
+          await waitIdlePlot();
+          const v02WithAreaUnfiltered = plot.getDensityInfo();
+
+          plot.setFilter({ ranges: { items: [1, 3] } });
+          await waitIdlePlot();
+          const v02FilteredRange = plot.getDensityInfo();
+
+          plot.setFilter({ categories: { department: ['Electronics', 'Home'] } });
+          await waitIdlePlot();
+          const v02FilteredCategory = plot.getDensityInfo();
+
+          const filterPromise = plot.setFilteredRowIds(
+            Uint32Array.from({ length: 679 }, (_, i) => i + 1)
+          );
+          const v02DuringRowIdInFlight = plot.getDensityInfo();
+          await filterPromise;
+          plot.setFilter(null);
+          await waitIdlePlot();
+          const v02FilteredRowIds = plot.getDensityInfo();
+          await plot.setFilteredRowIds(null);
+
+          // (d) Unsummarized `size: 'items'`:
+          plot.setEncoding({
+            pipeline: 'optical',
+            color: { field: 'department' },
+            size: { field: 'items' },
+            opticalTone: { fluxModel: { sampleGain: 'local' } },
+          });
+          await waitIdlePlot();
+          const v02UnsummarizedSize = plot.getDensityInfo();
+
+          // (e) Custom non-spatial chart axes (`x: 'items', y: 'revenue'`):
+          plot.setEncoding({ x: 'items', y: 'revenue' });
+          const stRef = (plot as any)[INTERNAL_DIAGNOSTICS]().tileStore;
+          stRef.transitionDurationMs = 30;
+          await new Promise((r) => setTimeout(r, 60));
+          await waitIdlePlot();
+          const v02CustomChartAxes = plot.getDensityInfo();
+
+          // Return to spatial axes, then test (f) `'points'` mode + `3x` spatial zoom (off-screen slots ready in VRAM!):
+          plot.setEncoding({
+            x: null,
+            y: null,
+            pipeline: 'cartesian',
+            aggregation: 'points',
+            color: { field: 'department' },
+            size: null,
+            opticalTone: null,
+          });
+          stRef.transitionDurationMs = 30;
+          await new Promise((r) => setTimeout(r, 60));
+          await waitIdlePlot();
+          const v02PointsOverview = plot.getDensityInfo();
+
+          const baseVp = plot.getViewport();
+          plot.setViewport({ x: 10.0, y: 92.0, zoom: baseVp.zoom * 3.0 });
+          await waitIdlePlot();
+          const v02PointsZoomed3x = plot.getDensityInfo();
+
+          plot.destroy();
+          return {
+            v01BeforeTiles,
+            v01AllLoaded,
+            v02NoAreaBeforeTiles,
+            v02NoAreaAllLoaded,
+            realSmallAtZ2,
+            realSmallAll80Loaded,
+            realSmallSyncChartAxes,
+            realSmallSettledChartAxes,
+            realSmallRestoredSpatial,
+            realSmallSyncDetail0,
+            realChartEmittedSync: eventsAfterRealChartSync > eventsBeforeRealChart,
+            realDetail0EmittedSync: eventsAfterDetail0Sync > eventsBeforeDetail0,
+            v02WithAreaBeforeTiles,
+            v02WithAreaUnfiltered,
+            v02FilteredRange,
+            v02FilteredCategory,
+            v02DuringRowIdInFlight,
+            v02FilteredRowIds,
+            v02UnsummarizedSize,
+            v02CustomChartAxes,
+            v02PointsOverview,
+            v02PointsZoomed3x,
+            events,
+          };
+        },
+        {
+          uV01: urlSmallV01,
+          uNoArea: urlSmallNoAreaV02,
+          uRealSmallPlain: urlRealSmallPlain,
+          uWithArea: urlSmallWithAreaV02,
+          p: pref,
+        }
+      );
+
+      expect(allRowsCheck.v01BeforeTiles).toMatchObject({ kind: 'loaded_only', reason: 'no_area_summaries' });
+      expect(allRowsCheck.v01AllLoaded).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', loadedRows: 3_000, totalRows: 3_000 });
+      expect(allRowsCheck.v02NoAreaBeforeTiles).toMatchObject({ kind: 'loaded_only', reason: 'no_area_summaries' });
+      expect(allRowsCheck.v02NoAreaAllLoaded).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', loadedRows: 3_000, totalRows: 3_000 });
+      expect(allRowsCheck.realSmallAtZ2).toMatchObject({ kind: 'loaded_only', totalRows: 3_009 });
+      expect(allRowsCheck.realSmallAtZ2.loadedRows).toBeLessThan(3_009);
+      expect(allRowsCheck.realSmallAll80Loaded).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', loadedRows: 3_009, totalRows: 3_009 });
+      expect(allRowsCheck.realSmallSyncChartAxes).toMatchObject({ kind: 'loaded_only', reason: 'non_spatial_axes' });
+      expect(allRowsCheck.realChartEmittedSync).toBe(true);
+      expect(allRowsCheck.realSmallSettledChartAxes).toMatchObject({ kind: 'loaded_only', reason: 'non_spatial_axes' });
+      expect(allRowsCheck.realSmallRestoredSpatial).toMatchObject({
+        kind: 'exact',
+        reason: 'all_rows_loaded',
+        loadedRows: 3_009,
+      });
+      expect(allRowsCheck.realSmallSyncDetail0).toMatchObject({ kind: 'loaded_only', totalRows: 3_009 });
+      expect(allRowsCheck.realSmallSyncDetail0.reason).not.toBe('all_rows_loaded');
+      expect(allRowsCheck.realDetail0EmittedSync).toBe(true);
+      expect(allRowsCheck.v02WithAreaBeforeTiles).toMatchObject({ kind: 'loaded_only', reason: 'area_loading' });
+      expect(allRowsCheck.v02WithAreaUnfiltered).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', loadedRows: 3_000, totalRows: 3_000 });
+      expect(allRowsCheck.v02FilteredRange).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', totalRows: 3_000 });
+      expect(allRowsCheck.v02FilteredCategory).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', totalRows: 3_000 });
+      expect(allRowsCheck.v02DuringRowIdInFlight.reason).not.toBe('all_rows_loaded');
+      expect(allRowsCheck.v02FilteredRowIds).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', totalRows: 3_000 });
+      expect(allRowsCheck.v02UnsummarizedSize).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', totalRows: 3_000 });
+      expect(allRowsCheck.v02CustomChartAxes).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', loadedRows: 3_000, totalRows: 3_000 });
+      expect(allRowsCheck.v02PointsOverview).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', loadedRows: 3_000, totalRows: 3_000 });
+      expect(allRowsCheck.v02PointsZoomed3x).toMatchObject({ kind: 'exact', reason: 'all_rows_loaded', totalRows: 3_000 });
+      expect(allRowsCheck.v02PointsZoomed3x.loadedRows).toBeLessThan(3_000);
+      for (let i = 1; i < allRowsCheck.events.length; i++) {
+        expect(`${allRowsCheck.events[i].kind}:${allRowsCheck.events[i].reason}`).not.toBe(
+          `${allRowsCheck.events[i - 1].kind}:${allRowsCheck.events[i - 1].reason}`
+        );
+      }
+
+      // =====================================================================
+      // Part 3: HTTP 500 on `"area"` pieces + automatic `15 s` self-heal (`0` clicks!)
+      //         across ALL 4 Claude modes + 5th permanently dead server sticky check!
+      // =====================================================================
+      allowExpectedArea500 = true;
+      let healableFaultActive = true;
+      let area500Count = 0;
+      const healableRoutes = new Set([
+        'shop_500_m1.arrowtiles',
+        'shop_500_m2.arrowtiles',
+        'shop_500_m3.arrowtiles',
+        'shop_500_m4.arrowtiles',
+      ]);
+      rangeSrv.setFaultInjector((req) => {
+        if (
+          req.routeKey === 'shop_500_per_lane.arrowtiles' &&
+          req.end > minVirAreaByte &&
+          req.start < maxVirAreaByte
+        ) {
+          area500Count++;
+          return { status: 500 };
+        }
+        if (!overlapsAreaPiece(req)) return null;
+        if (req.routeKey === 'shop_500_sticky.arrowtiles') {
+          area500Count++;
+          return { status: 500 };
+        }
+        if (healableFaultActive && healableRoutes.has(req.routeKey)) {
+          area500Count++;
+          return { status: 500 };
+        }
+        return null;
+      });
+
+      // Part 3a: Rapid per-lane HTTP-500 `setEncoding` switch check (`val_viridis` sum lane HTTP 500 <-> `revenue` sum lane HTTP 200):
+      const perLaneSwitchCheck = await page.evaluate(
+        async ({ u, p }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          document.body.innerHTML = `<div id="st_perlane" style="width:320px;height:200px;background:#0d1117"></div>`;
+          const plot = await Deepgraph.create(document.getElementById('st_perlane')!, {
+            powerPreference: p,
+          });
+          const events: string[] = [];
+          plot.on('density', (info) => events.push(`${info.kind}:${info.reason}`));
+          await plot.load(u, {
+            encoding: {
+              pipeline: 'cartesian',
+              aggregation: 'mean_field',
+              color: { field: 'val_viridis', scale: 'viridis' },
+              size: null,
+              opticalTone: null,
+            },
+          });
+          const waitReason = async (want: string, timeout = 10_000) => {
+            const dl = performance.now() + timeout;
+            let sawExactOrEstimate = false;
+            while (performance.now() < dl) {
+              const cur = plot.getDensityInfo();
+              if (cur.reason === want) return { cur, sawExactOrEstimate };
+              if (cur.kind === 'exact' || cur.kind === 'estimate') sawExactOrEstimate = true;
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            return { cur: plot.getDensityInfo(), sawExactOrEstimate };
+          };
+          const failA = await waitReason('area_failed');
+          // Switch to `revenue` (HTTP 200!) -> immediate `area_loading` (0 leaked `area_failed`!) -> `area_counts_and_sums`:
+          plot.setEncoding({ color: { field: 'revenue', scale: 'viridis' } });
+          const immB = plot.getDensityInfo();
+          const okB = await waitReason('area_counts_and_sums');
+          // Rapid back-to-back switch `revenue -> points_mode -> val_viridis` (still HTTP 500!):
+          plot.setEncoding({ aggregation: 'points', color: { field: 'department' } });
+          plot.setEncoding({
+            aggregation: 'mean_field',
+            color: { field: 'val_viridis', scale: 'viridis' },
+          });
+          const immBackA = plot.getDensityInfo();
+          const failA2 = await waitReason('area_failed');
+          plot.destroy();
+          return { failA, immB, okB, immBackA, failA2, events };
+        },
+        { u: urlShop500PerLane, p: pref }
+      );
+      expect(perLaneSwitchCheck.failA.cur).toMatchObject({ kind: 'loaded_only', reason: 'area_failed' });
+      expect(perLaneSwitchCheck.failA.sawExactOrEstimate).toBe(false);
+      expect(perLaneSwitchCheck.immB).toMatchObject({ kind: 'loaded_only', reason: 'area_loading' });
+      expect(perLaneSwitchCheck.okB.cur).toMatchObject({ kind: 'exact', reason: 'area_counts_and_sums' });
+      expect(perLaneSwitchCheck.immBackA).toMatchObject({ kind: 'loaded_only', reason: 'area_loading' });
+      expect(perLaneSwitchCheck.failA2.cur).toMatchObject({ kind: 'loaded_only', reason: 'area_failed' });
+      expect(perLaneSwitchCheck.failA2.sawExactOrEstimate).toBe(false);
+      for (let i = 1; i < perLaneSwitchCheck.events.length; i++) {
+        expect(perLaneSwitchCheck.events[i]).not.toBe(perLaneSwitchCheck.events[i - 1]);
+      }
+
+      const startedModes = await page.evaluate(
+        async ({ urls, p }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          document.body.innerHTML = [0, 1, 2, 3, 4]
+            .map(
+              (idx) =>
+                `<div id="st_${idx}" style="width:320px;height:200px;display:inline-block;background:#0d1117"></div>`
+            )
+            .join('');
+
+          const specs = [
+            {
+              name: 'normal_local_gain',
+              url: urls.m1,
+              encoding: {
+                pipeline: 'optical' as const,
+                color: { field: 'department' },
+                size: null,
+                opticalTone: { fluxModel: { sampleGain: 'local' as const } },
+              },
+              filter: null,
+              expectedHealed: { kind: 'exact', reason: 'area_counts_and_sums' },
+            },
+            {
+              name: 'smooth_no_gain',
+              url: urls.m2,
+              encoding: {
+                pipeline: 'optical' as const,
+                color: { field: 'val_viridis', scale: 'viridis' as const, domain: [0, 100] as [number, number] },
+                size: null,
+                opticalTone: { fluxModel: { sampleGain: false as const } },
+              },
+              filter: null,
+              expectedHealed: { kind: 'exact', reason: 'area_counts_and_sums' },
+            },
+            {
+              name: 'mean_field_mode2',
+              url: urls.m3,
+              encoding: {
+                pipeline: 'cartesian' as const,
+                aggregation: 'mean_field' as const,
+                color: { field: 'revenue', scale: 'viridis' as const },
+                size: null,
+                opticalTone: null,
+              },
+              filter: null,
+              expectedHealed: { kind: 'exact', reason: 'area_counts_and_sums' },
+            },
+            {
+              name: 'filtered_local_gain',
+              url: urls.m4,
+              encoding: {
+                pipeline: 'optical' as const,
+                color: { field: 'department' },
+                size: null,
+                opticalTone: { fluxModel: { sampleGain: 'local' as const } },
+              },
+              filter: { ranges: { items: [1, 3] as const } },
+              expectedHealed: { kind: 'estimate', reason: 'row_filter' },
+            },
+            {
+              name: 'sticky_dead_server',
+              url: urls.sticky,
+              encoding: {
+                pipeline: 'optical' as const,
+                color: { field: 'department' },
+                size: null,
+                opticalTone: { fluxModel: { sampleGain: 'local' as const } },
+              },
+              filter: null,
+              expectedHealed: { kind: 'loaded_only', reason: 'area_failed' },
+            },
+          ];
+
+          const handles: any[] = [];
+          for (let i = 0; i < specs.length; i++) {
+            const sp = specs[i];
+            const plot = await Deepgraph.create(document.getElementById(`st_${i}`)!, {
+              powerPreference: p,
+              ...(sp.filter ? { filter: sp.filter } : {}),
+            });
+            const events: { kind: string; reason: string; loadedRows: number; tMs: number }[] = [];
+            const t0 = performance.now();
+            plot.on('density', (info) => {
+              events.push({
+                kind: info.kind,
+                reason: info.reason,
+                loadedRows: info.loadedRows,
+                tMs: Math.round(performance.now() - t0),
+              });
+            });
+            await plot.load(sp.url, { encoding: sp.encoding });
+            handles.push({
+              name: sp.name,
+              plot,
+              events,
+              expectedHealed: sp.expectedHealed,
+              initial: plot.getDensityInfo(),
+              sawPrematureExactOrEstimate: false,
+            });
+          }
+
+          // Wait until ALL 5 plots exhaust their 4 retries (`~3.5s`) and transition to `'loaded_only' / 'area_failed'`!
+          const dlFail = performance.now() + 10_000;
+          while (performance.now() < dlFail) {
+            let allFailed = true;
+            for (const h of handles) {
+              const cur = h.plot.getDensityInfo();
+              if (cur.kind === 'exact' || cur.kind === 'estimate') {
+                h.sawPrematureExactOrEstimate = true;
+              }
+              if (cur.reason !== 'area_failed') allFailed = false;
+            }
+            if (allFailed) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+
+          (window as any).__densityHealHandles = handles;
+          return handles.map((h) => ({
+            name: h.name,
+            initial: h.initial,
+            atFailed: h.plot.getDensityInfo(),
+            sawPrematureExactOrEstimate: h.sawPrematureExactOrEstimate,
+            eventsSoFar: [...h.events],
+          }));
+        },
+        {
+          urls: {
+            m1: urlShop500Heal1,
+            m2: urlShop500Heal2,
+            m3: urlShop500Heal3,
+            m4: urlShop500Heal4,
+            sticky: urlShop500Sticky,
+          },
+          p: pref,
+        }
+      );
+
+      expect(area500Count).toBeGreaterThanOrEqual(20);
+      for (const m of startedModes) {
+        expect(m.initial, `${m.name} initial`).toMatchObject({
+          kind: 'loaded_only',
+          reason: 'area_loading',
+        });
+        expect(m.sawPrematureExactOrEstimate, `${m.name} 0 premature exact/estimate`).toBe(false);
+        expect(m.atFailed, `${m.name} at retry exhaustion`).toMatchObject({
+          kind: 'loaded_only',
+          reason: 'area_failed',
+          totalRows: shopLarge.totalRows,
+        });
+        // Point tiles STILL loaded and rendered while only `"area"` failed!
+        expect(m.atFailed.loadedRows, `${m.name} loaded point rows`).toBeGreaterThan(10_000);
+        expect(m.atFailed.loadedRows, `${m.name} partial rows`).toBeLessThan(shopLarge.totalRows);
+        expect(
+          m.eventsSoFar.map((e: any) => `${e.kind}:${e.reason}`),
+          `${m.name} events up to area_failed`
+        ).toEqual(['loaded_only:area_loading', 'loaded_only:area_failed']);
+      }
+
+      // Now clear the HTTP-500 fault on the 4 healable modes (leaving `sticky_dead_server` returning HTTP 500)
+      // and wait for the automatic `15 s` self-heal recovery timer with ZERO user interaction!
+      const sticky500BeforeCooldown = area500Count;
+      healableFaultActive = false;
+
+      const healedModes = await page.evaluate(async () => {
+        const handles: any[] = (window as any).__densityHealHandles;
+        const healable = handles.slice(0, 4);
+        const sticky = handles[4];
+
+        const dlHeal = performance.now() + 24_000;
+        while (performance.now() < dlHeal) {
+          const all4Healed = healable.every((h) => {
+            const cur = h.plot.getDensityInfo();
+            return cur.kind === h.expectedHealed.kind && cur.reason === h.expectedHealed.reason;
+          });
+          if (all4Healed) break;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        // Let the sticky dead-server plot also run through its 15s background retry window (~4s of retries)
+        // to prove `'area_failed'` stays sticky with 0 `'area_failed -> area_loading -> area_failed'` spam!
+        await new Promise((r) => setTimeout(r, 4_200));
+
+        const summary = handles.map((h) => ({
+          name: h.name,
+          expectedHealed: h.expectedHealed,
+          final: h.plot.getDensityInfo(),
+          events: [...h.events],
+        }));
+        for (const h of handles) h.plot.destroy();
+        (window as any).__densityHealHandles = null;
+        void sticky;
+        return summary;
+      });
+
+      rangeSrv.setFaultInjector(null);
+      // Confirm the sticky dead server genuinely attempted its 15s background retries against HTTP 500:
+      expect(area500Count).toBeGreaterThan(sticky500BeforeCooldown);
+
+      for (const m of healedModes) {
+        expect(m.final, `${m.name} final`).toMatchObject(m.expectedHealed);
+        const seq = m.events.map((e: any) => `${e.kind}:${e.reason}`);
+        if (m.name === 'sticky_dead_server') {
+          expect(seq, 'sticky_dead_server must emit 0 oscillation events across 15s retry').toEqual([
+            'loaded_only:area_loading',
+            'loaded_only:area_failed',
+          ]);
+        } else {
+          expect(seq, `${m.name} clean self-heal event sequence`).toEqual([
+            'loaded_only:area_loading',
+            'loaded_only:area_failed',
+            `${m.expectedHealed.kind}:${m.expectedHealed.reason}`,
+          ]);
+        }
+      }
 
       const finalGpu = await page.evaluate(async () => {
         const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');

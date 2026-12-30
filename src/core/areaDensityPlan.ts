@@ -53,6 +53,8 @@ export interface AreaDensityPlanInput {
     hasQueuedAxes: boolean;
     hasPendingLanesState: boolean;
     hasRowFilter: boolean;
+    /** Whether every row of the archive is currently loaded and drawn (`readyRows >= totalRows`). */
+    allArchiveRowsDrawn?: boolean;
     /** Optional archive catalog probe (`DatasetSession`); omitted in GPU-only `ComputeRasterizer.render`. */
     catalog?: AreaSummaryCatalogProbe | null;
 }
@@ -68,16 +70,29 @@ export interface AreaDensityPlan {
     eligibleMode2: boolean;
     areaKind: 'mode0_split' | 'mode2' | null;
     expectedAreaColumn: string;
+    expectedAreaColorColumn: string;
     densityKind: DensityAccuracy;
     densityReason: DensityReason;
 }
 
+export interface AreaRuntimeDensityState {
+    activeArea: ResolvedMode2AreaData | null;
+    hasGpuAreaBuffer: boolean;
+    isAreaBoundsStale?: boolean;
+    hasPendingLanesState?: boolean;
+    hasPendingAreaWork: boolean;
+    hasExhaustedAreaFailure: boolean;
+}
+
 const DENSITY_MESSAGES: Record<DensityReason, string> = {
+    all_rows_loaded: 'Exact: every row of the dataset is loaded and drawn.',
     area_counts_and_sums: 'Exact density from archive area counts and sums.',
     row_filter: 'Estimated density using total area row counts under an active row filter.',
     missing_column_sums:
         'Estimated density using area row counts because the size column has no stored sums.',
     no_dataset: 'No dataset is loaded.',
+    area_loading: 'Loaded rows only: area summary counts are still loading.',
+    area_failed: 'Loaded rows only: area summary counts could not be loaded.',
     no_area_summaries: 'Loaded rows only: archive has no area summary grids.',
     non_spatial_axes:
         'Loaded rows only: active axes are not fixed archive spatial coordinates.',
@@ -130,6 +145,7 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
             eligibleMode2: false,
             areaKind: null,
             expectedAreaColumn: '',
+            expectedAreaColorColumn: '',
             densityKind: 'loaded_only',
             densityReason: 'no_dataset',
         };
@@ -199,11 +215,16 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
             : areaKind === 'mode2'
               ? input.colorField
               : '';
+    const expectedAreaColorColumn =
+        areaKind === 'mode0_split' && !gainOnly ? mode0ColorField : '';
 
     let densityKind: DensityAccuracy;
     let densityReason: DensityReason;
 
-    if (cat && !cat.hasAnyAreaGrids) {
+    if (input.allArchiveRowsDrawn) {
+        densityKind = 'exact';
+        densityReason = 'all_rows_loaded';
+    } else if (cat && !cat.hasAnyAreaGrids) {
         densityKind = 'loaded_only';
         densityReason = 'no_area_summaries';
     } else if (!axesSettledSpatial) {
@@ -270,6 +291,7 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
         eligibleMode2,
         areaKind,
         expectedAreaColumn,
+        expectedAreaColorColumn,
         densityKind,
         densityReason,
     };
@@ -288,6 +310,16 @@ export function matchActiveAreaData(
             : null;
     }
     if (activeKind !== 'mode0_split') return null;
+    if (activeArea.hasGain !== undefined && Boolean(activeArea.hasGain) !== plan.gainOnly) {
+        return null;
+    }
+    if (
+        !plan.gainOnly &&
+        activeArea.colorColumn !== undefined &&
+        activeArea.colorColumn !== plan.expectedAreaColorColumn
+    ) {
+        return null;
+    }
     if (hasCatalogProbe) {
         return activeArea.column === plan.expectedAreaColumn ? activeArea : null;
     }
@@ -352,12 +384,38 @@ export function buildSessionAreaCatalogProbe(
 export function buildDensityInfo(
     plan: AreaDensityPlan,
     loadedRows: number,
-    totalRows: number | null
+    totalRows: number | null,
+    runtimeArea?: AreaRuntimeDensityState
 ): DensityInfo {
+    let kind = plan.densityKind;
+    let reason = plan.densityReason;
+    if (
+        runtimeArea &&
+        reason !== 'no_dataset' &&
+        reason !== 'all_rows_loaded' &&
+        (plan.areaKind !== null || kind === 'exact' || kind === 'estimate')
+    ) {
+        const matchedArea =
+            !runtimeArea.hasPendingLanesState && plan.areaKind !== null
+                ? matchActiveAreaData(plan, runtimeArea.activeArea, true)
+                : null;
+        const areaActiveOnScreen =
+            matchedArea !== null &&
+            matchedArea.fullyCovered !== false &&
+            (runtimeArea.hasGpuAreaBuffer ||
+                (matchedArea.regions.length === 0 && !runtimeArea.isAreaBoundsStale));
+        if (!areaActiveOnScreen) {
+            const isFailed =
+                (matchedArea !== null && Boolean(matchedArea.hasFailedUncovered)) ||
+                (!runtimeArea.hasPendingAreaWork && runtimeArea.hasExhaustedAreaFailure);
+            kind = 'loaded_only';
+            reason = isFailed ? 'area_failed' : 'area_loading';
+        }
+    }
     return {
-        kind: plan.densityKind,
-        reason: plan.densityReason,
-        message: formatDensityMessage(plan.densityReason),
+        kind,
+        reason,
+        message: formatDensityMessage(reason),
         loadedRows,
         totalRows,
     };

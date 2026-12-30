@@ -6,8 +6,10 @@ import {
     evaluateAreaDensityPlan,
     matchActiveAreaData,
     type AreaDensityPlanInput,
+    type AreaRuntimeDensityState,
     type AreaSummaryCatalogProbe,
 } from '../../src/core/areaDensityPlan.ts';
+import { TileGpuStore, resolveEffectiveSampleGain } from '../../src/core/TileGpuStore.ts';
 import type { ResolvedMode2AreaData } from '../../src/PMTilesClient.ts';
 import type { DensityReason } from '../../src/lib/types.ts';
 
@@ -80,8 +82,8 @@ function baseInput(overrides: Partial<AreaDensityPlanInput> = {}): AreaDensityPl
     };
 }
 
-describe('areaDensityPlan — Shared "area" eligibility, activeAreaData matching & all 9 DensityReason classifications', () => {
-    it('covers all 9 DensityReason values with exact kind, message, and row counts', () => {
+describe('areaDensityPlan — Shared "area" eligibility, activeAreaData matching & all 12 DensityReason classifications', () => {
+    it('covers all 12 DensityReason values with exact kind, message, and row counts', () => {
         const seenReasons = new Set<DensityReason>();
         const check = (
             input: AreaDensityPlanInput,
@@ -403,7 +405,55 @@ describe('areaDensityPlan — Shared "area" eligibility, activeAreaData matching
             ''
         );
 
-        assert.equal(seenReasons.size, 9, 'all 9 DensityReason enum values must be exercised');
+        assert.equal(seenReasons.size, 9, 'all 9 static plan DensityReason values must be exercised');
+
+        // 10. all_rows_loaded (`allArchiveRowsDrawn: true` right after `no_dataset`)
+        const allLoadedPlan = evaluateAreaDensityPlan(
+            baseInput({ allArchiveRowsDrawn: true, catalog: noAreaCatalog })
+        );
+        assert.equal(allLoadedPlan.densityKind, 'exact');
+        assert.equal(allLoadedPlan.densityReason, 'all_rows_loaded');
+        const allLoadedInfo = buildDensityInfo(allLoadedPlan, 3_009, 3_009);
+        assert.equal(allLoadedInfo.kind, 'exact');
+        assert.equal(allLoadedInfo.reason, 'all_rows_loaded');
+        assert.equal(
+            allLoadedInfo.message,
+            'Exact: every row of the dataset is loaded and drawn.'
+        );
+        seenReasons.add('all_rows_loaded');
+
+        // 11. area_loading (runtime gating when `"area"` counts are not yet active on screen)
+        const baseExactPlan = evaluateAreaDensityPlan(baseInput());
+        const loadingInfo = buildDensityInfo(baseExactPlan, 12_000, 180_000, {
+            activeArea: null,
+            hasGpuAreaBuffer: false,
+            hasPendingAreaWork: true,
+            hasExhaustedAreaFailure: false,
+        });
+        assert.equal(loadingInfo.kind, 'loaded_only');
+        assert.equal(loadingInfo.reason, 'area_loading');
+        assert.equal(
+            loadingInfo.message,
+            'Loaded rows only: area summary counts are still loading.'
+        );
+        seenReasons.add('area_loading');
+
+        // 12. area_failed (runtime gating when `"area"` counts failed after retry exhaustion)
+        const failedInfo = buildDensityInfo(baseExactPlan, 12_000, 180_000, {
+            activeArea: null,
+            hasGpuAreaBuffer: false,
+            hasPendingAreaWork: false,
+            hasExhaustedAreaFailure: true,
+        });
+        assert.equal(failedInfo.kind, 'loaded_only');
+        assert.equal(failedInfo.reason, 'area_failed');
+        assert.equal(
+            failedInfo.message,
+            'Loaded rows only: area summary counts could not be loaded.'
+        );
+        seenReasons.add('area_failed');
+
+        assert.equal(seenReasons.size, 12, 'all 12 DensityReason enum values must be exercised');
     });
 
     it('matches activeAreaData identically for catalog-aware and GPU-only callers and gates GPU area on hasPendingLanesState', () => {
@@ -440,5 +490,333 @@ describe('areaDensityPlan — Shared "area" eligibility, activeAreaData matching
         );
         assert.equal(matchActiveAreaData(gpuFilteredPlan, count1Area, false), count1Area);
         assert.equal(matchActiveAreaData(gpuFilteredPlan, revArea, false), null);
+
+        // `hasGain` & `colorColumn` mismatch guards: a `sampleGain: 'local'` buffer NEVER matches a `sampleGain: false` smooth plan,
+        // and a smooth `val_viridis` buffer NEVER matches a smooth `revenue` plan!
+        const smoothVirPlan = evaluateAreaDensityPlan(
+            baseInput({
+                colorField: 'val_viridis',
+                isCategorical: false,
+                sizeField: '',
+                fluxParams: { pow10: 0, sampleGain: false },
+            })
+        );
+        const smoothRevPlan = evaluateAreaDensityPlan(
+            baseInput({
+                colorField: 'revenue',
+                isCategorical: false,
+                sizeField: '',
+                fluxParams: { pow10: 0, sampleGain: false },
+            })
+        );
+        const gainAreaBuf: ResolvedMode2AreaData = {
+            ...mkArea('mode0_split', ''),
+            hasGain: true,
+            colorColumn: '',
+        };
+        const smoothVirBuf: ResolvedMode2AreaData = {
+            ...mkArea('mode0_split', ''),
+            hasGain: false,
+            colorColumn: 'val_viridis',
+        };
+        assert.equal(matchActiveAreaData(smoothVirPlan, gainAreaBuf, true), null);
+        assert.equal(matchActiveAreaData(evaluateAreaDensityPlan(baseInput()), smoothVirBuf, true), null);
+        assert.equal(matchActiveAreaData(smoothVirPlan, smoothVirBuf, true), smoothVirBuf);
+        assert.equal(matchActiveAreaData(smoothRevPlan, smoothVirBuf, true), null);
+    });
+
+    it('gates exact/estimate on runtime area coverage, keeps area_failed sticky across 15s background retry, and heals cleanly', () => {
+        const exactPlan = evaluateAreaDensityPlan(baseInput());
+        const estFilterPlan = evaluateAreaDensityPlan(
+            baseInput({ sizeField: 'revenue', hasRowFilter: true })
+        );
+        const nonEmptyRegion = [
+            {
+                z: 0,
+                tx: 0,
+                ty: 0,
+                key: '0/0/0',
+                qx0: 0,
+                qx1: 1,
+                qy0: 0,
+                qy1: 1,
+                normX0: 0,
+                normX1: 1,
+                normY0: 0,
+                normY1: 1,
+                cellBaseIndex: 0,
+            },
+        ];
+
+        const evalWith = (plan: ReturnType<typeof evaluateAreaDensityPlan>, rt: AreaRuntimeDensityState) =>
+            buildDensityInfo(plan, 25_000, 180_000, rt);
+
+        // (a) Before GPU buffer upload (`regions.length > 0 && hasGpuAreaBuffer === false`) -> `'area_loading'`
+        const preGpuUpload: ResolvedMode2AreaData = {
+            areaKind: 'mode0_split',
+            column: '',
+            colorColumn: '',
+            hasGain: true,
+            fullyCovered: true,
+            hasFailedUncovered: false,
+            cells: 32,
+            regions: nonEmptyRegion,
+            cellsBuffer: new Float32Array(4),
+            subtractedTileKeys: new Set(),
+        };
+        assert.deepEqual(
+            evalWith(exactPlan, {
+                activeArea: preGpuUpload,
+                hasGpuAreaBuffer: false,
+                hasPendingAreaWork: false,
+                hasExhaustedAreaFailure: false,
+            }).reason,
+            'area_loading'
+        );
+        assert.deepEqual(
+            evalWith(estFilterPlan, {
+                activeArea: preGpuUpload,
+                hasGpuAreaBuffer: false,
+                hasPendingAreaWork: false,
+                hasExhaustedAreaFailure: false,
+            }).reason,
+            'area_loading'
+        );
+
+        // (b) Partial uncovered quadrant while still loading (`fullyCovered: false, hasFailedUncovered: false`) -> `'area_loading'`
+        const partialLoading: ResolvedMode2AreaData = {
+            ...preGpuUpload,
+            fullyCovered: false,
+            hasFailedUncovered: false,
+        };
+        assert.equal(
+            evalWith(exactPlan, {
+                activeArea: partialLoading,
+                hasGpuAreaBuffer: true,
+                hasPendingAreaWork: true,
+                hasExhaustedAreaFailure: false,
+            }).reason,
+            'area_loading'
+        );
+
+        // (c) Retries exhausted on uncovered quadrant (`fullyCovered: false, hasFailedUncovered: true`) -> `'area_failed'`
+        //     AND stays sticky `'area_failed'` even while `hasPendingAreaWork: true` during 15s background auto-retry!
+        const partialFailed: ResolvedMode2AreaData = {
+            ...preGpuUpload,
+            fullyCovered: false,
+            hasFailedUncovered: true,
+        };
+        for (const p of [exactPlan, estFilterPlan]) {
+            const duringRetry = evalWith(p, {
+                activeArea: partialFailed,
+                hasGpuAreaBuffer: true,
+                hasPendingAreaWork: true,
+                hasExhaustedAreaFailure: true,
+            });
+            assert.equal(duringRetry.kind, 'loaded_only');
+            assert.equal(duringRetry.reason, 'area_failed');
+        }
+
+        // (d) Retry succeeds (`fullyCovered: true, hasFailedUncovered: false, hasGpuAreaBuffer: true`) -> `'exact'` / `'estimate'`!
+        const healedExact = evalWith(exactPlan, {
+            activeArea: preGpuUpload,
+            hasGpuAreaBuffer: true,
+            hasPendingAreaWork: false,
+            hasExhaustedAreaFailure: false,
+        });
+        assert.equal(healedExact.kind, 'exact');
+        assert.equal(healedExact.reason, 'area_counts_and_sums');
+
+        const healedEst = evalWith(estFilterPlan, {
+            activeArea: preGpuUpload,
+            hasGpuAreaBuffer: true,
+            hasPendingAreaWork: false,
+            hasExhaustedAreaFailure: false,
+        });
+        assert.equal(healedEst.kind, 'estimate');
+        assert.equal(healedEst.reason, 'row_filter');
+
+        // (e) Deep-zoom `'nothing_hidden'` (`regions: [], fullyCovered: true, hasGpuAreaBuffer: false`) -> `'exact'`
+        //     ONLY while `!isAreaBoundsStale`; zooming out (`isAreaBoundsStale: true`) drops immediately to `'area_loading'`
+        //     while `hasGpuAreaBuffer === false`, whereas `hasGpuAreaBuffer === true` stays `'exact'` across normal pan/zoom!
+        const deepNothingHidden: ResolvedMode2AreaData = {
+            ...preGpuUpload,
+            regions: [],
+            cellsBuffer: new Float32Array(0),
+        };
+        const deepExact = evalWith(exactPlan, {
+            activeArea: deepNothingHidden,
+            hasGpuAreaBuffer: false,
+            isAreaBoundsStale: false,
+            hasPendingAreaWork: false,
+            hasExhaustedAreaFailure: false,
+        });
+        assert.equal(deepExact.kind, 'exact');
+        assert.equal(deepExact.reason, 'area_counts_and_sums');
+
+        const zoomedOutFromDeep = evalWith(exactPlan, {
+            activeArea: deepNothingHidden,
+            hasGpuAreaBuffer: false,
+            isAreaBoundsStale: true,
+            hasPendingAreaWork: true,
+            hasExhaustedAreaFailure: false,
+        });
+        assert.equal(zoomedOutFromDeep.kind, 'loaded_only');
+        assert.equal(zoomedOutFromDeep.reason, 'area_loading');
+
+        const pannedWithGpuBuffer = evalWith(exactPlan, {
+            activeArea: preGpuUpload,
+            hasGpuAreaBuffer: true,
+            isAreaBoundsStale: true,
+            hasPendingAreaWork: true,
+            hasExhaustedAreaFailure: false,
+        });
+        assert.equal(pannedWithGpuBuffer.kind, 'exact');
+        assert.equal(pannedWithGpuBuffer.reason, 'area_counts_and_sums');
+    });
+
+    it('reports exact / all_rows_loaded across v0.1, --area none, filtered v0.2, unsummarized size, custom chart axes, and points/mean_field modes', () => {
+        const noAreaCat = buildSessionAreaCatalogProbe({
+            hasAnyAreaGrids: false,
+            getMode2AreaMatch: () => null,
+            getMode0SplitAreaMatch: () => null,
+        });
+        const cases: AreaDensityPlanInput[] = [
+            // v0.1 / v0.2 `--area none`
+            baseInput({
+                allArchiveRowsDrawn: true,
+                catalog: noAreaCat,
+                computeMode: 1,
+                isOpticalPipeline: false,
+                hasFluxModelConfig: false,
+                fluxParams: null,
+            }),
+            // v0.2 with counts + row filter
+            baseInput({ allArchiveRowsDrawn: true, hasRowFilter: true, sizeField: 'revenue' }),
+            // unsummarized size
+            baseInput({ allArchiveRowsDrawn: true, sizeField: 'items' }),
+            // custom non-spatial chart axes (including mid-transition)
+            baseInput({
+                allArchiveRowsDrawn: true,
+                xField: 'revenue',
+                yField: 'items',
+                isTransitioning: true,
+            }),
+            // discrete `'points'` mode
+            baseInput({
+                allArchiveRowsDrawn: true,
+                computeMode: 1,
+                isOpticalPipeline: false,
+                hasFluxModelConfig: false,
+                fluxParams: null,
+            }),
+            // `'mean_field'` mode with row filter + unsummarized column
+            baseInput({
+                allArchiveRowsDrawn: true,
+                colorField: 'items',
+                isCategorical: false,
+                computeMode: 2,
+                isOpticalPipeline: false,
+                hasFluxModelConfig: false,
+                fluxParams: null,
+                hasRowFilter: true,
+            }),
+        ];
+
+        for (const c of cases) {
+            const plan = evaluateAreaDensityPlan(c);
+            assert.equal(plan.densityKind, 'exact');
+            assert.equal(plan.densityReason, 'all_rows_loaded');
+            // Even if runtime area failed or is absent, `all_rows_loaded` answers `'exact' / 'all_rows_loaded'`!
+            const info = buildDensityInfo(plan, 3_000, 3_000, {
+                activeArea: null,
+                hasGpuAreaBuffer: false,
+                hasPendingAreaWork: false,
+                hasExhaustedAreaFailure: true,
+            });
+            assert.equal(info.kind, 'exact');
+            assert.equal(info.reason, 'all_rows_loaded');
+        }
+    });
+
+    it('deduplicates resolveEffectiveSampleGain and validates TileGpuStore.areAllArchiveRowsDrawn across overview, zoomed-in offscreen slots, and held-back states', () => {
+        // 1. `resolveEffectiveSampleGain`
+        assert.equal(resolveEffectiveSampleGain(-0.4, undefined, true), false);
+        assert.equal(resolveEffectiveSampleGain(-0.4, 'local', true), false);
+        assert.equal(resolveEffectiveSampleGain(0, false, true), false);
+        assert.equal(resolveEffectiveSampleGain(0, 'tile', false), 'tile');
+        assert.equal(resolveEffectiveSampleGain(0, 'local', false), 'local');
+        assert.equal(resolveEffectiveSampleGain(0, true, false), 'local');
+        assert.equal(resolveEffectiveSampleGain(0, undefined, true), 'local');
+        assert.equal(resolveEffectiveSampleGain(0, undefined, false), false);
+
+        // 2. `TileGpuStore.areAllArchiveRowsDrawn`
+        const mockBuf = { destroy() {}, size: 64 } as unknown as GPUBuffer;
+        const store = new TileGpuStore(
+            { createBuffer: () => mockBuf } as unknown as GPUDevice,
+            { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+            64
+        );
+        const mkSlot = (key: string, rows: number, inView: boolean, visible: boolean) => ({
+            key,
+            totalRows: rows,
+            activeRows: rows,
+            inView,
+            visible,
+            hasEverBeenVisible: visible,
+            tileOffsetX: 0,
+            tileOffsetY: 0,
+            tileScale: 1,
+            spawnTime: 0,
+            buffers: new Map<string, GPUBuffer>([['xy_u16', mockBuf]]),
+            sampleCount: 0,
+            sampleRevision: 0,
+            sampleRowIndices: null,
+            samplePackedXY: null,
+            sampleColumns: new Map(),
+        });
+
+        assert.equal(store.areAllArchiveRowsDrawn(null), false);
+        assert.equal(store.areAllArchiveRowsDrawn(0), false);
+        assert.equal(store.areAllArchiveRowsDrawn(3_000), false);
+
+        // Overview 1x: 2 slots totaling 3,000 visible rows -> true!
+        store.slots[0] = mkSlot('0/0/0', 1_800, true, true);
+        store.slots[1] = mkSlot('1/0/0', 1_200, true, true);
+        assert.equal(store.areAllArchiveRowsDrawn(3_000), true);
+        // Mid-flight `setFilteredRowIds` holds back `all_rows_loaded`:
+        assert.equal(
+            store.areAllArchiveRowsDrawn(3_000, { hasPendingRowIdFilter: true }),
+            false
+        );
+
+        // Held-back in-view slot (`inView: true, visible: false`) -> false!
+        store.slots[1] = mkSlot('1/0/0', 1_200, true, false);
+        assert.equal(
+            store.areAllArchiveRowsDrawn(3_000, { allowOffscreenReadySlots: true }),
+            false
+        );
+
+        // Zoomed in 3x on spatial axes: slot 0 visible (1,800 rows) + slot 1 off-screen ready (`inView: false, visible: false`, 1,200 rows):
+        store.slots[1] = mkSlot('1/0/0', 1_200, false, false);
+        assert.equal(
+            store.areAllArchiveRowsDrawn(3_000, { allowOffscreenReadySlots: true }),
+            true
+        );
+        // Without `allowOffscreenReadySlots` (e.g. depth-truncated overview/chart mode on Z>=3 archive) -> false!
+        assert.equal(
+            store.areAllArchiveRowsDrawn(3_000, { allowOffscreenReadySlots: false }),
+            false
+        );
+
+        // Multi-zoom Z=0..4 archive where Z=3..4 slots still have `visible: true` before RenderLoop flushes
+        // `setEncoding({ x: 'colA', y: 'colB' })` (`maxTileZoom: 2`) or `setViewOptions({ detailOffset: 0 })` (`maxTileZoom: 0`):
+        store.slots[0] = mkSlot('0/0/0', 800, true, true);
+        store.slots[1] = mkSlot('2/0/0', 1_000, true, true);
+        store.slots[2] = mkSlot('3/0/0', 700, true, true);
+        store.slots[3] = mkSlot('4/0/0', 509, true, true);
+        assert.equal(store.areAllArchiveRowsDrawn(3_009, { maxTileZoom: 4 }), true);
+        assert.equal(store.areAllArchiveRowsDrawn(3_009, { maxTileZoom: 2 }), false);
+        assert.equal(store.areAllArchiveRowsDrawn(3_009, { maxTileZoom: 0 }), false);
     });
 });

@@ -994,6 +994,8 @@ if (isWorkerScope) {
                         effectiveAreaZ: plan.effectiveAreaZ,
                         regions: plan.regions,
                         neededTiles: plan.neededTiles,
+                        fullyCovered: plan.fullyCovered,
+                        hasFailedUncovered: plan.hasFailedUncovered,
                         cellsBuffer: outBuf,
                         decodedGridBytes: decodedAreaGridBytes,
                         acceptedPieceKeys,

@@ -794,10 +794,13 @@ export type DensityAccuracy = 'exact' | 'estimate' | 'loaded_only';
 
 /** Machine-readable reason explaining the active `DensityAccuracy` tier. */
 export type DensityReason =
+    | 'all_rows_loaded'
     | 'area_counts_and_sums'
     | 'row_filter'
     | 'missing_column_sums'
     | 'no_dataset'
+    | 'area_loading'
+    | 'area_failed'
     | 'non_spatial_axes'
     | 'no_area_summaries'
     | 'points_mode'

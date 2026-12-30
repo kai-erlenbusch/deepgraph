@@ -1428,6 +1428,77 @@ describe('Step 2A — SPEC.md §7.5 Mode 2 area grid matching, 64-bit cell proje
         );
         const z2Children = plan.regions.filter((r) => r.z === 2).map((r) => r.key).sort();
         assert.deepEqual(z2Children, ['2/0/0', '2/0/1', '2/1/0', '2/1/1']);
+        assert.equal(plan.fullyCovered, true);
+        assert.equal(plan.hasFailedUncovered, false);
+
+        // Root partial-quadrant failure (`0/0/0` failed + 3 of 4 `Z = 1` children failed while `1/0/0` is ready):
+        // keeps `1/0/0` in `regions` so the ready quadrant renders, while reporting `fullyCovered === false`
+        // and `hasFailedUncovered === true` so `getDensityInfo()` never claims `'exact'` or `'estimate'`!
+        const rootPartialFailed = selectDisjointAreaRegions({
+            normBounds: { minU: 0, maxU: 1, minV: 0, maxV: 1 },
+            targetAreaZ: 1,
+            archiveMaxZoom: 4,
+            readyAreaKeys: new Set(['1/0/0']),
+            absentAreaKeys: new Set(),
+            failedAreaKeys: new Set(['0/0/0', '1/1/0', '1/0/1', '1/1/1']),
+            renderedPointKeys: new Set(['0/0/0']),
+            knownEmptyPointKeys: new Set(),
+        });
+        assert.deepEqual(
+            rootPartialFailed.regions.map((r) => r.key),
+            ['1/0/0']
+        );
+        assert.deepEqual(rootPartialFailed.neededTiles, []);
+        assert.equal(rootPartialFailed.fullyCovered, false);
+        assert.equal(rootPartialFailed.hasFailedUncovered, true);
+
+        // Root `0/0/0` failed while `1/1/0` is still loading (`neededTiles` non-empty):
+        // `fullyCovered === false`, `hasFailedUncovered === false` (`'area_loading'`, not `'area_failed'`)!
+        const rootPartialLoading = selectDisjointAreaRegions({
+            normBounds: { minU: 0, maxU: 1, minV: 0, maxV: 1 },
+            targetAreaZ: 1,
+            archiveMaxZoom: 4,
+            readyAreaKeys: new Set(['1/0/0']),
+            absentAreaKeys: new Set(),
+            failedAreaKeys: new Set(['0/0/0']),
+            renderedPointKeys: new Set(['0/0/0']),
+            knownEmptyPointKeys: new Set(),
+        });
+        assert.equal(rootPartialLoading.fullyCovered, false);
+        assert.equal(rootPartialLoading.hasFailedUncovered, false);
+        assert.deepEqual(
+            rootPartialLoading.neededTiles.map((t) => t.key),
+            ['1/1/0', '1/0/1', '1/1/1']
+        );
+
+        // Root `0/0/0` failed while all 4 `Z = 1` children ARE ready -> 100% covered (`fullyCovered === true`)!
+        const rootCoveredByChildren = selectDisjointAreaRegions({
+            normBounds: { minU: 0, maxU: 1, minV: 0, maxV: 1 },
+            targetAreaZ: 1,
+            archiveMaxZoom: 4,
+            readyAreaKeys: new Set(['1/0/0', '1/1/0', '1/0/1', '1/1/1']),
+            absentAreaKeys: new Set(),
+            failedAreaKeys: new Set(['0/0/0']),
+            renderedPointKeys: new Set(['0/0/0']),
+            knownEmptyPointKeys: new Set(),
+        });
+        assert.equal(rootCoveredByChildren.fullyCovered, true);
+        assert.equal(rootCoveredByChildren.hasFailedUncovered, false);
+
+        // Deep-zoom `'nothing_hidden'` (`regions === []` because all leaf point tiles in view are rendered):
+        const nothingHidden = selectDisjointAreaRegions({
+            normBounds: { minU: 0, maxU: 0.5, minV: 0, maxV: 0.5 },
+            targetAreaZ: 1,
+            archiveMaxZoom: 1,
+            readyAreaKeys: new Set(),
+            absentAreaKeys: new Set(),
+            failedAreaKeys: new Set(['0/0/0']),
+            renderedPointKeys: new Set(['0/0/0', '1/0/0']),
+            knownEmptyPointKeys: new Set(),
+        });
+        assert.deepEqual(nothingHidden.regions, []);
+        assert.equal(nothingHidden.fullyCovered, true);
+        assert.equal(nothingHidden.hasFailedUncovered, false);
     });
 
     it('verifies exact 0-row leftover and Z=0..2 -> Z=4 (e=9 > 5) residual accuracy across all 149,942 stars of real gaia_sample.arrowtiles', async () => {

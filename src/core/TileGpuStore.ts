@@ -541,6 +541,17 @@ const axesSameGeometry = (a: AxisPair, b: AxisPair): boolean =>
     a.y.range[0] === b.y.range[0] &&
     a.y.range[1] === b.y.range[1];
 
+export function resolveEffectiveSampleGain(
+    pow10: number,
+    configured: boolean | 'tile' | 'local' | undefined,
+    isRandomPriority: boolean
+): false | 'tile' | 'local' {
+    if (pow10 !== 0 || configured === false) return false;
+    if (configured === 'tile') return 'tile';
+    if (configured === true || configured === 'local') return 'local';
+    return isRandomPriority ? 'local' : false;
+}
+
 export class TileGpuStore {
     public readonly maxSlots: number;
     private device: GPUDevice;
@@ -659,16 +670,11 @@ export class TileGpuStore {
         let fluxParams: { pow10: number; sampleGain: false | 'tile' | 'local' } | null = null;
         if (fm && this.isLinearFluxEligibleFor(computeMode, opticalTone, sf)) {
             const pow10 = Number.isFinite(fm.pow10) ? fm.pow10! : 0.0;
-            const sampleGain: false | 'tile' | 'local' =
-                pow10 !== 0 || fm.sampleGain === false
-                    ? false
-                    : fm.sampleGain === 'tile'
-                      ? 'tile'
-                      : fm.sampleGain === true || fm.sampleGain === 'local'
-                        ? 'local'
-                        : this.isRandomPriority
-                          ? 'local'
-                          : false;
+            const sampleGain = resolveEffectiveSampleGain(
+                pow10,
+                fm.sampleGain,
+                this.isRandomPriority
+            );
             fluxParams = { pow10, sampleGain };
         }
         return {
@@ -710,7 +716,11 @@ export class TileGpuStore {
         const baseExp = bk?.exponent ?? 0.4;
         const minGate = bk?.minGate ?? 0.4;
         const ex = brightCompression ? baseExp * Math.max(g, minGate) : 1.0;
-        let sampleGain: false | 'tile' | 'local' = false;
+        const sampleGain = resolveEffectiveSampleGain(
+            pow10,
+            fm.sampleGain,
+            this.isRandomPriority
+        );
         if (pow10 === 0) {
             const sf = this.currentConfig.size.field;
             cap =
@@ -721,16 +731,6 @@ export class TileGpuStore {
                           this.archiveTotalRows,
                           relZoom
                       );
-            sampleGain =
-                fm.sampleGain === false
-                    ? false
-                    : fm.sampleGain === 'tile'
-                      ? 'tile'
-                      : fm.sampleGain === true || fm.sampleGain === 'local'
-                        ? 'local'
-                        : this.isRandomPriority
-                          ? 'local'
-                          : false;
         }
         const absLogKnee = Math.abs(pow10 * cap);
         const fluxToU32Scale = brightCompression
@@ -1370,6 +1370,56 @@ export class TileGpuStore {
             }
         }
         return sum;
+    }
+
+    /**
+     * Returns `true` when every row of the archive (`totalRows`) is resident in GPU tile slots,
+     * ready for the active axes/channels, and zero in-view slots or row filters are held back.
+     */
+    public areAllArchiveRowsDrawn(
+        totalRows: number | null | undefined,
+        options?: {
+            hasPendingRowIdFilter?: boolean;
+            allowOffscreenReadySlots?: boolean;
+            maxTileZoom?: number;
+        }
+    ): boolean {
+        if (
+            totalRows === null ||
+            totalRows === undefined ||
+            !Number.isFinite(totalRows) ||
+            totalRows <= 0
+        ) {
+            return false;
+        }
+        if (this.hasPendingLanesState || options?.hasPendingRowIdFilter) {
+            return false;
+        }
+        if (
+            this.computeMode === 0 &&
+            this.isOpticalPipeline &&
+            this.hasZoomReveal &&
+            this.opticalIntensityCutoff > 0.0
+        ) {
+            return false;
+        }
+        const allowOffscreen = Boolean(options?.allowOffscreenReadySlots);
+        const maxTileZoom = options?.maxTileZoom;
+        let readyRows = 0;
+        for (let i = 0; i < this.maxSlots; i++) {
+            const s = this.slots[i];
+            if (!s || s.activeRows <= 0) continue;
+            if (maxTileZoom !== undefined && Number.parseInt(s.key, 10) > maxTileZoom) {
+                continue;
+            }
+            if (s.inView && !s.visible) {
+                return false;
+            }
+            if (s.visible || (allowOffscreen && !s.inView && this.isSlotReadyForCurrentAxes(s))) {
+                readyRows += s.activeRows;
+            }
+        }
+        return readyRows >= totalRows;
     }
 
     /** Returns keys of all in-view slots that have finished uploading required axis/channel buffers. */

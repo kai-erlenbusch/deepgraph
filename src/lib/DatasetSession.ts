@@ -411,6 +411,38 @@ export class DatasetSession {
         return this.tileClient.hasPendingAreaWork;
     }
 
+    public get isViewportDepthComplete(): boolean {
+        return this.tileClient.isViewportDepthComplete;
+    }
+
+    public get isAreaResolvedBoundsStale(): boolean {
+        return this.tileClient.isAreaResolvedBoundsStale;
+    }
+
+    public get activeAreaPairKey(): string {
+        return this.tileClient.activeAreaPairKey;
+    }
+
+    public get hasExhaustedAreaFailureForActivePair(): boolean {
+        return this.tileClient.hasExhaustedAreaFailureForActivePair;
+    }
+
+    public resolveExpectedAreaPairKey(params: {
+        areaKind: 'mode0_split' | 'mode2' | null;
+        sizeField: string;
+        reqPow10: number;
+        colorField: string;
+        colorScale?: string | ReadonlyArray<number>;
+        isCategoricalColor: boolean;
+        sampleGain: false | 'tile' | 'local';
+    }): string {
+        return this.tileClient.resolveExpectedAreaPairKey(params);
+    }
+
+    public hasExhaustedAreaFailureForExpectedPair(expectedPairKey: string): boolean {
+        return this.tileClient.hasExhaustedAreaFailureForExpectedPair(expectedPairKey);
+    }
+
     public get isAreaBoundsPending(): boolean {
         return this.tileClient.isAreaBoundsPending;
     }

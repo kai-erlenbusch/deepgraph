@@ -459,9 +459,12 @@ export interface ShopSalesArchiveWithTruth {
  * - `profit` `Float32` with negative values (`min < 0`)!
  * - `val_viridis` continuous numeric `[0..100]` WITH stored `"area"` sums (for smooth `sampleGain: false` Viridis dark-purple check!)
  */
-export function buildShopSalesV02Archive(totalRows = 180_000): ShopSalesArchiveWithTruth {
-  const maxZoom = 3;
-  const tileCapacity = 9_000;
+export function buildShopSalesV02Archive(
+  totalRows = 180_000,
+  opts?: { maxZoom?: number; tileCapacity?: number }
+): ShopSalesArchiveWithTruth {
+  const maxZoom = opts?.maxZoom ?? 3;
+  const tileCapacity = opts?.tileCapacity ?? 9_000;
   const rng = makeRng(987654321);
 
   const rawRows: RawPointRow[] = new Array(totalRows);
@@ -502,25 +505,25 @@ export function buildShopSalesV02Archive(totalRows = 180_000): ShopSalesArchiveW
     let ny: number;
     let dCode: number;
 
-    if (i < 18_000) {
+    if (i < totalRows * 0.1) {
       // Dense Blue flagship store + surrounding metro halo
       const [dx, dy] = sampleGauss(0.013);
       nx = 0.22 + dx;
       ny = 0.30 + dy;
       dCode = 0;
-    } else if (i < 36_000) {
+    } else if (i < totalRows * 0.2) {
       // Dense Orange flagship store + surrounding metro halo
       const [dx, dy] = sampleGauss(0.013);
       nx = 0.50 + dx;
       ny = 0.30 + dy;
       dCode = 1;
-    } else if (i < 54_000) {
+    } else if (i < totalRows * 0.3) {
       // Dense Green flagship store + surrounding metro halo
       const [dx, dy] = sampleGauss(0.013);
       nx = 0.78 + dx;
       ny = 0.30 + dy;
       dCode = 4;
-    } else if (i < 108_000) {
+    } else if (i < totalRows * 0.6) {
       // Multi-town retail clusters with natural core-to-suburb density falloff
       const uM = rng();
       const mIdx = uM < 0.26 ? 0 : uM < 0.46 ? 1 : uM < 0.64 ? 2 : uM < 0.79 ? 3 : uM < 0.91 ? 4 : 5;
@@ -902,4 +905,67 @@ export function buildNoAreaV02Archive(totalRows = 512): Buffer {
     { lane: 1, tileId: tid0, data: rIpc.zstdBody },
     { lane: 2, tileId: tid0, data: vIpc.zstdBody },
   ]);
+}
+
+/**
+ * Builds a multi-tile (`Z = 0..2`) `.arrowtiles v0.1` archive (~3,000 rows) to verify
+ * `plot.getDensityInfo()` reports `{ kind: 'exact', reason: 'all_rows_loaded' }` once all rows load.
+ */
+export function buildSmallV01Archive(totalRows = 3_000): Buffer {
+  const maxZoom = 2;
+  const tileCapacity = 400;
+  const rng = makeRng(20261230);
+  const rawRows: RawPointRow[] = new Array(totalRows);
+  for (let i = 0; i < totalRows; i++) {
+    rawRows[i] = {
+      rowId: BigInt(i + 1),
+      nx: 0.05 + 0.90 * rng(),
+      ny: 0.05 + 0.90 * rng(),
+      idx: i,
+    };
+  }
+  const tiles = assignRowsToRandomQuadtree(rawRows, maxZoom, tileCapacity, 12345);
+  const pieces: { lane: number; tileId: number; data: Uint8Array }[] = [];
+  let arrowSchemaBase64 = '';
+  for (const t of tiles.values()) {
+    const n = t.indices.length;
+    const ipc = encodeIpcPiece({
+      row_id: columnFromArray(
+        BigUint64Array.from({ length: n }, (_, k) => BigInt(t.indices[k] + 1)),
+        uint64()
+      ),
+      x_u16: columnFromArray(t.xU16, uint16()),
+      y_u16: columnFromArray(t.yU16, uint16()),
+      score: columnFromArray(
+        Float32Array.from({ length: n }, (_, k) => (t.indices[k] % 20) * 1.0),
+        float32()
+      ),
+    });
+    if (!arrowSchemaBase64) arrowSchemaBase64 = ipc.schemaBase64;
+    pieces.push({
+      lane: 0,
+      tileId: zxyToTileId(t.z, t.tx, t.ty),
+      data: ipc.zstdBody,
+    });
+  }
+  const metadata = {
+    format: 'arrowtiles',
+    version: '0.1',
+    tiling: 'quadtree-2d',
+    total_rows: totalRows,
+    dropped_rows: 0,
+    dropped_columns: [],
+    tile_capacity: tileCapacity,
+    max_tile_rows: 262144,
+    nominal_max_zoom: maxZoom,
+    sampling: 'proportional',
+    priority: { kind: 'random', seed: 12345 },
+    bounds: { min_x: 0.0, max_x: 100.0, min_y: 0.0, max_y: 100.0 },
+    view: { preserveAspect: true },
+    arrow_schema: arrowSchemaBase64,
+    stats: {
+      score: { type: 'numeric', min: 0.0, max: 19.0, null_count: 0 },
+    },
+  };
+  return packPmtilesV3(maxZoom, metadata, pieces);
 }

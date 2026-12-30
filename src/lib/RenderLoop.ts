@@ -172,12 +172,12 @@ export class RenderLoop {
             hasRowFilter,
             catalog: buildSessionAreaCatalogProbe(session),
         });
-        this.onDensitySync?.();
 
         if (!areaPlan.areaKind) {
             session.clearMode2AreaActiveResult?.();
             this.computeRasterizer.clearAreaGridData?.();
             store.applyAreaHandoverVisibility?.(null, false);
+            this.onDensitySync?.();
             return false;
         }
         const sf = areaPlan.effectiveSizeField;
@@ -244,6 +244,7 @@ export class RenderLoop {
             this.computeRasterizer.clearAreaGridData?.();
         }
         store.applyAreaHandoverVisibility?.(matchedArea, true);
+        this.onDensitySync?.();
         const hasOverlap = Boolean(
             matchedArea?.regions.some(
                 (r) =>
