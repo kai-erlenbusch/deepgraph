@@ -1798,7 +1798,7 @@ test.describe('Part 3 & Part 4 — Default Density View, 1%..99% Quantiles & Scr
       if (!allowDgpu) expect(igpuGuard.vendor).not.toBe('nvidia');
       expect(igpuGuard.isFallbackAdapter).toBe(false);
 
-      // 1. Chained action sequence on ordinary retail shop_sales table (180,000 rows, Z=0..3):
+      // 1. Chained action sequence on ordinary retail shop_sales table (320,000 rows, Z=0..3):
       //    open (count=1) -> range filter (items 1..3) -> combined category+range filter ->
       //    clear filter + unsummarized weight (items) -> summarized nullable weight (revenue) ->
       //    2.5x zoom + range filter -> fitView + clear filter + back to count=1 default view!
@@ -1961,12 +1961,15 @@ test.describe('Part 3 & Part 4 — Default Density View, 1%..99% Quantiles & Scr
         expect(cmp.relTotalError, `${label} total error`).toBeLessThan(0.01);
         expect(cmp.misplacedLightFraction, `${label} misplaced share`).toBeLessThan(0.03);
         expect(cmp.relHalfL1Error, `${label} half-L1 error`).toBeLessThan(0.03);
+        expect(cmp.checkedWindows, `${label} checked 8x8 windows`).toBeGreaterThan(0);
+        expect(cmp.maxWindowRelError, `${label} worst 8x8 window error`).toBeLessThan(0.3);
       }
       // Chained round-trip returns to the identical screen-block total within 0.05%!
       expect(Math.abs(s7.gpuTotal - s1.gpuTotal) / s1.gpuTotal).toBeLessThan(0.0005);
 
-      // 2. Second ordinary table: regional_cities (120,000 rows across 8 dense city cores + rural towns):
-      //    overview count=1 -> region filter -> unsummarized households -> 2.4x zoom -> fitView!
+      // 2. Second ordinary table: regional_cities (200,000 rows across 8 dense city cores + rural towns):
+      //    overview count=1 -> region filter -> unsummarized households -> 2.4x zoom -> fitView,
+      //    plus negative-control planted 80x80 black square (canvas px x 630..709, y 70..149) on overview!
       const cityReadings = await page.evaluate(
         async ({ u, p }) => {
           const { Deepgraph } = await import('/src/index.ts');
@@ -2011,6 +2014,10 @@ test.describe('Part 3 & Part 4 — Default Density View, 1%..99% Quantiles & Scr
 
           await waitSettled();
           const c1Overview = await readScreenBlockLight(plot, { blockPx: 20 });
+          const c1BlackSquare80 = await readScreenBlockLight(plot, {
+            blockPx: 20,
+            blackoutRect: { minPx: 630, maxPx: 709, minPy: 70, maxPy: 149 },
+          });
 
           await plot.setFilter({ categories: { region: ['North', 'East'] } });
           await waitSettled();
@@ -2036,6 +2043,7 @@ test.describe('Part 3 & Part 4 — Default Density View, 1%..99% Quantiles & Scr
           const gpuStats = getGpuStats();
           return {
             c1Overview,
+            c1BlackSquare80,
             c2RegionFilter,
             c3UnsummarizedHouseholds,
             c4ZoomedHouseholds,
@@ -2046,6 +2054,10 @@ test.describe('Part 3 & Part 4 — Default Density View, 1%..99% Quantiles & Scr
       );
 
       const c1 = compareScreenBlockLightAgainstTruth(cityReadings.c1Overview, {
+        nx: cities.nx,
+        ny: cities.ny,
+      });
+      const c1BlackSquare = compareScreenBlockLightAgainstTruth(cityReadings.c1BlackSquare80, {
         nx: cities.nx,
         ny: cities.ny,
       });
@@ -2072,16 +2084,25 @@ test.describe('Part 3 & Part 4 — Default Density View, 1%..99% Quantiles & Scr
             loaded: c.loadedRows,
             relErr: Number(c.relTotalError.toFixed(5)),
             misplaced: Number(c.misplacedLightFraction.toFixed(5)),
-            halfL1: Number(c.relHalfL1Error.toFixed(5)),
+            winChecked: c.checkedWindows,
+            maxWinErr: Number(c.maxWindowRelError.toFixed(4)),
             kind: c.densityInfo.kind,
           })),
           cities: [c1, c2, c3, c4].map((c) => ({
             loaded: c.loadedRows,
             relErr: Number(c.relTotalError.toFixed(5)),
             misplaced: Number(c.misplacedLightFraction.toFixed(5)),
-            halfL1: Number(c.relHalfL1Error.toFixed(5)),
+            winChecked: c.checkedWindows,
+            maxWinErr: Number(c.maxWindowRelError.toFixed(4)),
             kind: c.densityInfo.kind,
           })),
+          plantedBlackSquare80x80: {
+            relTotalErr: Number(c1BlackSquare.relTotalError.toFixed(5)),
+            misplaced: Number(c1BlackSquare.misplacedLightFraction.toFixed(5)),
+            winChecked: c1BlackSquare.checkedWindows,
+            maxWinErr: Number(c1BlackSquare.maxWindowRelError.toFixed(4)),
+            worstWindow: c1BlackSquare.worstWindow,
+          },
         })
       );
       for (const [label, cmp] of [
@@ -2093,7 +2114,15 @@ test.describe('Part 3 & Part 4 — Default Density View, 1%..99% Quantiles & Scr
         expect(cmp.relTotalError, `${label} total error`).toBeLessThan(0.01);
         expect(cmp.misplacedLightFraction, `${label} misplaced share`).toBeLessThan(0.03);
         expect(cmp.relHalfL1Error, `${label} half-L1 error`).toBeLessThan(0.03);
+        expect(cmp.checkedWindows, `${label} checked 8x8 windows`).toBeGreaterThan(0);
+        expect(cmp.maxWindowRelError, `${label} worst 8x8 window error`).toBeLessThan(0.3);
       }
+      // Negative control: planted 80x80 black square at canvas px (630..709, 70..149) on regional_cities
+      // slipped under the old whole-screen 1% / 3% sums, and NOW decisively trips the 30% 8x8 window limit!
+      expect(c1BlackSquare.relTotalError).toBeLessThan(0.01);
+      expect(c1BlackSquare.misplacedLightFraction).toBeLessThan(0.03);
+      expect(c1BlackSquare.checkedWindows).toBeGreaterThan(0);
+      expect(c1BlackSquare.maxWindowRelError).toBeGreaterThan(0.3);
       expect(cityReadings.gpuStats.liveDevices).toBe(0);
       expect(cityReadings.gpuStats.liveBuffers).toBe(0);
       expect(cityReadings.gpuStats.liveTextures).toBe(0);
