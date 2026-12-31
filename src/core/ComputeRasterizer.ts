@@ -1581,7 +1581,7 @@ fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
                 let meanT = clamp(f32(rU) / f32(gU), 0.0, 1.0);
                 col = eval_ramp(meanT, (u.flags >> 8u) & 15u);
             } else {
-                col = eval_neutral_rgb(isLightBg);
+                col = vec3<f32>(0.42, 0.42, 0.46);
             }
             let sat = palette.optStretch0.y;
             if (abs(sat - 1.0) > 1e-3) {

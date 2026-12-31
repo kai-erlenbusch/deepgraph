@@ -1527,6 +1527,33 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             assert.deepEqual(vs.snapshot().opticalTone, { fluxModel: {} });
         }
 
+        // 1b. `opticalTone` passed at `create()` (`initFromSession`) keeps the new default look with that tone,
+        //     whereas `opticalTone: null` explicitly opts out to classic `'cartesian'`:
+        const customCreateTone = {
+            fluxModel: { sampleGain: 'local' as const },
+            arcsinhStretch: { saturation: 1.25 },
+        };
+        const vsToneAtCreate = new ViewState();
+        vsToneAtCreate.initFromSession(makeV02Session(), undefined, {
+            opticalTone: customCreateTone,
+        });
+        assert.equal(vsToneAtCreate.isAutoDefaultDensityLook, true);
+        assert.equal(vsToneAtCreate.snapshot().pipeline, 'optical');
+        assert.equal(vsToneAtCreate.snapshot().sizeField, '');
+        assert.deepEqual(vsToneAtCreate.snapshot().opticalTone, customCreateTone);
+        assert.deepEqual(
+            [vsToneAtCreate.snapshot().colorMin, vsToneAtCreate.snapshot().colorMax],
+            [5, 606]
+        );
+
+        const vsNullToneAtCreate = new ViewState();
+        vsNullToneAtCreate.initFromSession(makeV02Session(), undefined, {
+            opticalTone: null,
+        });
+        assert.equal(vsNullToneAtCreate.isAutoDefaultDensityLook, false);
+        assert.equal(vsNullToneAtCreate.snapshot().pipeline, 'cartesian');
+        assert.equal(vsNullToneAtCreate.snapshot().opticalTone, null);
+
         // 2. Classic multiscale / Cartesian settings keep the old Cartesian look (and choose the
         //    matching `'points'` vs `'mean_field'` aggregation when `aggregation` is omitted):
         const classicPointsSettings: Record<string, any>[] = [

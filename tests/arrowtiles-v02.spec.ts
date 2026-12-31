@@ -10672,6 +10672,32 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           const v02RoundTripDiff = diffPixels(pxV02BeforeSwitch.data, pxV02AfterBack.data, 0);
           plotSizeNull.destroy();
 
+          // 1b. `opticalTone` given at `create()` (2026-12-30_08_AUDIT #2) MUST open in the new default look
+          //     with that tone (`exact` density + `1%..99%` range), while `opticalTone: null` opts out to `'cartesian'`:
+          const plotToneCreate = await Deepgraph.create(stage, {
+            url: shopUrl,
+            powerPreference: pref,
+            encoding: {
+              opticalTone: {
+                fluxModel: {},
+                arcsinhStretch: { saturation: 1.2 },
+              },
+            },
+          });
+          await waitPlotSettled(plotToneCreate, true);
+          const vsToneCreate = plotToneCreate.getViewState();
+          const densToneCreate = plotToneCreate.getDensityInfo();
+          plotToneCreate.destroy();
+
+          const plotNullToneCreate = await Deepgraph.create(stage, {
+            url: shopUrl,
+            powerPreference: pref,
+            encoding: { opticalTone: null },
+          });
+          await waitPlotSettled(plotNullToneCreate, false);
+          const vsNullToneCreate = plotNullToneCreate.getViewState();
+          plotNullToneCreate.destroy();
+
           // Classic-look settings on v0.2 (`pointShape: 'disc'`, `maxDiscPixels`, `pointOpacity`, `smoothingKernel`, `size`, `zoomBalance`, `aggregation`):
           const plotDisc = await Deepgraph.create(stage, {
             url: shopUrl,
@@ -10870,9 +10896,91 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
           );
           plotConst.destroy();
 
+          // 3b. Missing values (`NaN`, 2026-12-30_08_AUDIT #1) in a multi-value numeric column render quiet mid-grey
+          //     (`vec3(0.42, 0.42, 0.46)`), strictly quieter/dimmer than valid coloured dots and dark-table neutral `#d1d6db`:
+          const plotHalfMissing = await Deepgraph.create(stage, {
+            url: constUrl,
+            powerPreference: pref,
+            encoding: {
+              color: { field: 'const_num', scale: 'viridis', domain: [0, 100] },
+            },
+          });
+          await waitPlotSettled(plotHalfMissing, false);
+          {
+            const hmDiag = plotHalfMissing[INTERNAL_DIAGNOSTICS]();
+            const hmStore = hmDiag.tileStore;
+            const hmDev = plotHalfMissing.rendererWrapper.device;
+            for (const sl of hmStore.slots) {
+              if (!sl || !sl.visible) continue;
+              const xyGpu = sl.buffers.get('xy_u16');
+              const cGpu = sl.buffers.get('const_num');
+              if (!xyGpu || !cGpu || sl.activeRows <= 0) continue;
+              // Read `xy_u16` via staging buffer so left half (`x < 0.5`) gets `NaN` (missing) and right half (`x >= 0.5`) gets `85.0`:
+              const nRows = sl.activeRows;
+              const stg = hmDev.createBuffer({
+                size: nRows * 4,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+              });
+              const enc = hmDev.createCommandEncoder();
+              enc.copyBufferToBuffer(xyGpu, 0, stg, 0, nRows * 4);
+              hmDev.queue.submit([enc.finish()]);
+              await stg.mapAsync(GPUMapMode.READ);
+              const xyU32 = new Uint32Array(stg.getMappedRange(0, nRows * 4));
+              const colVals = new Float32Array(Math.floor(cGpu.size / 4));
+              const cOrig = hmStore.colOrigins['const_num'] ?? 0;
+              for (let r = 0; r < nRows; r++) {
+                const ux = (xyU32[r] & 0xffff) / 65535;
+                const gx = sl.tileOffsetX + ux * sl.tileScale;
+                colVals[r] = gx < 0.5 ? Number.NaN : 85.0 - cOrig;
+              }
+              stg.unmap();
+              stg.destroy();
+              hmDev.queue.writeBuffer(cGpu, 0, colVals);
+            }
+            plotHalfMissing.computeRasterizer.autoExpSolved = false;
+            plotHalfMissing.renderLoop.markDirty();
+          }
+          const pxHalfMissing = readPixels(plotHalfMissing);
+          let missingCount = 0;
+          let missingLumSum = 0;
+          let missingMaxSpread = 0;
+          let validCount = 0;
+          let validLumSum = 0;
+          for (let py = 0; py < pxHalfMissing.h; py++) {
+            for (let px = 0; px < pxHalfMissing.w; px++) {
+              const idx = (py * pxHalfMissing.w + px) * 4;
+              const r = pxHalfMissing.data[idx];
+              const g = pxHalfMissing.data[idx + 1];
+              const b = pxHalfMissing.data[idx + 2];
+              const distBg = Math.max(Math.abs(r - 17), Math.abs(g - 17), Math.abs(b - 17));
+              if (distBg < 16) continue;
+              const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+              const spread = Math.max(r, g, b) - Math.min(r, g, b);
+              if (px < pxHalfMissing.w / 2 - 12) {
+                missingCount++;
+                missingLumSum += lum;
+                if (spread > missingMaxSpread) missingMaxSpread = spread;
+              } else if (px > pxHalfMissing.w / 2 + 12) {
+                validCount++;
+                validLumSum += lum;
+              }
+            }
+          }
+          const halfMissingStats = {
+            missingCount,
+            missingMeanLum: missingCount > 0 ? missingLumSum / missingCount : 0,
+            missingMaxSpread,
+            validCount,
+            validMeanLum: validCount > 0 ? validLumSum / validCount : 0,
+          };
+          plotHalfMissing.destroy();
+
           return {
             vsSizeNull,
             densSizeNull,
+            vsToneCreate,
+            densToneCreate,
+            vsNullToneCreate,
             diffExposure,
             diffPointSize,
             diffFlipY,
@@ -10908,6 +11016,7 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
             statsConstCatDark,
             statsAllNullDark,
             statsColorNullWhite,
+            halfMissingStats,
             xyDarkPng: pxXyDark.pngDataUrl,
             xyWhitePng: pxXyWhite.pngDataUrl,
             constNumDarkPng: pxConstNumDark.pngDataUrl,
@@ -10928,6 +11037,12 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(res.vsSizeNull.pipeline).toBe('optical');
       expect(Boolean(res.vsSizeNull.opticalTone?.fluxModel)).toBe(true);
       expect(res.densSizeNull.kind).toBe('exact');
+      expect(res.vsToneCreate.pipeline).toBe('optical');
+      expect(res.vsToneCreate.sizeField).toBe('');
+      expect(res.vsToneCreate.opticalTone?.arcsinhStretch?.saturation).toBe(1.2);
+      expect(res.densToneCreate.kind).toBe('exact');
+      expect(res.vsNullToneCreate.pipeline).toBe('cartesian');
+      expect(res.vsNullToneCreate.opticalTone).toBeNull();
       expect(res.diffExposure.changed).toBeGreaterThan(200);
       expect(res.diffPointSize.changed).toBeGreaterThan(200);
       expect(res.diffFlipY.changed).toBeGreaterThan(200);
@@ -10996,6 +11111,12 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
         expect(sWhite.purplePixels).toBe(0);
         expect(sWhite.maxChannelSpread).toBeLessThanOrEqual(20);
       }
+
+      expect(res.halfMissingStats.missingCount).toBeGreaterThan(40);
+      expect(res.halfMissingStats.validCount).toBeGreaterThan(40);
+      expect(res.halfMissingStats.missingMaxSpread).toBeLessThanOrEqual(15);
+      expect(res.halfMissingStats.missingMeanLum).toBeLessThan(res.halfMissingStats.validMeanLum);
+      expect(res.halfMissingStats.missingMeanLum).toBeLessThan(res.statsXyDark.maxLum * 0.72);
 
       expect(res.gpu.liveDevices).toBe(0);
       expect(res.gpu.liveBuffers).toBe(0);

@@ -286,7 +286,7 @@ export class ViewState {
             hasClassicModeEncoding(preset?.defaultEncoding);
         const hasUserModeOverride =
             encodingOverride?.pipeline !== undefined ||
-            encodingOverride?.opticalTone !== undefined ||
+            encodingOverride?.opticalTone === null ||
             hasClassicModeEncoding(encodingOverride);
         const wouldAutoDensityWithoutUser =
             hasAnyAreaGrids && isRandomPriority && !hasPresetModeOverride;
