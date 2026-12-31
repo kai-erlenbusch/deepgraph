@@ -30,13 +30,26 @@ src/
 ├── index.ts                 # Public library entry (`export { Deepgraph }` + public TS types ONLY)
 ├── mosaic.ts                # Optional `deepgraph/mosaic` Vega-Lite / Mosaic coordinator client
 ├── PMTilesClient.ts         # HTTP Range / File / CustomRangeSource PMTiles v3 client & worker pool
+├── pmtiles/
+│   ├── rangeTransport.ts    # Two-tier (`Z<=2` / `Z>=3`) Range coalescer, `FastFetchSource` & `AbortSignal` ref-counting
+│   ├── areaGridSync.ts      # Progressive `.arrowtiles v0.2` `"area"` grid streaming, backoff/self-heal & subtraction sync
+│   └── rowQueryAndFilter.ts # Off-main-thread `row_id` indexing, bitmask filters, `"groups"` counts, quantiles & row picks
 ├── pmtiles.worker.ts        # Off-main-thread Zstd WASM (`@bokuweb/zstd-wasm`) + `@uwdata/flechette` worker
-├── workerCodec.ts           # Pure Arrow IPC column/row extraction, 1D RTO & Zstd frame-header guard
+├── workerCodec.ts           # Explicit barrel re-exporting pure worker IPC, catalog, selection & `"area"` codecs
+├── worker/
+│   ├── ipcUnpack.ts         # Zstd frame-header/checksum guard, `(2,4,8) × (shuffle, delta-shuffle)` unpack & IPC parsing
+│   ├── archiveCatalog.ts    # `.arrowtiles` `v0.1`/`v0.2` metadata & lane catalog validation (skipping unknown lane kinds)
+│   ├── tileColumns.ts       # Arrow IPC column/row extraction, 1D RTO `Float32` shifts & top-tile `1%–99%` quantiles
+│   ├── rowSelection.ts      # `u32`/`u64` `row_id` indexing, `32 KiB` slot bitmasks, `"groups"` counts & spatial brush/lasso query
+│   └── areaGrids.ts         # `32×32` `"area"` quadtree region walker & `Float64` loaded-row subtraction (`Mode 2` & `Mode 0`)
 ├── edgeBinaryCodec.ts       # 8B-aligned `DGE1` binary static-edge codec (`widget_entry.ts`, `0 B` in `dist/index.js`)
 ├── core/
 │   ├── Renderer.ts          # Plain-WebGPU adapter/device/swapchain, Camera2D & pointer/wheel input
 │   ├── TileGpuStore.ts      # Bounded LRU GPU storage-buffer slots + Float64 RTC coordinate uniforms
-│   ├── ComputeRasterizer.ts # Commutative 2×u32 atomic WGSL compute rasterizer + 2-subpass context dimming
+│   ├── ComputeRasterizer.ts # Commutative 2×u32 / 4×u32 atomic WGSL compute rasterizer + 2-subpass context dimming
+│   ├── rasterizerShaders.ts # Point-splat, `"area"`-splat & full-screen resolve WGSL shaders (`Mode 0`/`1`/`2`)
+│   ├── rasterizerAutoExposureShader.ts # 4-pass GPU log-luminance histogram & `arcsinh` auto-exposure WGSL compute shader
+│   ├── areaDensityPlan.ts   # Shared `"area"` summary eligibility, neutral-colour detection & `DensityInfo` classifier
 │   ├── FilterGpuResources.ts# GPU brush/64-vertex lasso uniforms & 32 KiB per-slot `row_id` bitmasks
 │   ├── SelectionOverlay.ts  # Plain-WebGPU interactive 2D brush & freehand lasso overlay
 │   ├── EdgeOverlay.ts       # Instanced quadratic Bézier graph & 1-hop ego-arc WebGPU pass
@@ -45,8 +58,9 @@ src/
 │   └── LabelOverlay.ts      # Zero-mutation 0×0-anchored collision-culled pill label overlay
 ├── lib/
 │   ├── ViewerLayer.ts       # Public `Deepgraph` facade (`create`, `isSupported`, plot lifecycle)
-│   ├── DatasetSession.ts    # SPEC v0.1 validation (`0.x` minor <= 1, `tiling`, `required_features`)
-│   ├── ViewState.ts         # Declarative channel encoding, presets & 2-second axis transitions
+│   ├── viewerHelpers.ts     # Interactive brush/lasso drag, filter/label probing & async hit/ego-edge helpers
+│   ├── DatasetSession.ts    # `.arrowtiles` `v0.1`/`v0.2` session lifecycle, lane streaming & top-tile quantiles
+│   ├── ViewState.ts         # Declarative channel encoding, default `v0.2` density look, presets & 2s axis transitions
 │   ├── RenderLoop.ts        # rAF frame loop (draws only on change; state changes outside it must call `markDirty()`) & library-owned GPU/CPU byte telemetry
 │   ├── diagnostics.ts       # `@internal` symbol hook for Playwright tests (stripped from `.d.ts`)
 │   └── types.ts             # Public TypeScript interfaces
@@ -60,7 +74,7 @@ python/
 ```
 
 ### Mandatory Library Boundaries
-1. **Zero Demo Leakage in Library Code:** Files under `src/index.ts`, `src/lib/*`, `src/core/*`, `src/PMTilesClient.ts`, `src/pmtiles.worker.ts`, `src/workerCodec.ts`, and `src/edgeBinaryCodec.ts` **MUST NOT** import `lil-gui`, `apps/*` or `tests/*`, read `window.location`, mutate DOM elements outside the host `container` passed to `Deepgraph.create(...)`, or monkey-patch WebGPU prototypes (`window.__gpuStats`).
+1. **Zero Demo Leakage in Library Code:** Files under `src/index.ts`, `src/lib/*`, `src/core/*`, `src/PMTilesClient.ts`, `src/pmtiles/*`, `src/pmtiles.worker.ts`, `src/workerCodec.ts`, `src/worker/*`, and `src/edgeBinaryCodec.ts` **MUST NOT** import `lil-gui`, `apps/*` or `tests/*`, read `window.location`, mutate DOM elements outside the host `container` passed to `Deepgraph.create(...)`, or monkey-patch WebGPU prototypes (`window.__gpuStats`).
 2. **Zero Three.js / WebGL:** All rendering runs through plain WebGPU (`ComputeRasterizer` + `HighlightOverlay`). Do not introduce Three.js or WebGL dependencies.
 3. **No Main-Thread $O(N)$ Data Loops:** Tile decompression, Arrow IPC column extraction, and per-row pick decoding happen inside `pmtiles.worker.ts` or WGSL compute shaders.
 
