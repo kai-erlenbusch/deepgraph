@@ -33,10 +33,10 @@ Addressed all three pre-Part-4 fixes and example updates from `2026-12-30_07_AUD
 ## 2. Saved PNG Visual Proofs & Bundle / Test Verification Matrix
 
 - **Saved Live WebGPU PNG Proofs (written directly via `fs.writeFileSync`, zero base64 in logs):**
-  - `C:/Users/erlen/.gemini/antigravity/brain/08f564f2-95c1-4b5f-b446-5fb13d4d48ab/part3_fix3_300towns_xy_only_dark.png` (`300` small towns, `(x, y)`-only archive on dark `#111111` -> light neutral `#d1d6db`, `0` purple pixels)
-  - `C:/Users/erlen/.gemini/antigravity/brain/08f564f2-95c1-4b5f-b446-5fb13d4d48ab/part3_fix3_300towns_xy_only_white.png` (`300` small towns, `(x, y)`-only archive on white `#ffffff` -> dark neutral `#383d42`, `0` purple pixels)
-  - `C:/Users/erlen/.gemini/antigravity/brain/08f564f2-95c1-4b5f-b446-5fb13d4d48ab/part3_fix3_300towns_const_num_dark.png` (`300` small towns, constant numeric column `250.0` on dark `#111111` -> light neutral `#d1d6db`, `0` purple pixels)
-  - `C:/Users/erlen/.gemini/antigravity/brain/08f564f2-95c1-4b5f-b446-5fb13d4d48ab/part3_fix3_300towns_color_null_white.png` (`300` small towns, `color: null` on white `#ffffff` -> dark neutral `#383d42`, `0` purple pixels)
+  - `part3_fix3_300towns_xy_only_dark.png` (`300` small towns, `(x, y)`-only archive on dark `#111111` -> light neutral `#d1d6db`, `0` purple pixels)
+  - `part3_fix3_300towns_xy_only_white.png` (`300` small towns, `(x, y)`-only archive on white `#ffffff` -> dark neutral `#383d42`, `0` purple pixels)
+  - `part3_fix3_300towns_const_num_dark.png` (`300` small towns, constant numeric column `250.0` on dark `#111111` -> light neutral `#d1d6db`, `0` purple pixels)
+  - `part3_fix3_300towns_color_null_white.png` (`300` small towns, `color: null` on white `#ffffff` -> dark neutral `#383d42`, `0` purple pixels)
 - **Bundle Sizes (`npm run build:lib` & `npm run build:widget`):**
   - `dist/index.js`: **`361.2 KiB` raw (`369,867 B`) / `106.84 KiB` gzip (`109,406 B`)** (`<= 448 KiB` raw / `<= 110 KiB` gz budget; `0 B` main-thread Arrow parser).
   - `dist/standalone.js`: `920.7 KiB` raw (`290.15 kB` gz).

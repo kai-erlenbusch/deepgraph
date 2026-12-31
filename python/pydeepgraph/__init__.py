@@ -5,7 +5,7 @@ from ._http_range import LocalRangeDaemon, get_shared_range_daemon
 from ._ingest import SidecarStore, get_cache_dir, resolve_dataset_input
 from .widget import COMM_CHUNK_BYTES, DeepgraphWidget, build_lasso_sql, plot
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "COMM_CHUNK_BYTES",

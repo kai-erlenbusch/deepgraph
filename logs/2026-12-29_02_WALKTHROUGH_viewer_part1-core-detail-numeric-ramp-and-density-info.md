@@ -77,5 +77,5 @@ Completed all four final items of **Part 1** of `2026-12-29_03_PLAN_all_trustwor
   - `pytest python/tests -W error` + `marimo check`: **`18 / 18` passed** (`0` warnings), **`3 / 3` Marimo notebooks clean**.
   - `npm run test:e2e`: **`37 / 37` passed** on Intel `xe-lpg` iGPU (`liveDevices: 0, liveBuffers: 0, liveBytes: 0`).
   - `npm run test:e2e:heavy`: **`3 / 3` passed** (Gates 1–6 on `1.35B` `gaia_full.arrowtiles`).
-  - **6-Panel Live WebGPU Composite:** Rendered and visually verified at `C:/Users/erlen/.gemini/antigravity/brain/08f564f2-95c1-4b5f-b446-5fb13d4d48ab/part1_complete_webgpu.png`.
+  - **6-Panel Live WebGPU Composite:** Rendered and visually verified (`part1_complete_webgpu.png`).
   - **Discrete GPU & Sibling Isolation:** **`0 MiB`** compute usage on NVIDIA RTX 5090; `../duckdb-arrowtiles` 100% read-only.

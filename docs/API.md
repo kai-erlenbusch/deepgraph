@@ -1,6 +1,6 @@
-# Deepgraph Public JavaScript / TypeScript API (`v0.2.0`)
+# Deepgraph Public JavaScript / TypeScript API (`v0.3.0`)
 
-> **Status:** `v0.2.0` (`npm install deepgraph`; license: `CC-BY-NC-4.0` + commercial license via `erlenbusch@uchicago.edu`).
+> **Status:** `v0.3.0` (`npm install deepgraph`; license: `CC-BY-NC-4.0` + commercial license via `erlenbusch@uchicago.edu`).
 
 `Deepgraph` is an embeddable WebGPU compute spatial-pyramid, embedding, and ego-network library for streaming multi-million to billion-point **`.arrowtiles` (`v0.1` and `v0.2` `lanes`)** archives over HTTP Range requests, local `File` handles, or custom byte-range transports (`CustomRangeSource`). Node coordinates come from `.arrowtiles` pyramids, precomputed 2D embeddings (UMAP, NCVis, t-SNE, PCA), or chart axes; browser-resident $O(V + E)$ force-directed layout simulation is intentionally out of scope.
 
@@ -424,7 +424,7 @@ const skySurveyPreset: DeepgraphPreset = {
 | `npm run verify:types` | Runs external consumer `tsc --noEmit` under both `"moduleResolution": "bundler"` and `"moduleResolution": "nodenext"` (`allowImportingTsExtensions` disabled, `skipLibCheck: false`, `types: []`, testing `"."`, `"./standalone"`, and `"./mosaic"` without requiring `@uwdata/mosaic-*` installed) **plus** a real `vite build` consumer application. |
 | `npm run test:unit` | Runs fast Node.js (`node:test`) unit tests covering `@uwdata/flechette` worker IPC codecs (`Utf8View`, `Decimal128`, `Timestamp`, `Date32`, `Float16`, `Dictionary`, `BigInt > 2^53-1`, `1D RTO` `colOrigins`, Zstd bomb rejection), `ViewState`, Ramer–Douglas–Peucker lasso simplification, `32 KiB` `u32`/`u64` bitmask slicing, and `DeepgraphMosaicClient` Path A/Path B + division-free DuckDB SQL. |
 | `npm run build:demo` | Builds the standalone interactive `lil-gui` demo application into `dist-demo/` (`copyPublicDir: false`). |
-| `npm run test:e2e` | Runs the 10 fast Playwright WebGPU specs (`library-embed`, `phase8b-hdr-density`, `picking-layer`, `brush-mosaic`, `ego-edges`, `network-aesthetics`, `view-transitions`, `marimo-anywidget`, `idle-redraw`, `reference-images`) on Intel iGPU against `< 5 MiB` sample archives in sibling `../arrowtiles/samples/`. |
+| `npm run test:e2e` | Runs the 15 fast Playwright WebGPU specs (`library-embed`, `phase8b-hdr-density`, `picking-layer`, `brush-mosaic`, `ego-edges`, `marimo-anywidget`, `idle-redraw`, `reference-images`, `network-aesthetics`, `view-transitions`, `v02-lanes-loader`, `v02-area-mean-field`, `v02-optical-flux-and-gaia`, `v02-legend-and-density-info`, `v02-default-look`) on Intel iGPU against `< 5 MiB` sample archives in sibling `../arrowtiles/samples/`. |
 | `npm run test:e2e:heavy` | Runs the 5-gate VRAM & LRU lifecycle stress suite (`gpu-vram-lifecycle.spec.ts`) against local `public/gaia_full.arrowtiles` (or `DEEPGRAPH_GAIA_FILE`) and `../arrowtiles/samples/lmsys_d7_proportional_25k.arrowtiles`. |
 
 ### Bundled vs. Externalized Dependencies & Zero-Config Worker / WASM Loading

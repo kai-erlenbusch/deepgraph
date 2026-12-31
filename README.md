@@ -4,7 +4,7 @@
 
 **Deepgraph** is an embeddable, pure-WebGPU billion-point spatial pyramid, embedding, and ego-network visualization engine for streaming out-of-core **`.arrowtiles` (`v0.1` and `v0.2`)** archives over HTTP Range requests, local `File` handles, or custom `CustomRangeSource` transports.
 
-Built directly on plain WebGPU compute and instanced ribbon shaders (`0` Three.js / WebGL dependencies, `0 B` main-thread Arrow parser weight, `~106 kB` gzipped bundler entry), Deepgraph renders multi-million to billion-row datasets—verified end-to-end on **`1,348,176,623` ESA Gaia DR3 stars** (`31.81 GiB` archive; `~0.69–0.73s` cold TTFF over `50 ms / 50 Mbps` WAN, `174.8–178.9 FPS` up to `7.22M` active stars on RTX 5090 / `67.4–179.6 FPS` on Intel `xe-lpg` iGPU), **`2,835,490` LMSys UMAP/NCVis chat embeddings**, and **`16,726`-author / `47,594`-edge arXiv physics co-authorship networks**—with `0.0000%` stationary shimmer, crisp flat-opaque `'disc'` & `'soft'` density kernels, zero-extra-texture `'below'`-node gradient Bézier connectors, 1-hop `'isolate'` subgraph focus, collision-culled `LabelOverlay` pills, smooth 2-second WGSL axis transitions, and deterministic GPU memory teardown.
+Built directly on plain WebGPU compute and instanced ribbon shaders (`0` Three.js / WebGL dependencies, `0 B` main-thread Arrow parser weight, `~108 kB` gzipped bundler entry), Deepgraph renders multi-million to billion-row datasets—verified end-to-end on **`1,348,176,623` ESA Gaia DR3 stars** (`31.81 GiB` archive; `~0.61–0.73s` cold TTFF over `50 ms / 50 Mbps` WAN, `174.8–178.9 FPS` up to `7.22M` active stars on RTX 5090 / `67.4–179.6 FPS` on Intel `xe-lpg` iGPU), **`2,835,490` LMSys UMAP/NCVis chat embeddings**, and **`16,726`-author / `47,594`-edge arXiv physics co-authorship networks**—with `0.0000%` stationary shimmer, exact sub-tile `32×32` unloaded-row density & colour summaries (`plot.getDensityInfo()`), crisp flat-opaque `'disc'` & `'soft'` density kernels, zero-extra-texture `'below'`-node gradient Bézier connectors, 1-hop `'isolate'` subgraph focus, collision-culled `LabelOverlay` pills, smooth 2-second WGSL axis transitions, and deterministic GPU memory teardown.
 
 > **Scope Note (Out-of-Core Coordinates vs. Force Simulation):** Deepgraph renders node positions from `.arrowtiles` spatial pyramids, precomputed 2D embeddings (UMAP, NCVis, t-SNE, PCA), or declarative chart columns, paired with static overview edges (`<= 100,000` instanced Bézier arcs) and out-of-core 1-hop ego neighborhoods. Browser-resident $O(V + E)$ spring/force-directed layout simulation is intentionally out of scope.
 
@@ -75,6 +75,37 @@ marimo run python/examples/marimo_lmsys_mosaic.py
 
 ---
 
+## Version Compatibility & Format Comparison
+
+### Version Compatibility
+
+| Package | Version | Reads `.arrowtiles` | Writes `.arrowtiles` | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **`deepgraph`** (npm) | `0.3.x` | **`0.1` and `0.2`** | — | Density-accurate default look on `0.2` archives with `area` counts, `plot.getDensityInfo()`, `fallbackImage`, and forward-compatible unknown-lane skipping |
+| **`deepgraph`** (npm) | `0.1.x` – `0.2.x` | `0.1` only | — | Rejects `0.2` (`required_features: ["lanes"]`) |
+| **`pydeepgraph`** (PyPI) | `0.3.x` | **`0.1` and `0.2`** | **`0.2` (default)** or `0.1` | Requires `arrowtiles >= 0.2.0`; auto-builds `0.2` archives with `32×32` `area` counts & sums (isolated cache key from `0.1`) |
+| **`pydeepgraph`** (PyPI) | `0.1.x` – `0.2.x` | `0.1` only | `0.1` | Requires `arrowtiles >= 0.1.1` |
+| **`arrowtiles`** (PyPI) | `0.2.x` | **`0.1` and `0.2`** | **`0.2` (default)** or `0.1` | Per-column lanes, lossless byte-shuffle / delta-shuffle packing, `groups` counts, and default `32×32` `area` counts & sums |
+| **`arrowtiles`** (PyPI) | `0.1.x` | `0.1` only | `0.1` | All columns packed together per tile |
+
+### `.arrowtiles 0.2` Compared With Well-Ordered Parquet
+
+We benchmarked `.arrowtiles 0.2` head-to-head against tuned single-file Parquet layouts ([Cloud-Optimized GeoParquet](https://github.com/Kanahiro/cloud-optimized-geoparquet) coarse-to-fine Hilbert order and whole-tile spatial order, Zstd level 3, `16 kB` Range coalescing, identical worker count and `@uwdata/flechette` / typed-array decoders) over a throttled **`50 ms` RTT, `50 Mbit/s` HTTP/2** link:
+
+| Workload (`50 ms`, `50 Mbit/s` HTTP/2) | `.arrowtiles 0.2` | Tuned Parquet | Time Ratio (`Parquet / 0.2`) | File Size (`0.2` vs Parquet) |
+| :--- | ---: | ---: | :---: | :---: |
+| **LMSys (`2.84M` rows, `38` columns)** — first picture | `501–505 ms` | **`415 ms`** | `0.93–0.95×` overall | `165.9 MB` vs **`159.0–159.1 MB`** |
+| LMSys — switch colour column / median zoom | **`78 ms`** / `272 ms` | `82 ms` / **`269 ms`** | (close; Parquet slightly faster overall) | (includes `0.2` `area` & `groups` summaries) |
+| **Gaia (`135M` stars, 9 dense regions)** — first picture | **`207 ms`** | `263 ms` | **`1.15×`** (indexes pre-read) / **`1.42×`** (all index reads counted) | **`2,926 MB`** vs `2,962–2,976 MB` |
+| Gaia (`135M` stars) — median deep zoom across 9 landmarks | **`3.00 s`** | `3.69 s` | ~`20%` fewer bytes downloaded per zoom | (includes `32×32` `0.2` light & colour grids) |
+| **Full Gaia (`1.35B` stars, `36,931` tiles)** — cold first picture | **`0.61 s`** (`33 kB` root index) | `0.77 s` (`4M`-row groups, `213 kB`) – `1.53 s` (`262k` COGP default, `3.39 MB`) | **`1.27–1.42×`** | — |
+
+**Summary of trade-offs:**
+- **Raw streaming speed and file size are close on multi-million-row tables:** On `2.84M`-row wide embedding tables (LMSys), well-ordered Parquet is ~`5–7%` faster overall and opens directly in DuckDB, PyArrow, Polars, and pandas without a dedicated reader.
+- **Why Deepgraph uses `.arrowtiles 0.2`:** On `100M–1.35B`-row priority-ordered datasets (such as Gaia), `0.2`'s within-tile `16-bit` coordinates, delta-shuffled priority column, and `33 kB` PMTiles directory hierarchy cut cold startup and deep-zoom transfers by ~`20–30%`. More importantly, `.arrowtiles 0.2` natively stores **per-tile `32×32` unloaded row counts and column sums (`"area"`) plus exact per-tile category counts (`"groups"`)** in the same single file—preventing dark/biassed overview patches when <`1%` of rows are loaded, without losing those summaries whenever a standard Parquet tool rewrites the file.
+
+---
+
 ## Local Development & Demo App
 
 ### Prerequisites
@@ -134,17 +165,17 @@ flowchart LR
     E --> F
 ```
 
-1. **`DatasetSession` & `PMTilesClient`:** Validates `.arrowtiles` `v0.1` headers (`0.x` minor-version & `required_features` gates), prefetches PMTiles leaf directories, and decodes Zstd-compressed Arrow IPC tiles off-main-thread across a Web Worker pool (`@bokuweb/zstd-wasm` + `@uwdata/flechette`, with `256 MiB` Zstd bomb protection and `1D RTO` `BigInt` precision).
-2. **`TileGpuStore`:** Manages bounded GPU storage-buffer slots with LRU eviction (`GPUBuffer.destroy()` on eviction and `plot.destroy()`) and Float64 relative-to-center (RTC) coordinate uniforms.
-3. **`ComputeRasterizer`:** Commutative, zero-shimmer `2 × u32` atomic WGSL compute splatting across Optical (`Mode 0`, `R16/G16/B16`), Categorical/Numeric Points (`Mode 1`, `1,024` levels), and Per-Pixel Mean-Field Aggregation (`Mode 2`), with `'turbo'` and `CustomColorStops` (`2..16` `0xRRGGBB` stops) and 2-second WGSL axis transitions.
-4. **`PickingLayer`, `EdgeOverlay` & `HighlightOverlay`:** Sub-millisecond `9×9 CSS px` GPU compute hit-testing with priority-aware tie-breaking, 3-slot (`static`, `pinnedEgo`, `hoverEgo`) 34-vertex `triangle-strip` quadratic Bézier ribbons with `@binding(1)` 180 FPS brush/lasso cross-filtering (`0` storage buffers), 64-slot neighbor rings with click-to-hop navigation, compressed-tile LRU row decoding (`decode_row`), and opt-in async `resolveRowAttributes` sidecar enrichment.
+1. **`DatasetSession` & `PMTilesClient`:** Validates `.arrowtiles` `v0.1` and `v0.2` headers (`required_features: ["lanes"]`, forward-compatible unknown-lane skipping), prioritizes `Z = 0..2` Tier-0 Range coalescing ahead of `Z >= 3` deep tiles, appends newly requested column lanes onto resident GPU slots without blinking, and unpacks `(2, 4, 8)`-byte `shuffle` / `delta-shuffle` Zstd Arrow IPC pieces off-main-thread across a Web Worker pool (`@bokuweb/zstd-wasm` + `@uwdata/flechette`, with `256 MiB` Zstd bomb protection and `1D RTO` `BigInt` precision).
+2. **`TileGpuStore`:** Manages bounded GPU storage-buffer slots (`512 MiB` default byte cap + `keepColumns` view-switch retention) with LRU eviction (`GPUBuffer.destroy()` on eviction and `plot.destroy()`), Float64 relative-to-center (RTC) coordinate uniforms, and atomic `"area"` subtraction handover.
+3. **`ComputeRasterizer`:** Commutative, zero-shimmer `2 × u32` and `4 × u32` (`[R, G, B, W]` linear-flux) atomic WGSL compute splatting across Optical / Default Density (`Mode 0`, live 4-pass GPU `arcsinh` auto-exposure + `32×32` `"area"` unloaded counts/sums + top-tile `1%–99%` numeric colour domains), Categorical/Numeric Points (`Mode 1`, `1,024` levels & 1px SDF `'disc'` glyphs), and Per-Pixel Mean-Field Aggregation (`Mode 2` + `"area"` residual averages), with `plot.getDensityInfo()` runtime accuracy reporting and 2-second WGSL axis transitions.
+4. **`PickingLayer`, `EdgeOverlay`, `HighlightOverlay` & `LabelOverlay`:** Sub-millisecond `9×9 CSS px` GPU compute hit-testing, 3-slot (`static`, `pinnedEgo`, `hoverEgo`) 34-vertex `triangle-strip` quadratic Bézier ribbons (`'below'`/`'above'` zero-texture node layering, 48B endpoint gradients, `'isolate'` 1-hop subgraph focus), collision-culled `LabelOverlay` pills, compressed-tile LRU row decoding (`decode_row`), and opt-in async `resolveRowAttributes` sidecar enrichment.
 
 ---
 
 ## Sibling & Ecosystem Projects
 
-- **[arrowtiles](https://github.com/kai-erlenbusch/arrowtiles)** (`pip install arrowtiles`): DuckDB + Rust (`PyO3`) `.arrowtiles` `v0.1` spatial pyramid builder, reader, validator, and format specification (`docs/SPEC.md`).
-- **Python / Marimo & Jupyter Widget ([`python/`](python/)):** `pydeepgraph` (`pip install pydeepgraph`) — zero-copy `mmap` HTTP `206` / `<= 512 KiB` `CommRangeSource` `anywidget` with `row_id`-sorted Parquet sidecar enrichment, SQL `row_id` bitmasks, `DGE1` binary `static_edges`, and `< 5 ms` co-sorted Parquet CSR 1-hop ego-network arcs.
+- **[arrowtiles](https://github.com/kai-erlenbusch/arrowtiles)** (`pip install arrowtiles`): DuckDB + Rust (`PyO3`) `.arrowtiles` (`v0.1` & `v0.2`) spatial pyramid builder, reader, validator, and format specification (`docs/SPEC.md`).
+- **Python / Marimo & Jupyter Widget ([`python/`](python/)):** `pydeepgraph` (`pip install pydeepgraph`) — zero-copy `mmap` HTTP `206` / `<= 512 KiB` `CommRangeSource` `anywidget` that auto-builds `.arrowtiles 0.2` archives with `32×32` `area` counts & sums from DataFrames/Parquet, paired with `row_id`-sorted Parquet sidecar enrichment, SQL `row_id` bitmasks, `DGE1` binary `static_edges`, and `< 5 ms` co-sorted Parquet CSR 1-hop ego-network arcs.
 
 ---
 

@@ -9,7 +9,7 @@ conversation_id: 08f564f2-95c1-4b5f-b446-5fb13d4d48ab
 
 # Walkthrough — Pre-Release Polish: First-Frame `getDensityInfo()`, `8 × 8` Window Light Check & Temporal/Small-Number Legends
 
-Resolves all three pre-release items from [`2026-12-30_10_AUDIT_deepgraph_part4-complete-review.md`](../../../duckdb-arrowtiles/logs/2026-12-30_10_AUDIT_deepgraph_part4-complete-review.md) on branch `feat/arrowtiles-v02` in three focused commits (`fe8f396`..`a11381d`), keeping `dist/index.js` at **`364.1 KiB` raw / `108.04 KiB` gz (`107.66 KiB` level-9 gz)** (`< 110.0 KiB` packed ceiling) and **`0` pixel diffs** across all Gaia and LMSys reference images.
+Resolves all three pre-release items from `arrowtiles/logs/2026-12-30_10_AUDIT_deepgraph_part4-complete-review.md` on branch `feat/arrowtiles-v02` in three focused commits (`fe8f396`..`a11381d`), keeping `dist/index.js` at **`364.1 KiB` raw / `108.04 KiB` gz (`107.66 KiB` level-9 gz)** (`< 110.0 KiB` packed ceiling) and **`0` pixel diffs** across all Gaia and LMSys reference images.
 
 ---
 

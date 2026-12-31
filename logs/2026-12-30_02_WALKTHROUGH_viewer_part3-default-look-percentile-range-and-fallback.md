@@ -56,7 +56,7 @@ Evaluated live WebGPU `32 × 32` cell-block RGB step difference (`meanStepDiff` 
 
 ## 4. Bundle Size & Verification Matrix
 
-- **Visual Proof (6-Panel Live WebGPU Comparison Sheet):** `C:/Users/erlen/.gemini/antigravity/brain/08f564f2-95c1-4b5f-b446-5fb13d4d48ab/part3_defaults_before_after_webgpu.png` (`1A`/`1B` `lmsys_light` `num_of_tokens`, `2A`/`2B` `shop_sales` `revenue`, `3A` `99.5%`-zeros `rare_rebate` fallback, `3B` `fallbackImage` static preview without WebGPU).
+- **Visual Proof (6-Panel Live WebGPU Comparison Sheet):** `part3_defaults_before_after_webgpu.png` (`1A`/`1B` `lmsys_light` `num_of_tokens`, `2A`/`2B` `shop_sales` `revenue`, `3A` `99.5%`-zeros `rare_rebate` fallback, `3B` `fallbackImage` static preview without WebGPU).
 - **Zero Domain/Astronomy Words in `src/`:** `0` matches across `src/**/*.ts`.
 - **Sibling `../duckdb-arrowtiles` Read-Only Check:** `0` modified tracked files (`spec/0.2` untouched).
 - **Bundle Sizes (`npm run build:lib` & `npm run build:widget`):**

@@ -68,6 +68,9 @@ import {
     type DeepgraphPlot,
     type DeepgraphEncoding,
     type DeepgraphFilter,
+    type DensityAccuracy,
+    type DensityInfo,
+    type DensityReason,
     type EdgeColorMode,
     type EdgeFilterMode,
     type EdgeLayerPlacement,
@@ -211,6 +214,14 @@ export async function mountConsumer(el: HTMLElement): Promise<DeepgraphPlot> {
     void catCounts;
     const meta: DatasetMetadataSummary | null = plot.getMetadata();
     void meta;
+    const dens: DensityInfo = plot.getDensityInfo();
+    const densAcc: DensityAccuracy = dens.kind;
+    const densWhy: DensityReason = dens.reason;
+    void densAcc;
+    void densWhy;
+    plot.on('density', (d: DensityInfo) => {
+        console.log(d.kind, d.reason, d.loadedRows, d.totalRows);
+    });
     const canGpu: boolean = plot.canApplyFilterOnGpu(filt);
     void canGpu;
     await plot.setFilteredRowIds([1n, 2n]);

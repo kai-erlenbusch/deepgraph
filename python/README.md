@@ -9,10 +9,10 @@
 ```python
 import pydeepgraph as dg
 
-# 1. Stream an existing .arrowtiles archive directly from NVMe or HTTPS (0 B copied into RAM)
-w = dg.plot("lmsys_full_v01.arrowtiles", color="model")
+# 1. Stream an existing .arrowtiles (0.1 or 0.2) archive directly from NVMe or HTTPS (0 B copied into RAM)
+w = dg.plot("lmsys.arrowtiles", color="model")
 
-# 2. Or pass any Polars / Pandas / PyArrow / DuckDB relation (auto-built & cached via arrowtiles)
+# 2. Or pass any Polars / Pandas / PyArrow / DuckDB relation (auto-built as .arrowtiles 0.2 with 32x32 area counts & sums)
 w = dg.plot(df, x="umap_x", y="umap_y", color="cluster", edges="2d_euclidean_knn")
 
 # 3. Pre-index multi-million-edge graphs into co-sorted Parquet CSR (`ROW_GROUP_SIZE=8,192`)
@@ -56,6 +56,13 @@ view
 ```
 
 Downstream cells react strictly on committed selections (`click`, `brush-end`, `lasso-end`, `clear`) via server-validated `view.value["selection_sql"]`, `view.widget.query_selected()`, `view.widget.query_clicked_neighbors()`, `view.value["selected_row_ids"]`, and `view.value["clicked_row"]`.
+
+## Version Compatibility
+
+| `pydeepgraph` | `arrowtiles` | `deepgraph` (bundled widget) | Reads `.arrowtiles` | Auto-builds `.arrowtiles` |
+| :---: | :---: | :---: | :---: | :---: |
+| **`0.3.x`** | `>= 0.2.0` | `0.3.x` | **`0.1` and `0.2`** | **`0.2` with `32×32` `area` counts & sums** (separate cache key from `0.1`) |
+| `0.1.x` – `0.2.x` | `>= 0.1.1` | `0.1.x` – `0.2.x` | `0.1` only | `0.1` |
 
 ## License
 

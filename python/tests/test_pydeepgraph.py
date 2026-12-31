@@ -210,9 +210,9 @@ def test_content_hashed_ingest_row_order_sensitivity_and_lru(tmp_path: Path) -> 
 
 
 def test_d7a_cold_text_autodrop_and_sidecar_retention(tmp_path: Path) -> None:
-    """Verifies `B3`: high-cardinality free-text columns (> 4,096 distinct) are auto-dropped from
-    `.arrowtiles` via `D7a` and `x`/`y` are not duplicated as Float64, while `SidecarStore` still
-    resolves full cold text."""
+    """Verifies `B3` & Part 5 `v0.2` default ingest: high-cardinality free-text columns (> 4,096 distinct)
+    are auto-dropped via `D7a`, default builds write `.arrowtiles` `0.2` with `area` counts & sums,
+    and `0.2` cache filenames never collide with `0.1` cache filenames in the same `cache_dir`."""
     rng = np.random.default_rng(7)
     n = 6_000
     df = pl.DataFrame(
@@ -220,15 +220,46 @@ def test_d7a_cold_text_autodrop_and_sidecar_retention(tmp_path: Path) -> None:
             "umap_x": rng.uniform(-5.0, 5.0, size=n),
             "umap_y": rng.uniform(-5.0, 5.0, size=n),
             "cluster": [f"c_{i % 5}" for i in range(n)],
+            "score": rng.uniform(0.0, 100.0, size=n),
             "prompt_text": [f"Unique long user prompt #{i}: " + ("token " * 12) for i in range(n)],
         }
     )
-    res = resolve_dataset_input(df, x="umap_x", y="umap_y", cache_dir=tmp_path / "d7a_cache")
+    shared_cache = tmp_path / "d7a_cache"
+    res = resolve_dataset_input(df, x="umap_x", y="umap_y", cache_dir=shared_cache)
+    res_v01 = resolve_dataset_input(
+        df, x="umap_x", y="umap_y", format_version="0.1", cache_dir=shared_cache
+    )
+    res_no_area = resolve_dataset_input(
+        df, x="umap_x", y="umap_y", area="none", cache_dir=shared_cache
+    )
     try:
         assert res.archive_path is not None
+        assert res_v01.archive_path is not None
+        assert res_no_area.archive_path is not None
+        # Cache digests must never collide across format 0.2 (default), format 0.1, and area="none":
+        assert len({res.archive_path, res_v01.archive_path, res_no_area.archive_path}) == 3
+
         with arrowtiles.ArrowTilesReader(res.archive_path) as reader:
             tile_cols = set(reader.schema().names)
             meta = reader.metadata()
+        assert meta.get("version") == "0.2"
+        assert "lanes" in (meta.get("required_features") or [])
+        assert isinstance(meta.get("area"), dict)
+        area_grids = meta["area"].get("grids") or []
+        assert len(area_grids) >= 1
+        assert any(s.get("column") == "score" for g in area_grids for s in (g.get("sums") or []))
+        assert "cluster" in (meta.get("groups") or {})
+
+        with arrowtiles.ArrowTilesReader(res_v01.archive_path) as reader_v01:
+            assert reader_v01.metadata().get("version") == "0.1"
+
+        # Verify `dg.plot(df, ..., format_version=..., area=...)` forwards kwargs rather than
+        # letting `HasTraits.__init__` swallow them silently:
+        with plot(df, x="umap_x", y="umap_y", format_version="0.1", transport="comm", cache_dir=shared_cache) as w01:
+            assert w01._archive_path == res_v01.archive_path
+        with plot(df, x="umap_x", y="umap_y", area="none", transport="comm", cache_dir=shared_cache) as w_na:
+            assert w_na._archive_path == res_no_area.archive_path
+
         # Free-text column must NOT bloat GPU tiles, and duplicate Float64 x/y must not be stored
         assert "prompt_text" not in tile_cols
         assert "umap_x" not in tile_cols
@@ -239,8 +270,21 @@ def test_d7a_cold_text_autodrop_and_sidecar_retention(tmp_path: Path) -> None:
         row42 = res.sidecar.lookup_row(42)
         assert row42["prompt_text"].startswith("Unique long user prompt #42:")
     finally:
-        if res.sidecar is not None:
-            res.sidecar.close()
+        for r in (res, res_v01, res_no_area):
+            if r.sidecar is not None:
+                r.sidecar.close()
+
+    # Outdated `arrowtiles < 0.2.0` lacking `format_version` fails fast instead of silently writing 0.1 under a 0.2 hash:
+    orig_build = arrowtiles.build_generic
+    try:
+        def _legacy_build_generic(input_parquet: str, output_path: str, x_col: str, y_col: str, **kw: Any) -> dict[str, Any]:
+            return {}
+
+        arrowtiles.build_generic = _legacy_build_generic  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match=r"arrowtiles>=0\.2\.0"):
+            resolve_dataset_input(df.head(20), x="umap_x", y="umap_y", cache_dir=tmp_path / "legacy_err")
+    finally:
+        arrowtiles.build_generic = orig_build  # type: ignore[assignment]
 
 
 def test_local_http_range_daemon_206_pna_and_multi_widget_refcount(tmp_path: Path) -> None:
@@ -783,7 +827,7 @@ def test_goldfish_hugeint_hash_untrusted_bounds_and_signed_rowids(tmp_path: Path
 
 
 def test_built_wheel_and_sdist_contain_widget_js_license_and_notice() -> None:
-    assert dg.__version__ == "0.2.0"
+    assert dg.__version__ == "0.3.0"
     wheels = sorted((REPO_ROOT / "python" / "dist").glob("pydeepgraph-*.whl"))
     sdists = sorted((REPO_ROOT / "python" / "dist").glob("pydeepgraph-*.tar.gz"))
     if not wheels or not sdists:

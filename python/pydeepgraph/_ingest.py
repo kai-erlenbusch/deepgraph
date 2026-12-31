@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import decimal
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -391,6 +392,8 @@ def resolve_dataset_input(
     categorical_columns: list[str] | None = None,
     sort_col: str | None = None,
     max_capacity: int = 25_000,
+    format_version: str = "0.2",
+    area: str | dict[str, Any] | None = "auto",
     sidecar: Any | None = None,
     cache_dir: str | os.PathLike[str] | None = None,
     max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES,
@@ -428,6 +431,11 @@ def resolve_dataset_input(
             )
 
     # 3. Parquet path or in-memory DataFrame / Arrow Table / DuckDB relation -> content-hashed `.arrowtiles`
+    if format_version not in ("0.1", "0.2"):
+        raise ValueError(
+            f"Unsupported .arrowtiles format_version {format_version!r} (expected '0.1' or '0.2')."
+        )
+    resolved_area = area if format_version == "0.2" else None
     if not x or not y:
         raise ValueError(
             "x='<col>' and y='<col>' are required when plotting a DataFrame, Arrow Table, or Parquet file."
@@ -483,23 +491,23 @@ def resolve_dataset_input(
             ).fetchone()
         assert stats_row is not None
 
-        fingerprint_payload = json.dumps(
-            {
-                "spec": arrowtiles.SPEC_VERSION,
-                "cols": list(zip(src_cols, src_types, strict=False)),
-                "nrows": int(stats_row[0]),
-                "hxor": str(stats_row[1]),
-                "hsum": str(stats_row[2]),
-                "x": x,
-                "y": y,
-                "row_id": row_id,
-                "columns": columns,
-                "categorical_columns": categorical_columns,
-                "sort_col": sort_col,
-                "max_capacity": max_capacity,
-            },
-            sort_keys=True,
-        ).encode("utf-8")
+        fp_dict: dict[str, Any] = {
+            "spec": format_version,
+            "cols": list(zip(src_cols, src_types, strict=False)),
+            "nrows": int(stats_row[0]),
+            "hxor": str(stats_row[1]),
+            "hsum": str(stats_row[2]),
+            "x": x,
+            "y": y,
+            "row_id": row_id,
+            "columns": columns,
+            "categorical_columns": categorical_columns,
+            "sort_col": sort_col,
+            "max_capacity": max_capacity,
+        }
+        if format_version != "0.1":
+            fp_dict["area"] = resolved_area
+        fingerprint_payload = json.dumps(fp_dict, sort_keys=True).encode("utf-8")
         digest = hashlib.sha256(fingerprint_payload).hexdigest()[:24]
         out_archive = cdir / f"dg_{digest}.arrowtiles"
         staged_parquet = cdir / f"dg_{digest}.parquet"
@@ -525,19 +533,30 @@ def resolve_dataset_input(
                 # Pass `columns=columns, keep_source_xy=False` directly so `arrowtiles.build_generic`
                 # enforces `D7a` high-cardinality free-text auto-dropping while `staged_parquet`
                 # retains every cold column for `SidecarStore` (`B3`)!
-                arrowtiles.build_generic(
-                    input_parquet=str(staged_parquet),
-                    output_path=str(tmp_at),
-                    x_col=x,
-                    y_col=y,
-                    id_col=row_id,
-                    sort_col=sort_col,
-                    columns=columns,
-                    categorical_cols=categorical_columns,
-                    keep_source_xy=False,
-                    max_capacity=max_capacity,
-                    show_progress=False,
-                )
+                build_params = inspect.signature(arrowtiles.build_generic).parameters
+                build_kwargs: dict[str, Any] = {
+                    "input_parquet": str(staged_parquet),
+                    "output_path": str(tmp_at),
+                    "x_col": x,
+                    "y_col": y,
+                    "id_col": row_id,
+                    "sort_col": sort_col,
+                    "columns": columns,
+                    "categorical_cols": categorical_columns,
+                    "keep_source_xy": False,
+                    "max_capacity": max_capacity,
+                    "show_progress": False,
+                }
+                if "format_version" in build_params:
+                    build_kwargs["format_version"] = format_version
+                    if "area" in build_params:
+                        build_kwargs["area"] = resolved_area
+                elif format_version != "0.1":
+                    raise RuntimeError(
+                        f"pydeepgraph requires arrowtiles>=0.2.0 to build format {format_version!r} "
+                        f"archives (found arrowtiles {getattr(arrowtiles, '__version__', 'unknown')})."
+                    )
+                arrowtiles.build_generic(**build_kwargs)
                 tmp_at.replace(out_archive)
             finally:
                 tmp_pq.unlink(missing_ok=True)
