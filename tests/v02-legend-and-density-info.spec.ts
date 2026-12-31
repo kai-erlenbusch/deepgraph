@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   buildEqualRowsV02Archive,
   buildNoAreaV02Archive,
+  buildRegionalCitiesV02Archive,
   buildShopSalesV02Archive,
   buildSmallV01Archive,
 } from './helpers/v02TestArchiveBuilder.ts';
@@ -2726,6 +2727,280 @@ test.describe('Part 1 — Equal Legend Coverage, Light Totals & getDensityInfo()
       expect(finalGpu.liveBuffers).toBe(0);
       expect(finalGpu.liveTextures).toBe(0);
       expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('First-frame getDensityInfo() truth after detailOffset -2 combined with viewport, exposure, colour, or filter changes', async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(120_000);
+    const pref = testInfo.project.name.includes('discrete')
+      ? 'high-performance'
+      : 'low-power';
+
+    const shop = buildShopSalesV02Archive(180_000, { wholesaleOutlierRate: 0.004 });
+    const cities = buildRegionalCitiesV02Archive(200_000, 6_000);
+    const equalAllLoaded = buildEqualRowsV02Archive(50_000); // 100k rows across Z=0..2 -> 100% loaded at detailOffset=2 (regions=[])
+    const equalPartial = buildEqualRowsV02Archive(300_000); // 600k rows across Z=0..2 -> partial at detailOffset=0
+
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+    page.on('console', (m) => {
+      if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+        consoleErrors.push(m.text());
+      }
+    });
+
+    try {
+      const uShop = rangeSrv.registerBuffer('f1_shop.arrowtiles', shop.archive);
+      const uCities = rangeSrv.registerBuffer('f1_cities.arrowtiles', cities.archive);
+      const uEqAll = rangeSrv.registerBuffer('f1_eq_all.arrowtiles', equalAllLoaded);
+      const uEqPart = rangeSrv.registerBuffer('f1_eq_part.arrowtiles', equalPartial);
+
+      await page.setViewportSize({ width: 960, height: 640 });
+      await page.route('**/__v02_first_frame_density.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: '<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#0d1117;"><div id="stage" style="width:960px;height:640px;"></div></body></html>',
+        });
+      });
+      await page.goto('/__v02_first_frame_density.html', { waitUntil: 'domcontentloaded' });
+      const igpuGuard = await page.evaluate(async (p) => {
+        const { installGpuStatsInstrumentation } = await import('/tests/helpers/gpuStats.ts');
+        installGpuStatsInstrumentation();
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: p });
+        if (!adapter) throw new Error('WebGPU adapter unavailable');
+        const info: any = (adapter as any).info || {};
+        return {
+          vendor: String(info.vendor || '').toLowerCase(),
+          isFallbackAdapter: Boolean((adapter as any).isFallbackAdapter),
+        };
+      }, pref);
+      if (!allowDgpu) expect(igpuGuard.vendor).not.toBe('nvidia');
+      expect(igpuGuard.isFallbackAdapter).toBe(false);
+
+      const results = await page.evaluate(
+        async ({ uShop, uCities, uEqAll, uEqPart, p }) => {
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+
+          const runScenario = async (
+            name: string,
+            url: string,
+            initOpts: Record<string, any>,
+            prepare: ((plot: any, waitSettled: () => Promise<void>) => Promise<void>) | null,
+            mutate: (plot: any) => void
+          ) => {
+            const stage = document.getElementById('stage')!;
+            stage.innerHTML = '';
+            const plot = await Deepgraph.create(stage, {
+              url,
+              powerPreference: p,
+              ...initOpts,
+            });
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            const tm = diag.getTileManager();
+            const store = diag.tileStore;
+            const cr = (plot as any).computeRasterizer;
+            const rl = (plot as any).renderLoop;
+            const rw = (plot as any).rendererWrapper;
+            const dev: GPUDevice = rw.device;
+
+            const waitSettled = async () => {
+              const dl = performance.now() + 20_000;
+              while (
+                performance.now() < dl &&
+                (store.getActivePointsCount() === 0 ||
+                  rl.overlayDirty ||
+                  rl.framesInFlight > 0 ||
+                  rl.hasPendingUpdates ||
+                  tm.cacheChanged ||
+                  tm.loadingTiles.size > 0 ||
+                  tm.hasPendingColumnAppends ||
+                  tm.hasPendingAreaWork ||
+                  store.hasPendingLanesState)
+              ) {
+                await new Promise((r) => setTimeout(r, 15));
+              }
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              await dev.queue.onSubmittedWorkDone();
+            };
+
+            // Copies cr.accumBuffer synchronously in the exact rAF turn right after RenderLoop draws Frame 1
+            const snapFrameSync = () => {
+              const W = rw.canvas.width;
+              const H = rw.canvas.height;
+              const byteLen = W * H * 16;
+              const stg = dev.createBuffer({
+                size: byteLen,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+              });
+              const enc = dev.createCommandEncoder();
+              enc.copyBufferToBuffer(cr.accumBuffer, 0, stg, 0, byteLen);
+              dev.queue.submit([enc.finish()]);
+              const relZoom = rw.camera.zoom / Math.max(1e-30, rw.baseZoom);
+              const zp = store.evaluateLinearFluxZoomParams(relZoom)!;
+              const info = plot.getDensityInfo();
+              return {
+                info,
+                readTotal: async () => {
+                  await stg.mapAsync(GPUMapMode.READ);
+                  const u32 = new Uint32Array(stg.getMappedRange(0, byteLen));
+                  const chOff = zp.linearPalette ? 3 : 0;
+                  let sumW = 0;
+                  for (let i = 0; i < W * H; i++) sumW += u32[i * 4 + chOff];
+                  stg.unmap();
+                  stg.destroy();
+                  return (sumW / zp.fluxToU32Scale) * zp.cap;
+                },
+              };
+            };
+
+            await waitSettled();
+            if (prepare) await prepare(plot, waitSettled);
+
+            mutate(plot);
+
+            // Capture the FIRST new frame after mutation (waiting only if pendingLanes holds the old view)
+            const snaps = [];
+            for (let f = 0; f < 16; f++) {
+              await new Promise((r) => requestAnimationFrame(r));
+              if (store.hasPendingLanesState) continue;
+              snaps.push(snapFrameSync());
+              if (!tm.hasPendingAreaWork && !rl.overlayDirty && !tm.cacheChanged) break;
+            }
+            await waitSettled();
+            const settledSnap = snapFrameSync();
+            const settledTotal = await settledSnap.readTotal();
+            const frames = [];
+            for (let i = 0; i < snaps.length; i++) {
+              const total = await snaps[i].readTotal();
+              frames.push({
+                frame: i + 1,
+                total,
+                ratioToSettled: total / Math.max(1e-9, settledTotal),
+                kind: snaps[i].info.kind,
+                reason: snaps[i].info.reason,
+                loadedRows: snaps[i].info.loadedRows,
+              });
+            }
+            plot.destroy();
+            return {
+              name,
+              settledTotal,
+              settledInfo: settledSnap.info,
+              frames,
+            };
+          };
+
+          const scenarios = [];
+          scenarios.push(
+            await runScenario(
+              'shop_zoom3_then_detail_minus2_and_fitView',
+              uShop,
+              { detailOffset: 2 },
+              async (plot, waitSettled) => {
+                plot.setViewport({ x: 50, y: 70, zoom: plot.getViewport().zoom * 3.0 });
+                await waitSettled();
+              },
+              (plot) => {
+                plot.setViewOptions({ detailOffset: -2 });
+                plot.fitView();
+              }
+            )
+          );
+          scenarios.push(
+            await runScenario(
+              'cities_zoom3_then_detail_minus2_and_fitView',
+              uCities,
+              { detailOffset: 2 },
+              async (plot, waitSettled) => {
+                plot.setViewport({ x: 50, y: 70, zoom: plot.getViewport().zoom * 3.0 });
+                await waitSettled();
+              },
+              (plot) => {
+                plot.setViewOptions({ detailOffset: -2 });
+                plot.fitView();
+              }
+            )
+          );
+          scenarios.push(
+            await runScenario(
+              'all_loaded_then_detail_minus2_and_exposure',
+              uEqAll,
+              { detailOffset: 2 },
+              null,
+              (plot) => {
+                plot.setViewOptions({ detailOffset: -2, exposure: 1.1 });
+              }
+            )
+          );
+          scenarios.push(
+            await runScenario(
+              'partial_loaded_then_detail_minus2_and_unloaded_cat_color',
+              uEqPart,
+              { detailOffset: 0 },
+              null,
+              (plot) => {
+                plot.setViewOptions({ detailOffset: -2, colorField: 'pair_gy' });
+              }
+            )
+          );
+          scenarios.push(
+            await runScenario(
+              'shop_smooth_area_then_detail_minus2_and_colorMax',
+              uShop,
+              {
+                detailOffset: 2,
+                encoding: {
+                  pipeline: 'optical',
+                  color: { field: 'val_viridis', scale: 'viridis', domain: [0, 100] },
+                  size: null,
+                  opticalTone: { fluxModel: { sampleGain: false } },
+                },
+              },
+              null,
+              (plot) => {
+                plot.setViewOptions({ detailOffset: -2, colorMax: 50 });
+              }
+            )
+          );
+
+          const { getGpuStats } = await import('/tests/helpers/gpuStats.ts');
+          return { scenarios, gpuStats: getGpuStats() };
+        },
+        { uShop, uCities, uEqAll, uEqPart, p: pref }
+      );
+
+      console.log('[First-Frame Density Truth]', JSON.stringify(results.scenarios));
+
+      for (const sc of results.scenarios) {
+        expect(sc.frames.length, `${sc.name} captured frames`).toBeGreaterThanOrEqual(1);
+        expect(['exact', 'estimate']).toContain(sc.settledInfo.kind);
+        for (const f of sc.frames) {
+          if (f.kind === 'exact' || f.kind === 'estimate') {
+            // Whenever getDensityInfo() claims exact or estimate (including on Frame 1!),
+            // the rendered light on screen MUST match the settled total within 2% — NEVER 21%-53% dark!
+            expect(
+              Math.abs(f.ratioToSettled - 1.0),
+              `${sc.name} frame #${f.frame} claimed ${f.kind}/${f.reason} with ratio=${f.ratioToSettled.toFixed(4)}`
+            ).toBeLessThan(0.02);
+          } else {
+            expect(f.kind).toBe('loaded_only');
+            expect(f.reason).toBe('area_loading');
+          }
+        }
+      }
+
+      expect(results.gpuStats.liveDevices).toBe(0);
+      expect(results.gpuStats.liveBytes).toBe(0);
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {

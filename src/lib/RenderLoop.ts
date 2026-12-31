@@ -1,5 +1,6 @@
 import {
     buildSessionAreaCatalogProbe,
+    computeVisibleNormBounds,
     evaluateAreaDensityPlan,
     matchActiveAreaData,
 } from '../core/areaDensityPlan.ts';
@@ -177,6 +178,7 @@ export class RenderLoop {
             yField: yf,
             colorField: cf,
             colorScale: cfg?.color?.range,
+            invertColorScale: Boolean(store.invertColorScale),
             colorDomain,
             colorStatBounds,
             mode2EncBounds,
@@ -202,29 +204,7 @@ export class RenderLoop {
             return false;
         }
         const sf = areaPlan.effectiveSizeField;
-
-        const camLeft = cam.position.x + cam.left / cam.zoom;
-        const camRight = cam.position.x + cam.right / cam.zoom;
-        const camBottom = cam.position.y + cam.bottom / cam.zoom;
-        const camTop = cam.position.y + cam.top / cam.zoom;
-        const invAxis = (
-            w0: number,
-            w1: number,
-            ax: { domain: [number, number]; range: [number, number] }
-        ): [number, number] => {
-            const rSpan = ax.range[1] - ax.range[0];
-            if (Math.abs(rSpan) < 1e-12) return [0, 1];
-            const dSpan = ax.domain[1] - ax.domain[0];
-            const a0 = ax.domain[0] + ((w0 - ax.range[0]) / rSpan) * dSpan;
-            const a1 = ax.domain[0] + ((w1 - ax.range[0]) / rSpan) * dSpan;
-            return [Math.min(a0, a1), Math.max(a0, a1)];
-        };
-        const [xN0, xN1] = invAxis(camLeft, camRight, cfg.x);
-        const [yN0, yN1] = invAxis(camBottom, camTop, cfg.y);
-        const swapped = xf === 'y_u16';
-        const normBounds = swapped
-            ? { minU: yN0, maxU: yN1, minV: xN0, maxV: xN1 }
-            : { minU: xN0, maxU: xN1, minV: yN0, maxV: yN1 };
+        const { raw: normBounds, clamped: clampedVis } = computeVisibleNormBounds(cam, cfg);
 
         const readyInViewKeys = store.getReadyInViewTileKeys();
         const targetAreaZ = Math.max(currentZ + 1, Math.max(0, Math.floor(currentZoom)) + 1);
@@ -260,11 +240,18 @@ export class RenderLoop {
                   }
         );
         const activeArea = this.computeRasterizer.getActiveAreaData?.() ?? null;
-        const matchedArea = matchActiveAreaData(areaPlan, activeArea, true);
+        let matchedArea = matchActiveAreaData(areaPlan, activeArea, true);
+        if (
+            matchedArea &&
+            store.areAreaSubtractedTilesReady &&
+            !store.areAreaSubtractedTilesReady(matchedArea, clampedVis, false)
+        ) {
+            matchedArea = null;
+        }
         if (activeArea && !matchedArea) {
             this.computeRasterizer.clearAreaGridData?.();
         }
-        store.applyAreaHandoverVisibility?.(matchedArea, true);
+        store.applyAreaHandoverVisibility?.(matchedArea, true, clampedVis);
         this.onDensitySync?.();
         const hasOverlap = Boolean(
             matchedArea?.regions.some(

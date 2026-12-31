@@ -1091,6 +1091,7 @@ export class ComputeRasterizer {
             yField: yAxis.field,
             colorField,
             colorScale: cfg.color.range,
+            invertColorScale: Boolean(tileStore.invertColorScale),
             colorDomain: [
                 cfg.color.domain[0] + cOrigForPlan,
                 cfg.color.domain[1] + cOrigForPlan,

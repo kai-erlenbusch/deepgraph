@@ -54,6 +54,8 @@ export interface ResolvedMode2AreaData {
     areaKind?: 'mode2' | 'mode0_split';
     column: string;
     colorColumn?: string;
+    bakedColorSig?: string;
+    resolvedNormBounds?: { minU: number; maxU: number; minV: number; maxV: number };
     hasGain?: boolean;
     fullyCovered?: boolean;
     hasFailedUncovered?: boolean;
@@ -434,6 +436,10 @@ export function syncAreaGridsImpl(
         const scaleSig = Array.isArray(spec.colorScale)
             ? spec.colorScale.join(',')
             : spec.colorScale;
+        rpcExtras.bakedColorSig =
+            !gainMode && Boolean(spec.colorField) && !constantColor
+                ? `${spec.colorField}:${spec.colorMin}:${spec.colorMax}:${spec.invertColorScale ? 1 : 0}:${scaleSig}`
+                : '';
         evalSig = `${column}:${gainMode || 0}:${linPal ? 1 : 0}:${isCatColor ? 1 : 0}:${spec.colorField}:${spec.colorMin}:${spec.colorMax}:${spec.invertColorScale ? 1 : 0}:${scaleSig}:${spec.brightCompression ? 1 : 0}:${spec.cap.toFixed(4)}:${spec.g.toFixed(4)}:${spec.ex.toFixed(4)}:${spec.baseSigma}:${spec.deepSigmaAdd}:${spec.brightGrow ?? 0}:${spec.maxSigma ?? 4}`;
     } else {
         const match = c.getMode2AreaMatch(spec.colorField);
@@ -767,6 +773,8 @@ async function pumpAreaResolveLoop(c: PMTilesClient): Promise<void> {
                 areaKind: job.areaKind,
                 column: job.column,
                 colorColumn: String(job.rpcExtras.colorColumn ?? ''),
+                bakedColorSig: String(job.rpcExtras.bakedColorSig ?? ''),
+                resolvedNormBounds: { ...job.quantizedNormBounds },
                 hasGain,
                 fullyCovered,
                 hasFailedUncovered,

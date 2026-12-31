@@ -3,8 +3,11 @@ import { describe, it } from 'node:test';
 import {
     buildDensityInfo,
     buildSessionAreaCatalogProbe,
+    doesAreaCoverNormBounds,
     evaluateAreaDensityPlan,
+    formatDensityMessage,
     matchActiveAreaData,
+    tileKeyOverlapsNormBounds,
     type AreaDensityPlanInput,
     type AreaRuntimeDensityState,
     type AreaSummaryCatalogProbe,
@@ -1017,6 +1020,119 @@ describe('areaDensityPlan — Shared "area" eligibility, activeAreaData matching
                 })
             ).neutralSingleColor,
             false
+        );
+    });
+
+    it('gates first-frame getDensityInfo() on viewport coverage, drawn subtracted tiles, and smooth bakedColorSig', () => {
+        const plan = evaluateAreaDensityPlan(baseInput());
+        const zoomedSubArea: ResolvedMode2AreaData = {
+            areaKind: 'mode0_split',
+            column: '',
+            hasGain: true,
+            fullyCovered: true,
+            resolvedNormBounds: { minU: 0.25, maxU: 0.75, minV: 0.25, maxV: 0.75 },
+            cells: 32,
+            regions: [
+                {
+                    z: 2,
+                    tx: 1,
+                    ty: 1,
+                    key: '2/1/1',
+                    normX0: 0.25,
+                    normX1: 0.5,
+                    normY0: 0.25,
+                    normY1: 0.5,
+                    qx0: 0,
+                    qx1: 1,
+                    qy0: 0,
+                    qy1: 1,
+                    cellBaseIndex: 0,
+                },
+            ],
+            cellsBuffer: new Float32Array(4096),
+            subtractedTileKeys: new Set(['0/0/0', '1/0/0', '2/1/1']),
+        };
+        assert.equal(
+            doesAreaCoverNormBounds(zoomedSubArea, { minU: 0.3, maxU: 0.7, minV: 0.3, maxV: 0.7 }),
+            true
+        );
+        assert.equal(
+            doesAreaCoverNormBounds(zoomedSubArea, { minU: 0.0, maxU: 1.0, minV: 0.0, maxV: 1.0 }),
+            false
+        );
+        assert.equal(
+            tileKeyOverlapsNormBounds('2/1/1', { minU: 0.3, maxU: 0.7, minV: 0.3, maxV: 0.7 }),
+            true
+        );
+        assert.equal(
+            tileKeyOverlapsNormBounds('2/3/3', { minU: 0.3, maxU: 0.7, minV: 0.3, maxV: 0.7 }),
+            false
+        );
+
+        assert.deepEqual(
+            buildDensityInfo(plan, 9_000, 180_000, {
+                activeArea: zoomedSubArea,
+                hasGpuAreaBuffer: true,
+                coversViewport: false,
+                subtractedTilesDrawn: true,
+                hasPendingAreaWork: true,
+                hasExhaustedAreaFailure: false,
+            }),
+            {
+                kind: 'loaded_only',
+                reason: 'area_loading',
+                message: formatDensityMessage('area_loading'),
+                loadedRows: 9_000,
+                totalRows: 180_000,
+            }
+        );
+
+        assert.deepEqual(
+            buildDensityInfo(plan, 9_000, 180_000, {
+                activeArea: zoomedSubArea,
+                hasGpuAreaBuffer: true,
+                coversViewport: true,
+                subtractedTilesDrawn: false,
+                hasPendingAreaWork: true,
+                hasExhaustedAreaFailure: false,
+            }),
+            {
+                kind: 'loaded_only',
+                reason: 'area_loading',
+                message: formatDensityMessage('area_loading'),
+                loadedRows: 9_000,
+                totalRows: 180_000,
+            }
+        );
+
+        const smoothPlan = evaluateAreaDensityPlan(
+            baseInput({
+                colorField: 'val_viridis',
+                colorScale: 'viridis',
+                colorDomain: [0, 50],
+                colorStatBounds: [0, 100],
+                isCategorical: false,
+                sizeField: '',
+                fluxParams: { pow10: 0, sampleGain: false },
+            })
+        );
+        assert.equal(
+            matchActiveAreaData(smoothPlan, {
+                ...zoomedSubArea,
+                hasGain: false,
+                colorColumn: 'val_viridis',
+                bakedColorSig: 'val_viridis:0:100:0:viridis',
+            }),
+            null
+        );
+        assert.notEqual(
+            matchActiveAreaData(smoothPlan, {
+                ...zoomedSubArea,
+                hasGain: false,
+                colorColumn: 'val_viridis',
+                bakedColorSig: 'val_viridis:0:50:0:viridis',
+            }),
+            null
         );
     });
 });

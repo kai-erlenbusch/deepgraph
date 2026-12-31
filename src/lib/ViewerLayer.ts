@@ -1,6 +1,8 @@
 import {
     buildDensityInfo,
     buildSessionAreaCatalogProbe,
+    computeVisibleNormBounds,
+    doesAreaCoverNormBounds,
     evaluateAreaDensityPlan,
     isOrthoSpatialFieldPair,
     matchActiveAreaData,
@@ -2073,6 +2075,7 @@ export class ViewerLayer implements DeepgraphPlot {
             yField: cfg.y.field,
             colorField: cf,
             colorScale: cfg.color.range,
+            invertColorScale: Boolean(this.tileStore.invertColorScale),
             colorDomain: [cfg.color.domain[0] + cOrig, cfg.color.domain[1] + cOrig],
             colorStatBounds,
             mode2EncBounds: [
@@ -2098,7 +2101,11 @@ export class ViewerLayer implements DeepgraphPlot {
             }
             return;
         }
-        const matched = matchActiveAreaData(areaPlan, activeArea, true);
+        const clampedVis = computeVisibleNormBounds(this.rendererWrapper.camera, cfg).clamped;
+        let matched = matchActiveAreaData(areaPlan, activeArea, true);
+        if (matched && !this.tileStore.areAreaSubtractedTilesReady(matched, clampedVis, false)) {
+            matched = null;
+        }
         if (clearOnMismatch && !matched) {
             session.clearMode2AreaActiveResult();
             this.computeRasterizer.clearAreaGridData();
@@ -2107,7 +2114,11 @@ export class ViewerLayer implements DeepgraphPlot {
             if (activeArea && !matched) {
                 this.computeRasterizer.clearAreaGridData();
             }
-            this.tileStore.applyAreaHandoverVisibility(matched, Boolean(areaPlan.areaKind));
+            this.tileStore.applyAreaHandoverVisibility(
+                matched,
+                Boolean(areaPlan.areaKind),
+                clampedVis
+            );
         }
     }
 
@@ -2199,6 +2210,7 @@ export class ViewerLayer implements DeepgraphPlot {
             drawnYField: eff.drawnConfig.y.field,
             colorField: cf,
             colorScale: eff.config.color.range,
+            invertColorScale: Boolean(this.tileStore.invertColorScale),
             colorDomain: [
                 eff.config.color.domain[0] + cOrig,
                 eff.config.color.domain[1] + cOrig,
@@ -2232,9 +2244,16 @@ export class ViewerLayer implements DeepgraphPlot {
                 plan.neutralSingleColor && plan.areaKind === 'mode0_split' ? false : isCat,
             sampleGain: eff.fluxParams?.sampleGain ?? false,
         });
+        const activeArea = this.computeRasterizer.getActiveAreaData();
+        const clampedVis = computeVisibleNormBounds(cam, eff.drawnConfig).clamped;
+        const matchedArea = matchActiveAreaData(plan, activeArea, true);
         return buildDensityInfo(plan, this.tileStore.getActivePointsCount(), totalRows, {
-            activeArea: this.computeRasterizer.getActiveAreaData(),
+            activeArea,
             hasGpuAreaBuffer: this.computeRasterizer.hasAreaCellsBuffer(),
+            coversViewport: matchedArea ? doesAreaCoverNormBounds(matchedArea, clampedVis) : false,
+            subtractedTilesDrawn: matchedArea
+                ? this.tileStore.areAreaSubtractedTilesReady(matchedArea, clampedVis, true)
+                : false,
             isAreaBoundsStale: session.isAreaResolvedBoundsStale,
             hasPendingLanesState: this.tileStore.hasPendingLanesState,
             hasPendingAreaWork:

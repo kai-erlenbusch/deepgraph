@@ -42,6 +42,7 @@ export interface AreaDensityPlanInput {
     drawnYField?: string;
     colorField: string;
     colorScale?: ColorScaleName | CustomColorStops;
+    invertColorScale?: boolean;
     /** Active `[colorMin, colorMax]` domain in true data units (used to detect clipped stored colour sums). */
     colorDomain?: readonly [number, number];
     /** Archive `[min, max]` bounds of `colorField` in true data units (used to detect clipped stored colour sums). */
@@ -80,13 +81,23 @@ export interface AreaDensityPlan {
     areaKind: 'mode0_split' | 'mode2' | null;
     expectedAreaColumn: string;
     expectedAreaColorColumn: string;
+    expectedBakedColorSig: string;
     densityKind: DensityAccuracy;
     densityReason: DensityReason;
+}
+
+export interface NormAreaBounds {
+    minU: number;
+    maxU: number;
+    minV: number;
+    maxV: number;
 }
 
 export interface AreaRuntimeDensityState {
     activeArea: ResolvedMode2AreaData | null;
     hasGpuAreaBuffer: boolean;
+    coversViewport?: boolean;
+    subtractedTilesDrawn?: boolean;
     isAreaBoundsStale?: boolean;
     hasPendingLanesState?: boolean;
     hasPendingAreaWork: boolean;
@@ -163,6 +174,94 @@ export function formatDensityMessage(reason: DensityReason): string {
     return DENSITY_MESSAGES[reason];
 }
 
+export function computeVisibleNormBounds(
+    cam: {
+        position: { x: number; y: number };
+        left: number;
+        right: number;
+        bottom: number;
+        top: number;
+        zoom: number;
+    },
+    cfg: {
+        x: { field: string; domain: [number, number]; range: [number, number] };
+        y: { field: string; domain: [number, number]; range: [number, number] };
+    }
+): { raw: NormAreaBounds; clamped: NormAreaBounds } {
+    const camLeft = cam.position.x + cam.left / cam.zoom;
+    const camRight = cam.position.x + cam.right / cam.zoom;
+    const camBottom = cam.position.y + cam.bottom / cam.zoom;
+    const camTop = cam.position.y + cam.top / cam.zoom;
+    const invAxis = (
+        w0: number,
+        w1: number,
+        ax: { domain: [number, number]; range: [number, number] }
+    ): [number, number] => {
+        const rSpan = ax.range[1] - ax.range[0];
+        if (Math.abs(rSpan) < 1e-12) return [0, 1];
+        const dSpan = ax.domain[1] - ax.domain[0];
+        const a0 = ax.domain[0] + ((w0 - ax.range[0]) / rSpan) * dSpan;
+        const a1 = ax.domain[0] + ((w1 - ax.range[0]) / rSpan) * dSpan;
+        return [Math.min(a0, a1), Math.max(a0, a1)];
+    };
+    const [xN0, xN1] = invAxis(camLeft, camRight, cfg.x);
+    const [yN0, yN1] = invAxis(camBottom, camTop, cfg.y);
+    const raw: NormAreaBounds =
+        cfg.x.field === 'y_u16'
+            ? { minU: yN0, maxU: yN1, minV: xN0, maxV: xN1 }
+            : { minU: xN0, maxU: xN1, minV: yN0, maxV: yN1 };
+    return {
+        raw,
+        clamped: {
+            minU: Math.max(0.0, raw.minU),
+            maxU: Math.min(1.0, raw.maxU),
+            minV: Math.max(0.0, raw.minV),
+            maxV: Math.min(1.0, raw.maxV),
+        },
+    };
+}
+
+export function doesAreaCoverNormBounds(
+    areaData: Pick<ResolvedMode2AreaData, 'resolvedNormBounds'> | null | undefined,
+    clampedVisBounds: NormAreaBounds
+): boolean {
+    if (!areaData) return false;
+    if (
+        clampedVisBounds.minU >= clampedVisBounds.maxU ||
+        clampedVisBounds.minV >= clampedVisBounds.maxV
+    ) {
+        return true;
+    }
+    const b = areaData.resolvedNormBounds;
+    if (!b) return true;
+    return (
+        clampedVisBounds.minU >= b.minU - 1e-6 &&
+        clampedVisBounds.maxU <= b.maxU + 1e-6 &&
+        clampedVisBounds.minV >= b.minV - 1e-6 &&
+        clampedVisBounds.maxV <= b.maxV + 1e-6
+    );
+}
+
+export function tileKeyOverlapsNormBounds(
+    key: string,
+    b: NormAreaBounds
+): boolean {
+    if (b.minU >= b.maxU || b.minV >= b.maxV) return false;
+    const p1 = key.indexOf('/');
+    const p2 = key.indexOf('/', p1 + 1);
+    if (p1 < 0 || p2 < 0) return false;
+    const z = Number(key.slice(0, p1));
+    const tx = Number(key.slice(p1 + 1, p2));
+    const ty = Number(key.slice(p2 + 1));
+    const scale = 2 ** -z;
+    return (
+        (tx + 1) * scale > b.minU + 1e-12 &&
+        tx * scale < b.maxU - 1e-12 &&
+        (ty + 1) * scale > b.minV + 1e-12 &&
+        ty * scale < b.maxV - 1e-12
+    );
+}
+
 /**
  * Single source of truth for `"area"` summary eligibility, count-1 `sampleGain: 'local'` fallback,
  * `activeAreaData` matching, and public `DensityInfo` classification across `RenderLoop`,
@@ -184,6 +283,7 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
             areaKind: null,
             expectedAreaColumn: '',
             expectedAreaColorColumn: '',
+            expectedBakedColorSig: '',
             densityKind: 'loaded_only',
             densityReason: 'no_dataset',
         };
@@ -264,6 +364,16 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
               : '';
     const expectedAreaColorColumn =
         areaKind === 'mode0_split' && !gainOnly ? mode0ColorField : '';
+    const scaleSig = Array.isArray(input.colorScale)
+        ? input.colorScale.join(',')
+        : (input.colorScale ?? 'viridis');
+    const expectedBakedColorSig =
+        areaKind === 'mode0_split' &&
+        !gainOnly &&
+        Boolean(mode0ColorField) &&
+        input.colorDomain != null
+            ? `${mode0ColorField}:${input.colorDomain[0]}:${input.colorDomain[1]}:${input.invertColorScale ? 1 : 0}:${scaleSig}`
+            : '';
 
     let densityKind: DensityAccuracy;
     let densityReason: DensityReason;
@@ -370,6 +480,7 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
         areaKind,
         expectedAreaColumn,
         expectedAreaColorColumn,
+        expectedBakedColorSig,
         densityKind,
         densityReason,
     };
@@ -395,6 +506,14 @@ export function matchActiveAreaData(
         !plan.gainOnly &&
         activeArea.colorColumn !== undefined &&
         activeArea.colorColumn !== plan.expectedAreaColorColumn
+    ) {
+        return null;
+    }
+    if (
+        !plan.gainOnly &&
+        activeArea.bakedColorSig !== undefined &&
+        plan.expectedBakedColorSig !== '' &&
+        activeArea.bakedColorSig !== plan.expectedBakedColorSig
     ) {
         return null;
     }
@@ -480,6 +599,8 @@ export function buildDensityInfo(
         const areaActiveOnScreen =
             matchedArea !== null &&
             matchedArea.fullyCovered !== false &&
+            runtimeArea.coversViewport !== false &&
+            runtimeArea.subtractedTilesDrawn !== false &&
             (runtimeArea.hasGpuAreaBuffer ||
                 (matchedArea.regions.length === 0 && !runtimeArea.isAreaBoundsStale));
         if (!areaActiveOnScreen) {

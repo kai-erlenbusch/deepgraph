@@ -20,7 +20,11 @@ import {
     type FilterGpuResources,
 } from './FilterGpuResources.ts';
 import type { Camera2D } from './Renderer.ts';
-import { isNeutralSingleColorConfig } from './areaDensityPlan.ts';
+import {
+    isNeutralSingleColorConfig,
+    tileKeyOverlapsNormBounds,
+    type NormAreaBounds,
+} from './areaDensityPlan.ts';
 
 export const DEFAULT_MAX_DISC_PIXELS = 12_000_000;
 const MAX_TILE_SAMPLE_ROWS = 256;
@@ -1501,6 +1505,38 @@ export class TileGpuStore {
     }
 
     /**
+     * Returns `true` when every tile in `areaData.subtractedTileKeys` that overlaps `clampedVisBounds`
+     * is resident in GPU slots, ready for the active axes/channels, and (when `requireVisible`) drawn (`s.visible`).
+     */
+    public areAreaSubtractedTilesReady(
+        areaData: { subtractedTileKeys: ReadonlySet<string> } | null | undefined,
+        clampedVisBounds: NormAreaBounds,
+        requireVisible = false
+    ): boolean {
+        if (!areaData) return false;
+        if (
+            clampedVisBounds.minU >= clampedVisBounds.maxU ||
+            clampedVisBounds.minV >= clampedVisBounds.maxV
+        ) {
+            return true;
+        }
+        for (const key of areaData.subtractedTileKeys) {
+            if (!tileKeyOverlapsNormBounds(key, clampedVisBounds)) continue;
+            const slotIdx = this.tileKeyToSlot.get(key);
+            const s = slotIdx !== undefined ? this.slots[slotIdx] : null;
+            if (
+                !s ||
+                (requireVisible && !s.visible) ||
+                s.activeRows <= 0 ||
+                !this.isSlotReadyForCurrentAxes(s)
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Atomically synchronizes `slot.visible` with the active `ResolvedAreaData` (`subtractedTileKeys`)
      * so newly uploaded point tiles and updated `"area"` residuals appear on the exact same frame
      * (`0` transient double-counting on zoom-in, `0` 1-frame missing-point dip on zoom-out, and
@@ -1508,6 +1544,7 @@ export class TileGpuStore {
      */
     public applyAreaHandoverVisibility(
         areaData: {
+            resolvedNormBounds?: NormAreaBounds;
             regions: ReadonlyArray<{
                 normX0: number;
                 normX1: number;
@@ -1516,28 +1553,47 @@ export class TileGpuStore {
             }>;
             subtractedTileKeys: ReadonlySet<string>;
         } | null,
-        areaEligible = false
+        areaEligible = false,
+        clampedVisBounds?: NormAreaBounds
     ): void {
-        const hasActiveRegions =
-            areaEligible && areaData !== null && areaData.regions.length > 0;
-        const overlapsAnyRegion = (s: GpuTileSlot): boolean => {
-            if (!areaData) return false;
+        const hasAreaHandover =
+            areaEligible &&
+            areaData !== null &&
+            (areaData.regions.length > 0 || areaData.subtractedTileKeys.size > 0);
+        let cov: NormAreaBounds | null = null;
+        if (hasAreaHandover && areaData) {
+            if (areaData.resolvedNormBounds) {
+                cov = areaData.resolvedNormBounds;
+            } else if (areaData.regions.length > 0) {
+                let minU = 1.0;
+                let maxU = 0.0;
+                let minV = 1.0;
+                let maxV = 0.0;
+                for (let r = 0; r < areaData.regions.length; r++) {
+                    const reg = areaData.regions[r];
+                    if (reg.normX0 < minU) minU = reg.normX0;
+                    if (reg.normX1 > maxU) maxU = reg.normX1;
+                    if (reg.normY0 < minV) minV = reg.normY0;
+                    if (reg.normY1 > maxV) maxV = reg.normY1;
+                }
+                cov = { minU, maxU, minV, maxV };
+            } else {
+                cov = { minU: 0.0, maxU: 1.0, minV: 0.0, maxV: 1.0 };
+            }
+        }
+        const vis = clampedVisBounds ?? cov;
+        const overlapsBox = (s: GpuTileSlot, b: NormAreaBounds | null): boolean => {
+            if (!b || b.minU >= b.maxU || b.minV >= b.maxV) return false;
             const tx0 = s.tileOffsetX;
             const tx1 = tx0 + s.tileScale;
             const ty0 = s.tileOffsetY;
             const ty1 = ty0 + s.tileScale;
-            for (let r = 0; r < areaData.regions.length; r++) {
-                const reg = areaData.regions[r];
-                if (
-                    tx1 > reg.normX0 + 1e-12 &&
-                    tx0 < reg.normX1 - 1e-12 &&
-                    ty1 > reg.normY0 + 1e-12 &&
-                    ty0 < reg.normY1 - 1e-12
-                ) {
-                    return true;
-                }
-            }
-            return false;
+            return (
+                tx1 > b.minU + 1e-12 &&
+                tx0 < b.maxU - 1e-12 &&
+                ty1 > b.minV + 1e-12 &&
+                ty0 < b.maxV - 1e-12
+            );
         };
 
         for (let i = 0; i < this.maxSlots; i++) {
@@ -1548,7 +1604,7 @@ export class TileGpuStore {
                 s.visible = false;
                 continue;
             }
-            if (!hasActiveRegions) {
+            if (!hasAreaHandover) {
                 s.visible = s.inView;
                 if (s.visible && !s.hasEverBeenVisible) {
                     if (areaEligible) {
@@ -1560,7 +1616,7 @@ export class TileGpuStore {
             }
             const isSubtracted = areaData!.subtractedTileKeys.has(s.key);
             if (s.inView) {
-                if (isSubtracted || !overlapsAnyRegion(s)) {
+                if (isSubtracted || !overlapsBox(s, cov)) {
                     if (!s.hasEverBeenVisible) {
                         s.spawnTime = -1e9;
                         s.hasEverBeenVisible = true;
@@ -1570,7 +1626,7 @@ export class TileGpuStore {
                     s.visible = false;
                 }
             } else {
-                s.visible = isSubtracted && overlapsAnyRegion(s);
+                s.visible = isSubtracted && overlapsBox(s, cov) && overlapsBox(s, vis);
             }
         }
     }
