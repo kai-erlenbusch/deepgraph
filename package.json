@@ -57,7 +57,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.unit.json",
     "verify:types": "node scripts/verify_consumer_dts.mjs",
     "test:unit": "node --experimental-strip-types --test \"tests/unit/*.test.ts\"",
-    "test:e2e": "playwright test tests/library-embed.spec.ts tests/phase8b-hdr-density.spec.ts tests/picking-layer.spec.ts tests/brush-mosaic.spec.ts tests/ego-edges.spec.ts tests/marimo-anywidget.spec.ts tests/idle-redraw.spec.ts tests/reference-images.spec.ts tests/network-aesthetics.spec.ts tests/view-transitions.spec.ts tests/arrowtiles-v02.spec.ts",
+    "test:e2e": "playwright test tests/library-embed.spec.ts tests/phase8b-hdr-density.spec.ts tests/picking-layer.spec.ts tests/brush-mosaic.spec.ts tests/ego-edges.spec.ts tests/marimo-anywidget.spec.ts tests/idle-redraw.spec.ts tests/reference-images.spec.ts tests/network-aesthetics.spec.ts tests/view-transitions.spec.ts tests/v02-lanes-loader.spec.ts tests/v02-area-mean-field.spec.ts tests/v02-optical-flux-and-gaia.spec.ts tests/v02-legend-and-density-info.spec.ts tests/v02-default-look.spec.ts",
     "test:e2e:marimo": "playwright test tests/marimo-anywidget.spec.ts",
     "test:e2e:heavy": "playwright test tests/gpu-vram-lifecycle.spec.ts",
     "prepack": "npm run build:lib && npm run verify:types"
