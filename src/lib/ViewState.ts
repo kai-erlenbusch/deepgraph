@@ -75,21 +75,95 @@ function prefersPointsAggregation(
     return false;
 }
 
-export function formatColorBoundValue(val: number): string {
+export interface FormatColorBoundOptions {
+    fieldType?: string;
+    domainSpan?: number;
+}
+
+function formatTemporalBoundUtc(
+    val: number,
+    fieldType: string,
+    domainSpan?: number
+): string | null {
+    if (!Number.isFinite(val) || Math.abs(val) > 8.64e15) return null;
+    const isDate32 = fieldType === 'date32';
+    const ms = isDate32 ? Math.round(val / 86_400_000) * 86_400_000 : Math.round(val);
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return null;
+    const iso = d.toISOString();
+    const tIdx = iso.indexOf('T');
+    if (tIdx < 0) return null;
+    const datePart = iso.slice(0, tIdx);
+    if (isDate32) return datePart;
+
+    const span =
+        domainSpan !== undefined && Number.isFinite(domainSpan) && domainSpan > 0
+            ? domainSpan
+            : 0;
+    if (span >= 2 * 86_400_000 || (span === 0 && ms % 86_400_000 === 0)) {
+        return datePart;
+    }
+    const timePart = iso.slice(tIdx + 1, -1);
+    if (span >= 60_000 || (span === 0 && ms % 60_000 === 0)) {
+        return `${datePart} ${timePart.slice(0, 5)}`;
+    }
+    if (span >= 1_000 || (span === 0 && ms % 1_000 === 0)) {
+        return `${datePart} ${timePart.slice(0, 8)}`;
+    }
+    return `${datePart} ${timePart}`;
+}
+
+export function formatColorBoundValue(val: number, options?: FormatColorBoundOptions): string {
     if (!Number.isFinite(val)) return String(val);
-    if (Object.is(val, -0) || Math.abs(val) < 1e-12) return '0';
+    const ft = options?.fieldType;
+    if (ft === 'date32' || ft === 'date64' || ft === 'timestamp') {
+        const formatted = formatTemporalBoundUtc(val, ft, options?.domainSpan);
+        if (formatted !== null) return formatted;
+    }
+    if (val === 0) return '0';
+    const span =
+        options?.domainSpan !== undefined &&
+        Number.isFinite(options.domainSpan) &&
+        options.domainSpan > 0
+            ? options.domainSpan
+            : 0;
+    const abs = Math.abs(val);
     const rounded = Math.round(val);
-    if (Math.abs(val - rounded) <= 1e-9 * Math.max(1.0, Math.abs(val))) {
+    const intSnapTol = Math.min(1e-9 * Math.abs(rounded), span > 0 ? 1e-3 * span : Infinity);
+    if (rounded !== 0 && Math.abs(val - rounded) <= intSnapTol) {
         return String(rounded);
     }
-    const abs = Math.abs(val);
     if (abs >= 1000) {
-        return String(Number(val.toFixed(1)));
+        const dec =
+            span > 0 && span < 1
+                ? Math.min(8, Math.max(1, Math.ceil(-Math.log10(span)) + 1))
+                : 1;
+        return String(Number(val.toFixed(dec)));
     }
     if (abs >= 1) {
-        return String(Number(val.toFixed(2)));
+        const dec =
+            span > 0 && span < 0.1
+                ? Math.min(8, Math.max(2, Math.ceil(-Math.log10(span)) + 1))
+                : 2;
+        return String(Number(val.toFixed(dec)));
     }
-    return String(Number(val.toPrecision(3)));
+    const sig =
+        span > 0 && span < abs
+            ? Math.min(8, Math.max(3, Math.ceil(Math.log10(abs / span)) + 2))
+            : 3;
+    if (abs >= 1e-7) {
+        const exp = Math.floor(Math.log10(abs));
+        const dec = Math.min(14, Math.max(0, sig - 1 - exp));
+        return val
+            .toFixed(dec)
+            .replace(/(\.\d*?[1-9])0+$/, '$1')
+            .replace(/\.0+$/, '');
+    }
+    return val
+        .toExponential(sig - 1)
+        .replace(/(\.\d*?[1-9])0+(e[+-]?\d+)$/i, '$1$2')
+        .replace(/\.0+(e[+-]?\d+)$/i, '$1')
+        .replace(/e\+/i, 'e');
 }
 
 export class ViewState {
@@ -905,11 +979,14 @@ export class ViewState {
     } {
         const cats = this.getActiveCategoriesMap();
         const stats = this.getActiveStatsMap();
+        const fieldTypes = this.boundSession?.summary.fieldTypes;
         const cf = this.colorField;
         const isCat = Boolean(cf && cats[cf]?.length);
         const st = cf && !isCat ? stats[cf] : undefined;
+        const fieldType = cf && !isCat ? fieldTypes?.[cf] : undefined;
         const lo = Math.min(this.colorMin, this.colorMax);
         const hi = Math.max(this.colorMin, this.colorMax);
+        const domainSpan = hi - lo;
         let colorMinClamped = false;
         let colorMaxClamped = false;
         if (
@@ -920,15 +997,18 @@ export class ViewState {
         ) {
             const statLo = Math.min(st.min!, st.max!);
             const statHi = Math.max(st.min!, st.max!);
-            colorMinClamped = statLo < lo - 1e-9;
-            colorMaxClamped = statHi > hi + 1e-9;
+            const clampTol = Math.max(
+                1e-30,
+                1e-9 * Math.max(Math.abs(statLo), Math.abs(statHi), statHi - statLo)
+            );
+            colorMinClamped = statLo < lo - clampTol;
+            colorMaxClamped = statHi > hi + clampTol;
         }
-        const loText = colorMinClamped
-            ? `${formatColorBoundValue(lo)} or less`
-            : formatColorBoundValue(lo);
-        const hiText = colorMaxClamped
-            ? `${formatColorBoundValue(hi)} and more`
-            : formatColorBoundValue(hi);
+        const fmtOpts: FormatColorBoundOptions = { fieldType, domainSpan };
+        const loFormatted = formatColorBoundValue(lo, fmtOpts);
+        const hiFormatted = formatColorBoundValue(hi, fmtOpts);
+        const loText = colorMinClamped ? `${loFormatted} or less` : loFormatted;
+        const hiText = colorMaxClamped ? `${hiFormatted} and more` : hiFormatted;
         const formatColorDomainBounds: [string, string] =
             this.colorMin <= this.colorMax ? [loText, hiText] : [hiText, loText];
         return {
@@ -976,7 +1056,7 @@ export class ViewState {
         const cMaxShifted = this.colorMax - cOrig;
         const cLo = Math.min(cMinShifted, cMaxShifted);
         const cHi = Math.max(cMinShifted, cMaxShifted);
-        const absCSpan = Math.max(1e-6, cHi - cLo);
+        const absCSpan = Math.max(1e-30, cHi - cLo);
         let encLo = cLo - absCSpan;
         let encHi = cHi + absCSpan;
         if (this.colorField && this.colorField !== 'x_u16' && this.colorField !== 'y_u16') {
@@ -995,7 +1075,7 @@ export class ViewState {
         }
         return {
             mode2EncMin: encLo,
-            mode2EncSpan: Math.max(1e-6, encHi - encLo),
+            mode2EncSpan: Math.max(1e-30, encHi - encLo),
         };
     }
 

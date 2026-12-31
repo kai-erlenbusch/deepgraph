@@ -1,11 +1,14 @@
 import zlib from 'node:zlib';
 import {
+  TimeUnit,
   columnFromArray,
+  dateDay,
   float32,
   float64,
   int16,
   tableFromColumns,
   tableToIPC,
+  timestamp,
   uint16,
   uint32,
   uint64,
@@ -1620,4 +1623,254 @@ export function buildRegionalCitiesV02Archive(
     residents,
     households,
   };
+}
+
+/**
+ * Builds a `v0.2` random-priority archive with real Arrow `Date32` (`order_date`),
+ * `Timestamp(MICROSECOND)` (`event_ts` intra-2-day & `logged_at` multi-year),
+ * `~0.00001`-scale `Float32` (`trace_conc`), and `<1e-12`-scale `Float64` (`femto_signal`)
+ * lanes plus `32x32` `"area"` counts.
+ */
+export function buildTemporalAndSmallNumbersV02Archive(totalRows = 2400): Buffer {
+  const maxZoom = 1;
+  const cells = 32;
+  const topRows = 1000;
+
+  let s = 0x51a7beef >>> 0;
+  const rand = (): number => {
+    s ^= s << 13;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    return (s >>> 0) / 4294967296;
+  };
+
+  const DAY_MS = 86_400_000;
+  const d2019 = Date.UTC(2019, 5, 1); // 2019-06-01 outlier min
+  const d2020 = Date.UTC(2020, 0, 1); // 2020-01-01 core start
+  const d2024 = Date.UTC(2024, 8, 15); // 2024-09-15 outlier max
+  const tsStart = Date.UTC(2020, 0, 1, 0, 0, 0);
+  const tsCoreLo = Date.UTC(2020, 0, 1, 4, 0, 0); // 1577851200000
+  const tsCoreHi = Date.UTC(2020, 0, 2, 16, 30, 0);
+  const tsEnd = Date.UTC(2020, 0, 2, 22, 0, 0);
+
+  const xU16 = new Uint16Array(totalRows);
+  const yU16 = new Uint16Array(totalRows);
+  const orderDate = new Array<number>(totalRows);
+  const eventTs = new Array<number>(totalRows);
+  const loggedAt = new Array<number>(totalRows);
+  const traceConc = new Float32Array(totalRows);
+  const femtoSignal = new Float64Array(totalRows);
+
+  let minDate = Infinity,
+    maxDate = -Infinity;
+  let minEv = Infinity,
+    maxEv = -Infinity;
+  let minLog = Infinity,
+    maxLog = -Infinity;
+  let minTrace = Infinity,
+    maxTrace = -Infinity;
+  let minFemto = Infinity,
+    maxFemto = -Infinity;
+
+  for (let i = 0; i < totalRows; i++) {
+    const ux = Math.min(65535, Math.max(0, Math.round((0.06 + 0.88 * rand()) * 65535)));
+    const uy = Math.min(65535, Math.max(0, Math.round((0.08 + 0.84 * rand()) * 65535)));
+    xU16[i] = ux;
+    yU16[i] = uy;
+    const xFrac = ux / 65535;
+    const u = (i % 200) / 199; // stratified per-200 block so top tile & full table share 1%..99% profile
+
+    let od: number;
+    let ev: number;
+    let lg: number;
+    let tr: number;
+    let fm: number;
+    if (i % 200 === 0) {
+      od = d2019;
+      ev = tsStart;
+      lg = d2019 + 15 * 60_000;
+      tr = 0.0000004;
+      fm = 1e-14;
+    } else if (i % 200 === 199) {
+      od = d2024;
+      ev = tsEnd;
+      lg = d2024 + 9 * 3_600_000;
+      tr = 0.00018;
+      fm = 6e-11;
+    } else {
+      const dayIdx = Math.floor(u * 1460); // 2020-01-01 .. 2023-12-30
+      od = d2020 + dayIdx * DAY_MS;
+      ev = Math.round((tsCoreLo + u * (tsCoreHi - tsCoreLo)) / 60_000) * 60_000;
+      lg = d2020 + Math.round(u * 1350 * DAY_MS);
+      // Spatial left->right gradient around 0.00001 (`2e-6` .. `2.8e-5`) so canvas shows Viridis ramp!
+      tr = 0.000002 + xFrac * 0.000026;
+      fm = 1e-13 + xFrac * 8.9e-12;
+    }
+    orderDate[i] = od;
+    eventTs[i] = ev;
+    loggedAt[i] = lg;
+    traceConc[i] = tr;
+    femtoSignal[i] = fm;
+    const tr32 = traceConc[i];
+    if (od < minDate) minDate = od;
+    if (od > maxDate) maxDate = od;
+    if (ev < minEv) minEv = ev;
+    if (ev > maxEv) maxEv = ev;
+    if (lg < minLog) minLog = lg;
+    if (lg > maxLog) maxLog = lg;
+    if (tr32 < minTrace) minTrace = tr32;
+    if (tr32 > maxTrace) maxTrace = tr32;
+    if (fm < minFemto) minFemto = fm;
+    if (fm > maxFemto) maxFemto = fm;
+  }
+
+  const areaCounts = new Uint32Array(cells * cells);
+  for (let i = 0; i < totalRows; i++) {
+    const cx = Math.min(cells - 1, Math.floor((xU16[i] * cells) / 65535));
+    const cy = Math.min(cells - 1, Math.floor((yU16[i] * cells) / 65535));
+    areaCounts[cy * cells + cx] += 1;
+  }
+
+  const tileBuckets: { z: number; tx: number; ty: number; rows: number[] }[] = [
+    { z: 0, tx: 0, ty: 0, rows: [] },
+    { z: 1, tx: 0, ty: 0, rows: [] },
+    { z: 1, tx: 1, ty: 0, rows: [] },
+    { z: 1, tx: 0, ty: 1, rows: [] },
+    { z: 1, tx: 1, ty: 1, rows: [] },
+  ];
+  for (let i = 0; i < totalRows; i++) {
+    if (i < topRows) {
+      tileBuckets[0].rows.push(i);
+    } else {
+      const qx = xU16[i] >= 32768 ? 1 : 0;
+      const qy = yU16[i] >= 32768 ? 1 : 0;
+      tileBuckets[1 + qy * 2 + qx].rows.push(i);
+    }
+  }
+
+  let placeSchema = '';
+  let rowIdSchema = '';
+  let dateSchema = '';
+  let evSchema = '';
+  let logSchema = '';
+  let traceSchema = '';
+  let femtoSchema = '';
+  const pieces: { lane: number; tileId: number; data: Uint8Array }[] = [];
+
+  for (const b of tileBuckets) {
+    const n = b.rows.length;
+    if (n === 0) continue;
+    const tid = zxyToTileId(b.z, b.tx, b.ty);
+    const lx = new Uint16Array(n);
+    const ly = new Uint16Array(n);
+    const rid = new BigUint64Array(n);
+    const cDate = new Array<number>(n);
+    const cEv = new Array<number>(n);
+    const cLog = new Array<number>(n);
+    const cTr = new Float32Array(n);
+    const cFm = new Float64Array(n);
+    for (let k = 0; k < n; k++) {
+      const r = b.rows[k];
+      if (b.z === 0) {
+        lx[k] = xU16[r];
+        ly[k] = yU16[r];
+      } else {
+        const subX = (xU16[r] / 65535) * 2 - b.tx;
+        const subY = (yU16[r] / 65535) * 2 - b.ty;
+        lx[k] = Math.min(65535, Math.max(0, Math.round(subX * 65535)));
+        ly[k] = Math.min(65535, Math.max(0, Math.round(subY * 65535)));
+      }
+      rid[k] = BigInt(r);
+      cDate[k] = orderDate[r];
+      cEv[k] = eventTs[r];
+      cLog[k] = loggedAt[r];
+      cTr[k] = traceConc[r];
+      cFm[k] = femtoSignal[r];
+    }
+
+    const pIpc = encodeIpcPiece({
+      x_u16: columnFromArray(lx, uint16()),
+      y_u16: columnFromArray(ly, uint16()),
+    });
+    const rIpc = encodeIpcPiece({ row_id: columnFromArray(rid, uint64()) });
+    const dIpc = encodeIpcPiece({ order_date: columnFromArray(cDate, dateDay()) });
+    const eIpc = encodeIpcPiece({
+      event_ts: columnFromArray(cEv, timestamp(TimeUnit.MICROSECOND)),
+    });
+    const lIpc = encodeIpcPiece({
+      logged_at: columnFromArray(cLog, timestamp(TimeUnit.MICROSECOND)),
+    });
+    const tIpc = encodeIpcPiece({ trace_conc: columnFromArray(cTr, float32()) });
+    const fIpc = encodeIpcPiece({ femto_signal: columnFromArray(cFm, float64()) });
+
+    placeSchema = pIpc.schemaBase64;
+    rowIdSchema = rIpc.schemaBase64;
+    dateSchema = dIpc.schemaBase64;
+    evSchema = eIpc.schemaBase64;
+    logSchema = lIpc.schemaBase64;
+    traceSchema = tIpc.schemaBase64;
+    femtoSchema = fIpc.schemaBase64;
+
+    pieces.push({ lane: 0, tileId: tid, data: pIpc.zstdBody });
+    pieces.push({ lane: 1, tileId: tid, data: rIpc.zstdBody });
+    pieces.push({ lane: 2, tileId: tid, data: dIpc.zstdBody });
+    pieces.push({ lane: 3, tileId: tid, data: eIpc.zstdBody });
+    pieces.push({ lane: 4, tileId: tid, data: lIpc.zstdBody });
+    pieces.push({ lane: 5, tileId: tid, data: tIpc.zstdBody });
+    pieces.push({ lane: 6, tileId: tid, data: fIpc.zstdBody });
+  }
+
+  const cIdx: number[] = [];
+  const cN: number[] = [];
+  for (let c = 0; c < cells * cells; c++) {
+    if (areaCounts[c] > 0) {
+      cIdx.push(c);
+      cN.push(areaCounts[c]);
+    }
+  }
+  const areaIpc = encodeIpcPiece({
+    cell: columnFromArray(Uint16Array.from(cIdx), uint16()),
+    n: columnFromArray(Uint32Array.from(cN), uint32()),
+  });
+  pieces.push({ lane: 7, tileId: 0, data: areaIpc.zstdBody });
+
+  const metadata = {
+    format: 'arrowtiles',
+    version: '0.2',
+    tiling: 'quadtree-2d',
+    required_features: ['lanes'],
+    total_rows: totalRows,
+    dropped_rows: 0,
+    dropped_columns: [],
+    tile_capacity: topRows,
+    max_tile_rows: 262144,
+    nominal_max_zoom: maxZoom,
+    sampling: 'proportional',
+    priority: { kind: 'random', seed: 42 },
+    bounds: { min_x: 0.0, max_x: 1.0, min_y: 0.0, max_y: 1.0 },
+    view: { preserveAspect: true },
+    lanes: [
+      { name: 'place', kind: 'columns', schema: placeSchema },
+      { name: 'row_id', kind: 'columns', schema: rowIdSchema },
+      { name: 'order_date', kind: 'columns', schema: dateSchema },
+      { name: 'event_ts', kind: 'columns', schema: evSchema },
+      { name: 'logged_at', kind: 'columns', schema: logSchema },
+      { name: 'trace_conc', kind: 'columns', schema: traceSchema },
+      { name: 'femto_signal', kind: 'columns', schema: femtoSchema },
+      { name: 'area.0', kind: 'area', schema: areaIpc.schemaBase64 },
+    ],
+    area: {
+      cells,
+      grids: [{ lane: 7, sums: [] }],
+    },
+    stats: {
+      order_date: { type: 'numeric', min: minDate, max: maxDate, null_count: 0 },
+      event_ts: { type: 'numeric', min: minEv, max: maxEv, null_count: 0 },
+      logged_at: { type: 'numeric', min: minLog, max: maxLog, null_count: 0 },
+      trace_conc: { type: 'numeric', min: minTrace, max: maxTrace, null_count: 0 },
+      femto_signal: { type: 'numeric', min: minFemto, max: maxFemto, null_count: 0 },
+    },
+  };
+
+  return packPmtilesV3(maxZoom, metadata, pieces);
 }

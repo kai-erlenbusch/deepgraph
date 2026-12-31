@@ -917,6 +917,7 @@ export interface SynthesizedSessionMetadata {
     rootBounds: { minX: number; maxX: number; minY: number; maxY: number };
     dataBounds?: { min_x: number; max_x: number; min_y: number; max_y: number };
     schemaFields: string[];
+    fieldTypes?: Record<string, string>;
     stats: Record<string, any>;
     categories: Record<string, string[]>;
     splitAreaColumns?: string[];
@@ -1098,8 +1099,12 @@ function synthesizeSessionMetadata(
     }
 
     const intFieldNames = new Set<string>();
+    const fieldTypes: Record<string, string> = {};
     for (const f of parsedSchema) {
         if (/^(u?int(8|16|32|64))$/i.test(f.type)) intFieldNames.add(f.name);
+        if (f.name !== 'x_u16' && f.name !== 'y_u16' && f.name !== 'z' && f.name !== 'row_id') {
+            fieldTypes[f.name] = f.type;
+        }
     }
     const schemaFields = parsedSchema
         .filter(
@@ -1175,6 +1180,7 @@ function synthesizeSessionMetadata(
         rootBounds,
         dataBounds,
         schemaFields,
+        fieldTypes,
         stats: mergedStats,
         categories,
         splitAreaColumns: Object.keys(listMode0SplitAreaMatches(rawMeta?.area)),

@@ -7,6 +7,7 @@ import {
   buildRegionalCitiesV02Archive,
   buildShopSalesV02Archive,
   buildSmallV01Archive,
+  buildTemporalAndSmallNumbersV02Archive,
 } from './helpers/v02TestArchiveBuilder.ts';
 import {
   FIXTURES_DIR,
@@ -3001,6 +3002,222 @@ test.describe('Part 1 — Equal Legend Coverage, Light Totals & getDensityInfo()
 
       expect(results.gpuStats.liveDevices).toBe(0);
       expect(results.gpuStats.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('Legend formatting for Arrow Date32, Timestamp, ~0.00001, and <1e-12 columns (DOM legend + WebGPU ramp)', async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(90_000);
+    const pref = testInfo.project.name.includes('discrete') ? 'high-performance' : 'low-power';
+    const archiveBuf = buildTemporalAndSmallNumbersV02Archive(2400);
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    const uTemporal = rangeSrv.registerBuffer('temporal_small_v02.arrowtiles', archiveBuf);
+
+    try {
+      const pageErrors: string[] = [];
+      const consoleErrors: string[] = [];
+      page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+      page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+          consoleErrors.push(m.text());
+        }
+      });
+
+      await page.route('**/__v02_temporal_small_legend.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#0d1117"><div id="stage" style="width:640px;height:480px"></div><div id="legend"></div></body></html>`,
+        });
+      });
+      await page.goto('/__v02_temporal_small_legend.html', { waitUntil: 'domcontentloaded' });
+
+      const out = await page.evaluate(
+        async ({ u, p }) => {
+          const { installGpuStatsInstrumentation, getGpuStats } = await import(
+            '/tests/helpers/gpuStats.ts'
+          );
+          installGpuStatsInstrumentation();
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const { renderNumericLegend } = await import('/apps/gaia/ControlsPanel.ts');
+
+          const stage = document.getElementById('stage')!;
+          const legendEl = document.getElementById('legend')!;
+          const plot = await Deepgraph.create(stage, {
+            url: u,
+            powerPreference: p,
+            detailOffset: 0,
+          });
+          const getRefs = () => {
+            const diag = (plot as any)[INTERNAL_DIAGNOSTICS]();
+            return {
+              tm: diag.getTileManager(),
+              store: diag.tileStore,
+              cr: (plot as any).computeRasterizer,
+              rl: (plot as any).renderLoop,
+              rw: (plot as any).rendererWrapper,
+              dev: (plot as any).rendererWrapper.device as GPUDevice,
+            };
+          };
+          const waitSettled = async () => {
+            await new Promise((r) => requestAnimationFrame(r));
+            const dl = performance.now() + 15_000;
+            while (performance.now() < dl) {
+              const { tm, store, rl } = getRefs();
+              if (
+                store.getActivePointsCount() > 0 &&
+                !rl.overlayDirty &&
+                rl.framesInFlight === 0 &&
+                !rl.hasPendingUpdates &&
+                !tm.cacheChanged &&
+                tm.loadingTiles.size === 0 &&
+                !tm.hasPendingColumnAppends &&
+                !tm.hasPendingAreaWork &&
+                !store.hasPendingLanesState
+              ) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            await getRefs().dev.queue.onSubmittedWorkDone();
+          };
+
+          const inspectColumn = async (field: string) => {
+            plot.setEncoding({ color: field });
+            await waitSettled();
+            const vs = plot.getViewState();
+            renderNumericLegend(legendEl, vs);
+            const domMin = legendEl.querySelector('.dg-numeric-legend-min')?.textContent ?? '';
+            const domMax = legendEl.querySelector('.dg-numeric-legend-max')?.textContent ?? '';
+            const barBg =
+              (legendEl.querySelector('.dg-numeric-legend-bar') as HTMLElement | null)?.style
+                .background ?? '';
+
+            const { store, cr, rl, rw } = getRefs();
+            const projCtx = rl.getProjectionContexts((plot as any).session).current;
+            cr.render(rw.camera, store, undefined, projCtx);
+            const W = rw.canvas.width;
+            const H = rw.canvas.height;
+            const oc = document.createElement('canvas');
+            oc.width = W;
+            oc.height = H;
+            const ctx = oc.getContext('2d', { willReadFrequently: true })!;
+            ctx.drawImage(rw.canvas, 0, 0);
+            const px = ctx.getImageData(0, 0, W, H).data;
+            let leftG = 0,
+              leftN = 0,
+              rightG = 0,
+              rightN = 0;
+            for (let y = 0; y < H; y++) {
+              for (let x = 0; x < W; x++) {
+                const i = (y * W + x) * 4;
+                const r = px[i],
+                  g = px[i + 1],
+                  b = px[i + 2];
+                if (r > 20 || g > 24 || b > 36) {
+                  if (x < W * 0.45) {
+                    leftG += g;
+                    leftN++;
+                  } else if (x > W * 0.55) {
+                    rightG += g;
+                    rightN++;
+                  }
+                }
+              }
+            }
+            return {
+              field,
+              colorMin: vs.colorMin,
+              colorMax: vs.colorMax,
+              colorMinClamped: vs.colorMinClamped,
+              colorMaxClamped: vs.colorMaxClamped,
+              bounds: vs.formatColorDomainBounds,
+              domMin,
+              domMax,
+              hasGradientStops: barBg.includes(',') && !barBg.includes('#d1d6db 0%, #d1d6db 100%'),
+              leftMeanG: leftN > 0 ? leftG / leftN : 0,
+              rightMeanG: rightN > 0 ? rightG / rightN : 0,
+              litCount: leftN + rightN,
+            };
+          };
+
+          const fieldTypes = plot.getMetadata()?.fieldTypes ?? {};
+          const orderDateRes = await inspectColumn('order_date');
+          const eventTsRes = await inspectColumn('event_ts');
+          const loggedAtRes = await inspectColumn('logged_at');
+          const traceConcRes = await inspectColumn('trace_conc');
+          const femtoRes = await inspectColumn('femto_signal');
+
+          plot.destroy();
+          return {
+            fieldTypes,
+            orderDateRes,
+            eventTsRes,
+            loggedAtRes,
+            traceConcRes,
+            femtoRes,
+            gpuStats: getGpuStats(),
+          };
+        },
+        { u: uTemporal, p: pref }
+      );
+
+      console.log('[Temporal & Small-Number Legend Check]', JSON.stringify(out));
+
+      expect(out.fieldTypes).toMatchObject({
+        order_date: 'date32',
+        event_ts: 'timestamp',
+        logged_at: 'timestamp',
+        trace_conc: 'float32',
+        femto_signal: 'float64',
+      });
+
+      // 1. Arrow Date32 column: formatted as YYYY-MM-DD dates (never raw 13-digit epoch ms!)
+      expect(out.orderDateRes.colorMinClamped).toBe(true);
+      expect(out.orderDateRes.colorMaxClamped).toBe(true);
+      expect(out.orderDateRes.domMin).toMatch(/^2020-01-\d{2} or less$/);
+      expect(out.orderDateRes.domMax).toMatch(/^2023-12-\d{2} and more$/);
+      expect(out.orderDateRes.bounds).toEqual([out.orderDateRes.domMin, out.orderDateRes.domMax]);
+      expect(out.orderDateRes.hasGradientStops).toBe(true);
+
+      // 2a. Intra-2-day Timestamp column: formatted with YYYY-MM-DD HH:MM
+      expect(out.eventTsRes.colorMinClamped).toBe(true);
+      expect(out.eventTsRes.colorMaxClamped).toBe(true);
+      expect(out.eventTsRes.domMin).toMatch(/^2020-01-01 \d{2}:\d{2} or less$/);
+      expect(out.eventTsRes.domMax).toMatch(/^2020-01-02 \d{2}:\d{2} and more$/);
+      expect(out.eventTsRes.hasGradientStops).toBe(true);
+
+      // 2b. Multi-year Timestamp column: formatted as YYYY-MM-DD
+      expect(out.loggedAtRes.domMin).toMatch(/^2020-01-\d{2} or less$/);
+      expect(out.loggedAtRes.domMax).toMatch(/^2023-\d{2}-\d{2} and more$/);
+
+      // 3a. Small numbers around ~0.00001: plain decimal with sufficient digits + "or less" / "and more"
+      //     AND live WebGPU Viridis ramp (right side much brighter green/yellow than left purple!)
+      expect(out.traceConcRes.colorMinClamped).toBe(true);
+      expect(out.traceConcRes.colorMaxClamped).toBe(true);
+      expect(out.traceConcRes.domMin).toBe('0.00000383 or less');
+      expect(out.traceConcRes.domMax).toBe('0.0000263 and more');
+      expect(out.traceConcRes.hasGradientStops).toBe(true);
+      expect(out.traceConcRes.litCount).toBeGreaterThan(500);
+      expect(out.traceConcRes.rightMeanG).toBeGreaterThan(out.traceConcRes.leftMeanG + 35);
+
+      // 3b. Ultra-small numbers < 1e-12: scientific notation with "or less" / "and more" (NEVER "0"!)
+      expect(out.femtoRes.colorMinClamped).toBe(true);
+      expect(out.femtoRes.colorMaxClamped).toBe(true);
+      expect(out.femtoRes.domMin).toMatch(/^\d+(\.\d+)?e-13 or less$/);
+      expect(out.femtoRes.domMax).toMatch(/^\d+(\.\d+)?e-12 and more$/);
+      expect(out.femtoRes.hasGradientStops).toBe(true);
+      expect(out.femtoRes.rightMeanG).toBeGreaterThan(out.femtoRes.leftMeanG + 35);
+
+      expect(out.gpuStats.liveDevices).toBe(0);
+      expect(out.gpuStats.liveBytes).toBe(0);
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {

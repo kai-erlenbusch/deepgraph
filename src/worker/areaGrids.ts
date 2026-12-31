@@ -1634,7 +1634,7 @@ export function computeMode0SplitAreaCells(params: Mode0SplitFluxEvalParams): Fl
     const growG = Math.max(0.0, brightGrow ?? 0.0) * g;
     const invAbsPow10 = 1.0 / Math.max(1e-9, Math.abs(pow10));
     const rawCSpan = colorMax - colorMin;
-    const cSpan = Math.abs(rawCSpan) < 1e-6 ? 1e-6 : rawCSpan;
+    const cSpan = Math.abs(rawCSpan) < 1e-30 ? 1e-30 : rawCSpan;
     const neutralColor = 0.5 * (colorMin + colorMax);
 
     for (let t = 0; t < M; t++) {

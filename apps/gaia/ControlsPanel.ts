@@ -125,7 +125,9 @@ export function renderNumericLegend(
 
     const customStops = Array.isArray(vs.colorScale) ? vs.colorScale : [];
     const isSingleNumeric =
-        customStops.length < 2 && Math.abs(vs.colorMax - vs.colorMin) < 1e-12;
+        customStops.length < 2 &&
+        Math.abs(vs.colorMax - vs.colorMin) <=
+            1e-12 * Math.max(1e-30, Math.abs(vs.colorMin), Math.abs(vs.colorMax));
     const stopsCss: string[] = [];
     if (isSingleNumeric) {
         const neutralHex = (
@@ -147,7 +149,8 @@ export function renderNumericLegend(
 
     const bar = document.createElement('div');
     bar.className = 'dg-numeric-legend-bar';
-    bar.style.width = '180px';
+    bar.style.minWidth = '180px';
+    bar.style.width = '100%';
     bar.style.height = '12px';
     bar.style.borderRadius = '3px';
     bar.style.border = '1px solid rgba(255, 255, 255, 0.24)';

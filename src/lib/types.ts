@@ -628,6 +628,8 @@ export interface DatasetMetadataSummary {
     dataBounds?: { min_x: number; max_x: number; min_y: number; max_y: number };
     /** User payload columns available for visual encoding (excludes internal `x_u16`, `y_u16`, `z`, `row_id`). */
     schemaFields: string[];
+    /** Arrow schema type strings keyed by column name (e.g. `'float32'`, `'date32'`, `'timestamp'`). */
+    fieldTypes?: Record<string, string>;
     presetName?: string;
     stats: Record<string, ColumnStat>;
     categories: Record<string, string[]>;

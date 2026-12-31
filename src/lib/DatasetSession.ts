@@ -117,8 +117,8 @@ export class DatasetSession {
                     Number.isFinite(this.colOrigins[colName])
                         ? this.colOrigins[colName]
                         : 0;
-                const shiftedScale = Math.max(1.0, Math.abs(lo - cOrig), Math.abs(hi - cOrig));
-                const absScale = Math.max(1.0, Math.abs(lo), Math.abs(hi));
+                const shiftedScale = Math.max(Math.abs(lo - cOrig), Math.abs(hi - cOrig));
+                const absScale = Math.max(Math.abs(lo), Math.abs(hi));
                 const minSpan = Math.max(1e-12 * shiftedScale, 4 * Number.EPSILON * absScale);
                 if (hi - lo > minSpan) {
                     resolved = [lo, hi];

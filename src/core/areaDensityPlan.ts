@@ -161,11 +161,11 @@ export function isNeutralSingleColorConfig(params: {
     if (params.isCategorical || (params.categoryCount ?? 0) > 0) {
         return false;
     }
-    if (
-        params.colorDomain != null &&
-        Math.abs(params.colorDomain[1] - params.colorDomain[0]) < 1e-12
-    ) {
-        return true;
+    if (params.colorDomain != null) {
+        const [d0, d1] = params.colorDomain;
+        if (Math.abs(d1 - d0) <= 1e-12 * Math.max(1e-30, Math.abs(d0), Math.abs(d1))) {
+            return true;
+        }
     }
     return false;
 }
@@ -375,6 +375,19 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
             ? `${mode0ColorField}:${input.colorDomain[0]}:${input.colorDomain[1]}:${input.invertColorScale ? 1 : 0}:${scaleSig}`
             : '';
 
+    const isClippedToStatBounds = (
+        bounds: readonly [number, number] | null | undefined,
+        statBounds: readonly [number, number] | null | undefined
+    ): boolean => {
+        if (!bounds || !statBounds) return false;
+        const sLo = Math.min(statBounds[0], statBounds[1]);
+        const sHi = Math.max(statBounds[0], statBounds[1]);
+        const tol = Math.max(1e-30, 1e-9 * Math.max(Math.abs(sLo), Math.abs(sHi), sHi - sLo));
+        return (
+            Math.min(bounds[0], bounds[1]) > sLo + tol ||
+            Math.max(bounds[0], bounds[1]) < sHi - tol
+        );
+    };
     let densityKind: DensityAccuracy;
     let densityReason: DensityReason;
 
@@ -421,12 +434,7 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
             !fp.sampleGain &&
             !input.isCategorical &&
             Boolean(mode0ColorField) &&
-            input.colorDomain != null &&
-            input.colorStatBounds != null &&
-            (Math.min(input.colorDomain[0], input.colorDomain[1]) >
-                Math.min(input.colorStatBounds[0], input.colorStatBounds[1]) + 1e-9 ||
-                Math.max(input.colorDomain[0], input.colorDomain[1]) <
-                    Math.max(input.colorStatBounds[0], input.colorStatBounds[1]) - 1e-9)
+            isClippedToStatBounds(input.colorDomain, input.colorStatBounds)
         ) {
             densityKind = 'estimate';
             densityReason = 'clipped_color_domain';
@@ -445,16 +453,8 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
             Boolean(input.colorField) &&
             !constantColor &&
             input.colorStatBounds != null &&
-            ((input.colorDomain != null &&
-                (Math.min(input.colorDomain[0], input.colorDomain[1]) >
-                    Math.min(input.colorStatBounds[0], input.colorStatBounds[1]) + 1e-9 ||
-                    Math.max(input.colorDomain[0], input.colorDomain[1]) <
-                        Math.max(input.colorStatBounds[0], input.colorStatBounds[1]) - 1e-9)) ||
-                (input.mode2EncBounds != null &&
-                    (Math.min(input.mode2EncBounds[0], input.mode2EncBounds[1]) >
-                        Math.min(input.colorStatBounds[0], input.colorStatBounds[1]) + 1e-9 ||
-                        Math.max(input.mode2EncBounds[0], input.mode2EncBounds[1]) <
-                            Math.max(input.colorStatBounds[0], input.colorStatBounds[1]) - 1e-9)))
+            (isClippedToStatBounds(input.colorDomain, input.colorStatBounds) ||
+                isClippedToStatBounds(input.mode2EncBounds, input.colorStatBounds))
         ) {
             densityKind = 'estimate';
             densityReason = 'clipped_color_domain';

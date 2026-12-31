@@ -336,7 +336,7 @@ fn eval_color(rawVal: f32, globalX: f32, globalY: f32) -> vec3<f32> {
     }
 
     let rawCSpan = u.colorMax - u.colorMin;
-    let cSpan = select(rawCSpan, 1e-6, abs(rawCSpan) < 1e-6);
+    let cSpan = select(rawCSpan, 1e-30, abs(rawCSpan) < 1e-30);
     var t = clamp((val - u.colorMin) / cSpan, 0.0, 1.0);
     if ((u.extraFlags & 2u) != 0u) {
         t = 1.0 - t;
@@ -357,7 +357,7 @@ fn eval_numeric_t(rawVal: f32, globalX: f32, globalY: f32) -> f32 {
         val = 0.0;
     }
     let rawCSpan = u.colorMax - u.colorMin;
-    let cSpan = select(rawCSpan, 1e-6, abs(rawCSpan) < 1e-6);
+    let cSpan = select(rawCSpan, 1e-30, abs(rawCSpan) < 1e-30);
     var t = clamp((val - u.colorMin) / cSpan, 0.0, 1.0);
     if ((u.extraFlags & 2u) != 0u) {
         t = 1.0 - t;
@@ -754,7 +754,7 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         }
 
         // u.overviewContrastT / u.deepHighlightT carry [mode2EncMin, mode2EncSpan] when u.mode != 0u
-        let tEnc = clamp((val - u.overviewContrastT) / max(1e-6, u.deepHighlightT), 0.0, 1.0);
+        let tEnc = clamp((val - u.overviewContrastT) / max(1e-30, u.deepHighlightT), 0.0, 1.0);
 
         splat_mean_pixel(cpx, cpy, tEnc, 3u * MODE2_W_UNIT);
         if (u.kernelRadius >= 0.5) {
@@ -1316,7 +1316,7 @@ fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
         let meanEnc = f32(w0) / (f32(w1) * 4095.0);
         let meanVal = u.overviewContrastT + meanEnc * u.deepHighlightT;
         let rawCSpan = u.colorMax - u.colorMin;
-        let cSpan = select(rawCSpan, 1e-6, abs(rawCSpan) < 1e-6);
+        let cSpan = select(rawCSpan, 1e-30, abs(rawCSpan) < 1e-30);
         var meanT = clamp((meanVal - u.colorMin) / cSpan, 0.0, 1.0);
         if ((u.extraFlags & 2u) != 0u) {
             meanT = 1.0 - meanT;
@@ -1522,7 +1522,7 @@ fn area_impl(wid: vec3<u32>, lid: vec3<u32>, passKind: u32) {
     }
 
     let val = (w00 * c00.y + w10 * c10.y + w01 * c01.y + w11 * c11.y) / bilerpCount;
-    let tEnc = clamp((val - u.overviewContrastT) / max(1e-6, u.deepHighlightT), 0.0, 1.0);
+    let tEnc = clamp((val - u.overviewContrastT) / max(1e-30, u.deepHighlightT), 0.0, 1.0);
 
     splat_mean_pixel(i32(px), i32(py), tEnc, weight);
 }

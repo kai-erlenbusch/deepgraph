@@ -592,8 +592,8 @@ export function computeColumnPercentileDomain(
         qHi = Math.max(sLo, Math.min(sHi, qHi));
     }
 
-    const shiftedScale = Math.max(1.0, Math.abs(qLoShifted), Math.abs(qHiShifted));
-    const absScale = Math.max(1.0, Math.abs(qLo), Math.abs(qHi));
+    const shiftedScale = Math.max(Math.abs(qLoShifted), Math.abs(qHiShifted));
+    const absScale = Math.max(Math.abs(qLo), Math.abs(qHi));
     const minSpan = Math.max(1e-12 * shiftedScale, 4 * Number.EPSILON * absScale);
     if (!Number.isFinite(qLo) || !Number.isFinite(qHi) || qHi - qLo <= minSpan) {
         return null;

@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { ViewState } from '../../src/lib/ViewState.ts';
+import { ViewState, formatColorBoundValue } from '../../src/lib/ViewState.ts';
 import type { DatasetSession } from '../../src/lib/DatasetSession.ts';
 
 function makeMockSession(overrides?: Partial<{
@@ -1654,5 +1654,177 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             false
         );
         assert.equal(syncedMode, 1);
+    });
+
+    it('formats Arrow date32, date64, timestamp, ~0.00001, and <1e-12 legend bounds cleanly with clamping labels', () => {
+        // Direct formatter edge cases: dates, multi-day/intra-day/sub-second timestamps, ~0.00001, <1e-12, narrow spans, 0/-0
+        assert.equal(formatColorBoundValue(0), '0');
+        assert.equal(formatColorBoundValue(-0), '0');
+        assert.equal(formatColorBoundValue(0.00001), '0.00001');
+        assert.equal(formatColorBoundValue(-0.0000125), '-0.0000125');
+        assert.equal(formatColorBoundValue(0.0000005), '0.0000005');
+        assert.equal(
+            formatColorBoundValue(0.00001001, { domainSpan: 0.00000008 }),
+            '0.00001001'
+        );
+        assert.equal(
+            formatColorBoundValue(0.00001009, { domainSpan: 0.00000008 }),
+            '0.00001009'
+        );
+        assert.equal(formatColorBoundValue(1.25e-12), '1.25e-12');
+        assert.equal(formatColorBoundValue(1e-13), '1e-13');
+
+        // 1577851200000 = 2020-01-01T04:00:00.000Z (e.g. Date32 1% quantile interpolated 1/6 day past 2020-01-01)
+        assert.equal(
+            formatColorBoundValue(1577851200000, {
+                fieldType: 'date32',
+                domainSpan: 365 * 86_400_000,
+            }),
+            '2020-01-01'
+        );
+        assert.equal(
+            formatColorBoundValue(1577851200000, {
+                fieldType: 'timestamp',
+                domainSpan: 365 * 86_400_000,
+            }),
+            '2020-01-01'
+        );
+        assert.equal(
+            formatColorBoundValue(1577851200000, {
+                fieldType: 'timestamp',
+                domainSpan: 36 * 3_600_000,
+            }),
+            '2020-01-01 04:00'
+        );
+        assert.equal(
+            formatColorBoundValue(1577851205000, {
+                fieldType: 'timestamp',
+                domainSpan: 45_000,
+            }),
+            '2020-01-01 04:00:05'
+        );
+        assert.equal(
+            formatColorBoundValue(1577851205125, {
+                fieldType: 'timestamp',
+                domainSpan: 500,
+            }),
+            '2020-01-01 04:00:05.125'
+        );
+        // Large integer column without temporal fieldType stays numeric:
+        assert.equal(formatColorBoundValue(1577851200000), '1577851200000');
+
+        // Full ViewState integration across date32, timestamp, ~0.00001, and <1e-12 columns:
+        const quantiles: Record<string, [number, number] | null> = {
+            order_date: [1577851200000, 1702598400000], // 2020-01-01 (+4h interp) .. 2023-12-15
+            event_ts: [1577851200000, 1577982600000], // 2020-01-01 04:00 .. 2020-01-02 16:30 (36.5h span)
+            multi_year_ts: [1577851200000, 1694736000000], // 2020-01-01 .. 2023-09-15 (>2d span)
+            trace_conc: [0.0000025, 0.0000275],
+            femto_signal: [1.2e-13, 8.5e-12],
+        };
+        const temporalSession = {
+            colOrigins: {
+                order_date: 1559347200000,
+                event_ts: 1577836800000,
+                multi_year_ts: 1559347200000,
+            },
+            embeddedView: {},
+            isRandomPriority: true,
+            hasAnyAreaGrids: true,
+            hasTopTileQuantiles: (c: string) => c in quantiles,
+            getTopTileQuantiles: (c: string) => quantiles[c] ?? null,
+            setRequestedColumns: () => {},
+            summary: {
+                format: 'arrowtiles',
+                version: '0.2',
+                tiling: 'quadtree-2d',
+                archiveMaxZoom: 3,
+                totalRows: 5000,
+                isLegacyV00: false,
+                schemaFields: [
+                    'order_date',
+                    'event_ts',
+                    'multi_year_ts',
+                    'trace_conc',
+                    'femto_signal',
+                ],
+                fieldTypes: {
+                    order_date: 'date32',
+                    event_ts: 'timestamp',
+                    multi_year_ts: 'timestamp',
+                    trace_conc: 'float32',
+                    femto_signal: 'float64',
+                },
+                rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                stats: {
+                    order_date: {
+                        type: 'numeric',
+                        min: 1559347200000, // 2019-06-01
+                        max: 1726358400000, // 2024-09-15
+                        null_count: 0,
+                    },
+                    event_ts: {
+                        type: 'numeric',
+                        min: 1577836800000, // 2020-01-01 00:00
+                        max: 1577995200000, // 2020-01-02 20:00
+                        null_count: 0,
+                    },
+                    multi_year_ts: {
+                        type: 'numeric',
+                        min: 1559347200000,
+                        max: 1726358400000,
+                        null_count: 0,
+                    },
+                    trace_conc: {
+                        type: 'numeric',
+                        min: 0.0000004,
+                        max: 0.00015,
+                        null_count: 0,
+                    },
+                    femto_signal: {
+                        type: 'numeric',
+                        min: 1e-14,
+                        max: 5e-11,
+                        null_count: 0,
+                    },
+                },
+                categories: {},
+                rawMetadata: { priority: { kind: 'random', seed: 42 } },
+            },
+        } as unknown as DatasetSession;
+
+        const vs = new ViewState();
+        vs.initFromSession(temporalSession);
+        assert.deepEqual(vs.snapshot().formatColorDomainBounds, [
+            '2020-01-01 or less',
+            '2023-12-15 and more',
+        ]);
+
+        vs.applyEncoding({ color: 'event_ts' });
+        assert.deepEqual(vs.snapshot().formatColorDomainBounds, [
+            '2020-01-01 04:00 or less',
+            '2020-01-02 16:30 and more',
+        ]);
+
+        vs.applyEncoding({ color: 'multi_year_ts' });
+        assert.deepEqual(vs.snapshot().formatColorDomainBounds, [
+            '2020-01-01 or less',
+            '2023-09-15 and more',
+        ]);
+
+        vs.applyEncoding({ color: 'trace_conc' });
+        assert.equal(vs.snapshot().colorMinClamped, true);
+        assert.equal(vs.snapshot().colorMaxClamped, true);
+        assert.deepEqual(vs.snapshot().formatColorDomainBounds, [
+            '0.0000025 or less',
+            '0.0000275 and more',
+        ]);
+
+        vs.applyEncoding({ color: 'femto_signal' });
+        assert.equal(vs.snapshot().colorMinClamped, true);
+        assert.equal(vs.snapshot().colorMaxClamped, true);
+        assert.deepEqual(vs.snapshot().formatColorDomainBounds, [
+            '1.2e-13 or less',
+            '8.5e-12 and more',
+        ]);
     });
 });
