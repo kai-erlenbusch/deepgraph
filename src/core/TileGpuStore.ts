@@ -20,6 +20,7 @@ import {
     type FilterGpuResources,
 } from './FilterGpuResources.ts';
 import type { Camera2D } from './Renderer.ts';
+import { isNeutralSingleColorConfig } from './areaDensityPlan.ts';
 
 export const DEFAULT_MAX_DISC_PIXELS = 12_000_000;
 const MAX_TILE_SAMPLE_ROWS = 256;
@@ -116,6 +117,7 @@ export function resolveEncodingFlags(tileStore: TileGpuStore, scaleId = 0) {
     const colorSrc = colorField === 'x_u16' ? 1 : colorField === 'y_u16' ? 2 : 0;
     const sizeSrc = sizeField === 'x_u16' ? 1 : sizeField === 'y_u16' ? 2 : 0;
     const isDiscShape = !isOptical && computeMode === 1 && tileStore.pointShape === 'disc';
+    const isNeutralColor = tileStore.isNeutralColorActive();
     const flags =
         (isXSpatial ? 1 : 0) |
         (isYSpatial ? 2 : 0) |
@@ -128,6 +130,7 @@ export function resolveEncodingFlags(tileStore: TileGpuStore, scaleId = 0) {
     const baseExtraFlags =
         ((tileStore.hasZoomReveal && !tileStore.isLinearFluxMode0 ? 4 : 0) |
             (isDiscShape ? 8 : 0) |
+            (isNeutralColor ? 256 : 0) |
             (isTransitioning ? 65536 : 0) |
             (prevIsXSpatial ? 131072 : 0) |
             (prevIsYSpatial ? 262144 : 0) |
@@ -619,8 +622,22 @@ export class TileGpuStore {
     public opticalTone: OpticalToneMapping | null = null;
     public rootBounds: BoundingBox;
     public numericStats: Record<string, { min: number; max: number }> = {};
+    public hasLoadedStats = false;
     public archiveTotalRows = 0;
     public isRandomPriority = false;
+
+    public isNeutralColorActive(): boolean {
+        const colorCfg = this.currentConfig.color;
+        const cf = colorCfg.field;
+        const dictLen = cf ? (this.categoricalDictionaries[cf]?.length ?? 0) : 0;
+        return isNeutralSingleColorConfig({
+            colorField: cf,
+            colorScale: colorCfg.range,
+            colorDomain: colorCfg.domain,
+            hasNumericStats: this.hasLoadedStats ? Boolean(this.numericStats[cf]) : undefined,
+            categoryCount: dictLen,
+        });
+    }
 
     private isLinearFluxEligibleFor(
         computeMode: number,

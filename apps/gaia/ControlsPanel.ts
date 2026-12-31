@@ -11,6 +11,10 @@ import type {
     ViewOptionsPatch,
     ViewStateSnapshot,
 } from '../../src/index.ts';
+import {
+    NEUTRAL_DARK_BG_COLOR_HEX,
+    NEUTRAL_LIGHT_BG_COLOR_HEX,
+} from '../../src/core/areaDensityPlan.ts';
 import { evaluateColorRampHex24 } from '../../src/core/TileGpuStore.ts';
 import {
     buildScienceLensPatch,
@@ -120,14 +124,25 @@ export function renderNumericLegend(
     container.appendChild(header);
 
     const customStops = Array.isArray(vs.colorScale) ? vs.colorScale : [];
+    const isSingleNumeric =
+        customStops.length < 2 && Math.abs(vs.colorMax - vs.colorMin) < 1e-12;
     const stopsCss: string[] = [];
-    const nSamples = 16;
-    for (let i = 0; i <= nSamples; i++) {
-        const rawT = i / nSamples;
-        const effT = vs.invertScale ? 1.0 - rawT : rawT;
-        const hex = evaluateColorRampHex24(effT, vs.colorScale, customStops);
-        const pct = ((rawT * 1000) / 10).toFixed(1);
-        stopsCss.push(`#${hex.toString(16).padStart(6, '0')} ${pct}%`);
+    if (isSingleNumeric) {
+        const neutralHex = (
+            vs.lightBackground ? NEUTRAL_LIGHT_BG_COLOR_HEX : NEUTRAL_DARK_BG_COLOR_HEX
+        )
+            .toString(16)
+            .padStart(6, '0');
+        stopsCss.push(`#${neutralHex} 0%`, `#${neutralHex} 100%`);
+    } else {
+        const nSamples = 16;
+        for (let i = 0; i <= nSamples; i++) {
+            const rawT = i / nSamples;
+            const effT = vs.invertScale ? 1.0 - rawT : rawT;
+            const hex = evaluateColorRampHex24(effT, vs.colorScale, customStops);
+            const pct = ((rawT * 1000) / 10).toFixed(1);
+            stopsCss.push(`#${hex.toString(16).padStart(6, '0')} ${pct}%`);
+        }
     }
 
     const bar = document.createElement('div');
@@ -323,12 +338,16 @@ export class ControlsPanel {
             const key = `${vs.colorField}:${dictLen}:${vs.colorMin}:${vs.colorMax}:${vs.colorMinClamped ? 1 : 0}:${vs.colorMaxClamped ? 1 : 0}:${vs.invertScale ? 1 : 0}:${scaleSig}`;
             if (key !== this.lastLegendKey) {
                 if (this.guiState) {
-                    if (vs.colorField && this.guiState.colorField !== vs.colorField) {
-                        this.guiState.colorField = vs.colorField;
+                    const guiColorLabel =
+                        !this.activeIsGaia && !vs.colorField ? '(none)' : vs.colorField;
+                    if (guiColorLabel && this.guiState.colorField !== guiColorLabel) {
+                        this.guiState.colorField = guiColorLabel;
                         this.activeColorFieldCtrl?.updateDisplay();
                     }
                     if (!this.activeIsGaia) {
-                        const nextTrueLight = Boolean(vs.opticalTone?.fluxModel);
+                        const nextTrueLight = Boolean(
+                            vs.pipeline === 'optical' && vs.opticalTone?.fluxModel
+                        );
                         if (this.guiState.trueLightFlux !== nextTrueLight) {
                             this.guiState.trueLightFlux = nextTrueLight;
                             this.activeTrueLightCtrl?.updateDisplay();
@@ -385,9 +404,13 @@ export class ControlsPanel {
 
         const vs = this.plot.getViewState();
         const schemaFields = summary.schemaFields;
+        const NONE_COLOR_OPTION = '(none)';
         const COUNT1_SIZE_OPTION = '(count = 1)';
         const colorSizeOptions =
             schemaFields.length > 0 ? schemaFields : [vs.colorField || 'x'];
+        const colorFieldOptions = isGaia
+            ? colorSizeOptions
+            : [NONE_COLOR_OPTION, ...schemaFields];
         const nonNegNumericFields = schemaFields.filter((f) => {
             const st = summary.stats[f];
             return st && st.type !== 'categorical' && Number.isFinite(st.min) && st.min >= 0;
@@ -403,7 +426,9 @@ export class ControlsPanel {
               ? 'abs_m'
               : schemaFields[0] ?? 'x';
         const hasV02SplitFlux = Boolean(summary.splitAreaColumns?.includes(gaiaMagCol));
-        const initTrueLight = Boolean(vs.opticalTone?.fluxModel);
+        const initTrueLight = Boolean(
+            vs.pipeline === 'optical' && vs.opticalTone?.fluxModel
+        );
 
         let activeCustomStops: CustomColorStops | null = Array.isArray(vs.colorScale)
             ? vs.colorScale
@@ -420,7 +445,7 @@ export class ControlsPanel {
                 vs.aggregation === 'points'
                     ? 'Log-Density Points'
                     : 'Mean Field (Per-Pixel Mean)',
-            colorField: vs.colorField,
+            colorField: !isGaia && !vs.colorField ? NONE_COLOR_OPTION : vs.colorField,
             colorMin: vs.colorMin,
             colorMax: vs.colorMax,
             colorScaleLabel: Array.isArray(vs.colorScale) ? 'custom' : vs.colorScale,
@@ -537,10 +562,14 @@ export class ControlsPanel {
                     this.gui.controllersRecursive().forEach((c: any) => c.updateDisplay());
                 }
             }
+            const resolvedColorField =
+                state.colorField === NONE_COLOR_OPTION ? '' : state.colorField;
             const resolvedSizeField =
                 state.sizeField === COUNT1_SIZE_OPTION ? '' : state.sizeField;
             const isOpticalBaseline = state.mode === 'Gaia Baseline' || state.trueLightFlux;
-            const isCat = Boolean(this.plot.getCategories(state.colorField));
+            const isCat = Boolean(
+                resolvedColorField && this.plot.getCategories(resolvedColorField)
+            );
             const baseAgg: 'points' | 'mean_field' =
                 !isCat && state.aggregationMode === 'Mean Field (Per-Pixel Mean)'
                     ? 'mean_field'
@@ -556,7 +585,7 @@ export class ControlsPanel {
                 aggregation: baseAgg,
                 xField: state.xAxisLabel === SPATIAL_X_OPTION ? null : state.xAxisLabel,
                 yField: state.yAxisLabel === SPATIAL_Y_OPTION ? null : state.yAxisLabel,
-                colorField: state.colorField,
+                colorField: resolvedColorField,
                 ...(isGaia || this.userEditedColorDomain
                     ? {
                           colorMin: state.colorMin,
@@ -807,7 +836,7 @@ export class ControlsPanel {
             .name('Field Blending')
             .onChange(pushStateToPlot);
         this.activeColorFieldCtrl = chartFolder
-            .add(state, 'colorField', colorSizeOptions)
+            .add(state, 'colorField', colorFieldOptions)
             .name('Color By')
             .onChange(handleColorFieldChange);
         const colorScaleList = [

@@ -1287,7 +1287,7 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
         // Restoring `encRoundTrip` after switching to `mean_field` (`[1, 8113]`) OR after switching to `'turn'` (`chg === true`)
         // MUST preserve `!hasUserColorDomain` so Rule 5 continues to toggle `[5, 606] <-> [1, 8113]`!
         vs.applyEncoding({ pipeline: 'cartesian', aggregation: 'mean_field' });
-        assert.equal(vs.snapshot().opticalTone, null);
+        assert.deepEqual(vs.snapshot().opticalTone, { fluxModel: {} });
         assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [1, 8113]);
         vs.applyEncoding(encRoundTrip);
         assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [5, 606]);
@@ -1296,12 +1296,13 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
         vs.applyEncoding(encRoundTrip); // simulates `onPendingLanesFailed` rollback where `chg === true`!
         assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [5, 606]);
 
-        // Switching `'optical' -> 'cartesian'` via `pipeline: 'cartesian'` alone ALSO clears `opticalTone` to `null`:
+        // Switching `'optical' -> 'cartesian' -> 'optical'` via `pipeline` alone preserves `opticalTone` & `[5, 606]`:
         vs.applyEncoding({ pipeline: 'cartesian' });
         assert.equal(vs.snapshot().pipeline, 'cartesian');
-        assert.equal(vs.snapshot().opticalTone, null);
+        assert.deepEqual(vs.snapshot().opticalTone, { fluxModel: {} });
         assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [1, 8113]);
-        vs.applyEncoding({ pipeline: 'optical', opticalTone: { fluxModel: {} } });
+        vs.applyEncoding({ pipeline: 'optical' });
+        assert.deepEqual(vs.snapshot().opticalTone, { fluxModel: {} });
         assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [5, 606]);
 
         // Rule 5: Switching `sampleGain: 'local' -> false -> 'local'` toggles `[5, 606] <-> [1, 8113]`:
@@ -1318,17 +1319,16 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
         assert.equal(snap.colorMin, 5);
         assert.equal(snap.colorMax, 606);
 
-        // Rule 5 + clean `opticalTone` teardown: switching `'optical' -> mean_field -> 'optical'`
-        // clears `opticalTone` to `null` and switches domain `[5, 606] -> [1, 8113] -> [5, 606]`:
+        // Rule 5 + Fix 2 `opticalTone` preservation: switching `'optical' -> mean_field -> 'optical'`
+        // keeps `opticalTone` in memory and switches domain `[5, 606] -> [1, 8113] -> [5, 606]`:
         vs.applyEncoding({ aggregation: 'mean_field' });
         snap = vs.snapshot();
         assert.equal(snap.pipeline, 'cartesian');
-        assert.equal(snap.opticalTone, null);
-        assert.equal('opticalTone' in vs.toEncoding(), false);
+        assert.deepEqual(snap.opticalTone, { fluxModel: { sampleGain: 'local' } });
         assert.equal(snap.colorMin, 1);
         assert.equal(snap.colorMax, 8113);
 
-        vs.applyEncoding({ pipeline: 'optical', opticalTone: { fluxModel: {} } });
+        vs.applyEncoding({ pipeline: 'optical' });
         snap = vs.snapshot();
         assert.equal(snap.colorMin, 5);
         assert.equal(snap.colorMax, 606);
@@ -1430,18 +1430,202 @@ describe('ViewState — literal transform, spatial flipY, optical preservation &
             [5, 606]
         );
 
-        // (f) Explicit initial `domain: [1, 8113]` (even when combined with `pointShape` & `zoomBalance`)
+        // (f) Explicit initial `domain: [1, 8113]` (even when combined with `pointSize` & `exposure`)
         //     ALWAYS wins as a user domain override instead of being mistaken for a `toEncoding()` round-trip:
         const vsExplicitFullDomain = new ViewState();
         vsExplicitFullDomain.initFromSession(makeV02Session(), undefined, {
             color: { field: 'num_of_tokens', domain: [1, 8113] },
-            pointShape: 'disc',
-            zoomBalance: 0.3,
+            pointSize: 1.5,
+            exposure: 1.2,
         });
         assert.equal(vsExplicitFullDomain.isAutoDefaultDensityLook, true);
         assert.deepEqual(
             [vsExplicitFullDomain.snapshot().colorMin, vsExplicitFullDomain.snapshot().colorMax],
             [1, 8113]
         );
+    });
+
+    it('Part 3 audit fixes (2026-12-30_07): Section 3 settings either work in default look or keep old look (`size: null` keeps new look), `opticalTone` survives `optical <-> cartesian`, and `(x, y)`-only tables clear `x_u16` colour fallback', () => {
+        const makeV02Session = (extra?: { xyOnly?: boolean }) =>
+            ({
+                colOrigins: {},
+                hasAnyAreaGrids: true,
+                isRandomPriority: true,
+                hasTopTileQuantiles: (f: string) => f === 'num_of_tokens',
+                getTopTileQuantiles: (f: string) =>
+                    f === 'num_of_tokens' ? ([5, 606] as [number, number]) : null,
+                embeddedView: extra?.xyOnly
+                    ? {
+                          mode: 'Chart Mode',
+                          colorField: 'x_u16',
+                          colorMin: 0,
+                          colorMax: 100,
+                          sizeField: 'x_u16',
+                          sizeMin: 0,
+                          sizeMax: 100,
+                          colorScale: 'viridis',
+                          preserveAspect: true,
+                      }
+                    : {
+                          mode: 'Chart Mode',
+                          colorField: 'num_of_tokens',
+                          colorMin: 1,
+                          colorMax: 8113,
+                          sizeField: 'num_of_tokens',
+                          sizeMin: 1,
+                          sizeMax: 8113,
+                          colorScale: 'viridis',
+                          preserveAspect: true,
+                      },
+                setRequestedColumns: () => {},
+                summary: {
+                    format: 'arrowtiles',
+                    version: '0.2',
+                    tiling: 'quadtree-2d',
+                    archiveMaxZoom: 4,
+                    totalRows: 10_000,
+                    isLegacyV00: false,
+                    droppedColumns: [],
+                    schemaFields: extra?.xyOnly ? [] : ['num_of_tokens', 'turn', 'clusters_14'],
+                    rootBounds: { minX: -1, maxX: 1, minY: -1, maxY: 1 },
+                    stats: extra?.xyOnly
+                        ? {}
+                        : {
+                              num_of_tokens: { type: 'numeric', min: 1, max: 8113 },
+                              turn: { type: 'numeric', min: 1, max: 211 },
+                              clusters_14: { type: 'categorical', categories: ['0', '1', '2'] },
+                          },
+                    categories: extra?.xyOnly ? {} : { clusters_14: ['0', '1', '2'] },
+                    rawMetadata: { priority: { kind: 'random', seed: 42 } },
+                },
+            }) as unknown as DatasetSession;
+
+        // 1. Settings that work in the new default look keep `isAutoDefaultDensityLook = true` & `pipeline = 'optical'`,
+        //    including `size: null`!
+        const defaultLookSettings: Record<string, any>[] = [
+            { size: null },
+            { x: 'turn', y: 'num_of_tokens' },
+            { color: { field: 'num_of_tokens', scale: 'plasma', invert: true } },
+            { color: null },
+            { pointShape: 'soft' },
+            { pointSize: 2.2 },
+            { backgroundColor: '#121621' },
+            { lightBackground: true },
+            { flipY: true },
+            { exposure: 1.4 },
+            { pointOpacity: 'auto' },
+        ];
+        for (const enc of defaultLookSettings) {
+            const vs = new ViewState();
+            vs.initFromSession(makeV02Session(), undefined, enc);
+            assert.equal(
+                vs.isAutoDefaultDensityLook,
+                true,
+                `Expected default look for ${JSON.stringify(enc)}`
+            );
+            assert.equal(vs.snapshot().pipeline, 'optical');
+            assert.deepEqual(vs.snapshot().opticalTone, { fluxModel: {} });
+        }
+
+        // 2. Classic multiscale / Cartesian settings keep the old Cartesian look (and choose the
+        //    matching `'points'` vs `'mean_field'` aggregation when `aggregation` is omitted):
+        const classicPointsSettings: Record<string, any>[] = [
+            { pointShape: 'disc' },
+            { maxDiscPixels: 4_000_000 },
+            { pointOpacity: 0.1 },
+            { size: { field: 'turn', range: [1, 4] } },
+            { zoomBalance: 0.5 },
+            { aggregation: 'points' },
+        ];
+        for (const enc of classicPointsSettings) {
+            const vs = new ViewState();
+            vs.initFromSession(makeV02Session(), undefined, enc);
+            assert.equal(
+                vs.isAutoDefaultDensityLook,
+                false,
+                `Expected classic look for ${JSON.stringify(enc)}`
+            );
+            assert.equal(vs.snapshot().pipeline, 'cartesian');
+            assert.equal(vs.snapshot().aggregation, 'points');
+            assert.deepEqual([vs.snapshot().colorMin, vs.snapshot().colorMax], [1, 8113]);
+        }
+
+        const vsKernel = new ViewState();
+        vsKernel.initFromSession(makeV02Session(), undefined, { smoothingKernel: 2 });
+        assert.equal(vsKernel.isAutoDefaultDensityLook, false);
+        assert.equal(vsKernel.snapshot().pipeline, 'cartesian');
+        assert.equal(vsKernel.snapshot().aggregation, 'mean_field');
+        assert.equal(vsKernel.snapshot().smoothingKernel, 2);
+
+        // Applying `{ pointShape: 'disc' }`, `{ pointOpacity: 0.15 }`, or `{ smoothingKernel: 2 }` AFTER
+        // starting in the default look also transitions cleanly to `'cartesian'` while preserving `opticalTone`:
+        const vsDynamic = new ViewState();
+        vsDynamic.initFromSession(makeV02Session());
+        assert.equal(vsDynamic.snapshot().pipeline, 'optical');
+        vsDynamic.applyEncoding({ pointShape: 'disc' });
+        assert.equal(vsDynamic.snapshot().pipeline, 'cartesian');
+        assert.equal(vsDynamic.snapshot().aggregation, 'points');
+        assert.equal(vsDynamic.snapshot().pointShape, 'disc');
+
+        // 3. Fix 2 (`optical -> cartesian -> optical` preserves `opticalTone` on BOTH v0.2 and v0.1!):
+        vsDynamic.applyEncoding({ pipeline: 'optical' });
+        assert.equal(vsDynamic.snapshot().pipeline, 'optical');
+        assert.deepEqual(vsDynamic.snapshot().opticalTone, { fluxModel: {} });
+        assert.deepEqual([vsDynamic.snapshot().colorMin, vsDynamic.snapshot().colorMax], [5, 606]);
+
+        const v01Tone = {
+            overviewContrast: {
+                logZoomFade: [1.0, 4.0] as [number, number],
+                sizeRamp: [0.1, 0.9] as [number, number],
+                sizeGain: [0.8, 1.4] as [number, number],
+                opacityRamp: [0.0, 1.0] as [number, number],
+                opacityGain: [0.5, 1.2] as [number, number],
+            },
+        };
+        const vsV01 = new ViewState();
+        vsV01.initFromSession(makeMockSession(), {
+            name: 'v01-tone',
+            renderPipeline: 'optical',
+            defaultEncoding: {
+                color: { field: 'bp_rp', domain: [-0.5, 4.5] },
+                opticalTone: v01Tone,
+            },
+        });
+        assert.deepEqual(vsV01.snapshot().opticalTone, v01Tone);
+        vsV01.applyEncoding({ pipeline: 'cartesian' });
+        assert.equal(vsV01.snapshot().pipeline, 'cartesian');
+        assert.deepEqual(vsV01.snapshot().opticalTone, v01Tone);
+        vsV01.applyEncoding({ pipeline: 'optical' });
+        assert.equal(vsV01.snapshot().pipeline, 'optical');
+        assert.deepEqual(vsV01.snapshot().opticalTone, v01Tone);
+
+        // Explicit `opticalTone: null` still clears `opticalTone`:
+        vsV01.applyEncoding({ opticalTone: null });
+        assert.equal(vsV01.snapshot().opticalTone, null);
+
+        // 4. Fix 3 (`(x, y)`-only table with `arrowtiles build_generic` `x_u16` `[0, 100]` fallback):
+        const vsXyOnly = new ViewState();
+        vsXyOnly.initFromSession(makeV02Session({ xyOnly: true }));
+        assert.equal(vsXyOnly.isAutoDefaultDensityLook, true);
+        assert.equal(vsXyOnly.snapshot().pipeline, 'optical');
+        assert.equal(vsXyOnly.snapshot().colorField, '');
+        assert.equal(vsXyOnly.snapshot().sizeField, '');
+
+        // In Cartesian mode with `colorField === ''`, `syncToTileStore` uses `computeMode = 1` (not `2`!)
+        let syncedMode = -1;
+        vsXyOnly.applyEncoding({ pipeline: 'cartesian', aggregation: 'mean_field' });
+        vsXyOnly.syncToTileStore(
+            {
+                categoricalDictionaries: {},
+                colOrigins: {},
+                updateEncoding: (_cfg: any, _anim: boolean, patch: any) => {
+                    syncedMode = patch.computeMode;
+                    return ['xy_u16'];
+                },
+            } as any,
+            makeV02Session({ xyOnly: true }),
+            false
+        );
+        assert.equal(syncedMode, 1);
     });
 });

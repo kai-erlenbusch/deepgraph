@@ -2092,7 +2092,8 @@ export class ViewerLayer implements DeepgraphPlot {
         const activeArea = this.computeRasterizer.getActiveAreaData();
         const cfg = this.tileStore.currentConfig;
         const cf = cfg.color.field;
-        const isCat = Boolean(cf && this.tileStore.categoricalDictionaries[cf]?.length);
+        const dictLen = cf ? (this.tileStore.categoricalDictionaries[cf]?.length ?? 0) : 0;
+        const isCat = dictLen > 0;
         const hasRowFilter =
             hasNonGeoFilterClauses(this.filterResources.currentFilter) ||
             this.filterResources.hasSlotBitmask;
@@ -2123,6 +2124,7 @@ export class ViewerLayer implements DeepgraphPlot {
             ],
             sizeField: cfg.size.field ?? '',
             isCategorical: isCat,
+            categoryCount: dictLen,
             computeMode: this.tileStore.computeMode,
             isOpticalPipeline: this.tileStore.isOpticalPipeline,
             hasFluxModelConfig: Boolean(this.tileStore.opticalTone?.fluxModel),
@@ -2251,6 +2253,7 @@ export class ViewerLayer implements DeepgraphPlot {
             ],
             sizeField: eff.config.size.field ?? '',
             isCategorical: isCat,
+            categoryCount: cf ? (this.tileStore.categoricalDictionaries[cf]?.length ?? 0) : 0,
             computeMode: eff.computeMode,
             isOpticalPipeline: eff.isOpticalPipeline,
             hasFluxModelConfig: eff.hasFluxModelConfig,
@@ -2266,9 +2269,10 @@ export class ViewerLayer implements DeepgraphPlot {
             areaKind: plan.areaKind,
             sizeField: plan.effectiveSizeField,
             reqPow10: eff.fluxParams?.pow10 ?? 0,
-            colorField: cf,
+            colorField: plan.neutralSingleColor && plan.areaKind === 'mode0_split' ? '' : cf,
             colorScale: eff.config.color.range,
-            isCategoricalColor: isCat,
+            isCategoricalColor:
+                plan.neutralSingleColor && plan.areaKind === 'mode0_split' ? false : isCat,
             sampleGain: eff.fluxParams?.sampleGain ?? false,
         });
         return buildDensityInfo(plan, this.tileStore.getActivePointsCount(), totalRows, {

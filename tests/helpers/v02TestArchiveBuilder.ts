@@ -1084,3 +1084,247 @@ export function buildSmallV01Archive(totalRows = 3_000): Buffer {
   };
   return packPmtilesV3(maxZoom, metadata, pieces);
 }
+
+/**
+ * Builds two 300-row `.arrowtiles v0.2` "small towns" archives (`Z = 0..1`, `32x32` `"area"` counts):
+ * 1. `xyOnlyArchive`: ONLY `x_u16`, `y_u16`, and `row_id` (0 payload columns) WITH `arrowtiles build_generic`'s
+ *    `view: { colorField: 'x_u16', colorMin: 0, colorMax: 100, sizeField: 'x_u16' }` fallback metadata.
+ * 2. `constantColsArchive`: `const_num = 250.0` (`min === max`), single-category `const_cat = 0`
+ *    (`categories: ['Town']`), and all-NaN `empty_metric` (`null_count: 300`).
+ */
+export function buildV02SmallTownsDarkTableArchives(totalRows = 300): {
+  xyOnlyArchive: Buffer;
+  constantColsArchive: Buffer;
+  totalRows: number;
+} {
+  const maxZoom = 1;
+  const tileCapacity = 180;
+  const cells = 32;
+  const rng = makeRng(202612307);
+  const rawRows: RawPointRow[] = new Array(totalRows);
+  const hubs = [
+    [0.25, 0.30],
+    [0.52, 0.55],
+    [0.76, 0.36],
+  ];
+  for (let i = 0; i < totalRows; i++) {
+    const h = hubs[i % hubs.length];
+    const ang = rng() * Math.PI * 2;
+    const rad = Math.sqrt(rng()) * 0.14;
+    rawRows[i] = {
+      rowId: BigInt(i + 1),
+      nx: Math.min(0.95, Math.max(0.05, h[0] + Math.cos(ang) * rad)),
+      ny: Math.min(0.95, Math.max(0.05, h[1] + Math.sin(ang) * rad)),
+      idx: i,
+    };
+  }
+  const tiles = assignRowsToRandomQuadtree(rawRows, maxZoom, tileCapacity, 777);
+
+  // `0/0/0` all-rows `32x32` sparse area count grid (`{ cell: uint16, n: uint32 }`)
+  const rootCounts = new Uint32Array(cells * cells);
+  for (let i = 0; i < totalRows; i++) {
+    const ux = Math.min(65535, Math.max(0, Math.round(rawRows[i].nx * 65535)));
+    const uy = Math.min(65535, Math.max(0, Math.round(rawRows[i].ny * 65535)));
+    const cx = Math.min(cells - 1, Math.floor((ux * cells) / 65535));
+    const cy = Math.min(cells - 1, Math.floor((uy * cells) / 65535));
+    rootCounts[cy * cells + cx]++;
+  }
+  const cIdx: number[] = [];
+  const cN: number[] = [];
+  for (let c = 0; c < rootCounts.length; c++) {
+    if (rootCounts[c] > 0) {
+      cIdx.push(c);
+      cN.push(rootCounts[c]);
+    }
+  }
+  const areaGridIpc = encodeIpcPiece({
+    cell: columnFromArray(Uint16Array.from(cIdx), uint16()),
+    n: columnFromArray(Uint32Array.from(cN), uint32()),
+  });
+
+  const xyPieces: { lane: number; tileId: number; data: Uint8Array }[] = [];
+  const constPieces: { lane: number; tileId: number; data: Uint8Array }[] = [];
+  const embedModelPieces: { lane: number; tileId: number; data: Uint8Array }[] = [];
+  let placeSchema = '';
+  let rowIdSchema = '';
+  let constNumSchema = '';
+  let constCatSchema = '';
+  let emptyNumSchema = '';
+  let modelCatSchema = '';
+  let model0Count = 0;
+  let model1Count = 0;
+
+  for (const t of tiles.values()) {
+    const n = t.indices.length;
+    const tid = zxyToTileId(t.z, t.tx, t.ty);
+    const pIpc = encodeIpcPiece({
+      x_u16: columnFromArray(t.xU16, uint16()),
+      y_u16: columnFromArray(t.yU16, uint16()),
+    });
+    const rIpc = encodeIpcPiece({
+      row_id: columnFromArray(
+        BigUint64Array.from({ length: n }, (_, k) => BigInt(t.indices[k] + 1)),
+        uint64()
+      ),
+    });
+    const cnIpc = encodeIpcPiece({
+      const_num: columnFromArray(new Float32Array(n).fill(250.0), float32()),
+    });
+    const ccIpc = encodeIpcPiece({
+      const_cat: columnFromArray(new Uint8Array(n).fill(0), uint8()),
+    });
+    const enIpc = encodeIpcPiece(
+      {
+        empty_metric: columnFromArray(new Float32Array(n).fill(Number.NaN), float32()),
+      },
+      false
+    );
+    const modelCodes = Uint8Array.from({ length: n }, (_, k) => {
+      const code = t.indices[k] % 2;
+      if (code === 0) model0Count++;
+      else model1Count++;
+      return code;
+    });
+    const mcIpc = encodeIpcPiece({
+      model: columnFromArray(modelCodes, uint8()),
+    });
+    if (!placeSchema) {
+      placeSchema = pIpc.schemaBase64;
+      rowIdSchema = rIpc.schemaBase64;
+      constNumSchema = cnIpc.schemaBase64;
+      constCatSchema = ccIpc.schemaBase64;
+      emptyNumSchema = enIpc.schemaBase64;
+      modelCatSchema = mcIpc.schemaBase64;
+    }
+    xyPieces.push({ lane: 0, tileId: tid, data: pIpc.zstdBody });
+    xyPieces.push({ lane: 1, tileId: tid, data: rIpc.zstdBody });
+
+    constPieces.push({ lane: 0, tileId: tid, data: pIpc.zstdBody });
+    constPieces.push({ lane: 1, tileId: tid, data: rIpc.zstdBody });
+    constPieces.push({ lane: 2, tileId: tid, data: cnIpc.zstdBody });
+    constPieces.push({ lane: 3, tileId: tid, data: ccIpc.zstdBody });
+    constPieces.push({ lane: 4, tileId: tid, data: enIpc.zstdBody });
+
+    embedModelPieces.push({ lane: 0, tileId: tid, data: pIpc.zstdBody });
+    embedModelPieces.push({ lane: 1, tileId: tid, data: rIpc.zstdBody });
+    embedModelPieces.push({ lane: 2, tileId: tid, data: mcIpc.zstdBody });
+  }
+
+  const tid0 = zxyToTileId(0, 0, 0);
+  xyPieces.push({ lane: 2, tileId: tid0, data: areaGridIpc.zstdBody });
+  constPieces.push({ lane: 5, tileId: tid0, data: areaGridIpc.zstdBody });
+  embedModelPieces.push({ lane: 3, tileId: tid0, data: areaGridIpc.zstdBody });
+
+  const baseMeta = {
+    format: 'arrowtiles',
+    version: '0.2',
+    tiling: 'quadtree-2d',
+    required_features: ['lanes'],
+    total_rows: totalRows,
+    dropped_rows: 0,
+    dropped_columns: [],
+    tile_capacity: tileCapacity,
+    max_tile_rows: 262144,
+    nominal_max_zoom: maxZoom,
+    sampling: 'proportional',
+    priority: { kind: 'random', seed: 777 },
+    bounds: { min_x: -94.0, max_x: -90.0, min_y: 40.5, max_y: 43.5 },
+  };
+
+  const xyOnlyMeta = {
+    ...baseMeta,
+    // Exact `arrowtiles build_generic` fallback view when `payload_cols` is empty:
+    view: {
+      mode: 'Chart Mode',
+      colorField: 'x_u16',
+      colorMin: 0.0,
+      colorMax: 100.0,
+      sizeField: 'x_u16',
+      sizeMin: 0.0,
+      sizeMax: 100.0,
+      colorScale: 'viridis',
+      preserveAspect: true,
+    },
+    lanes: [
+      { name: 'place', kind: 'columns', schema: placeSchema },
+      { name: 'row_id', kind: 'columns', schema: rowIdSchema },
+      { name: 'area.0', kind: 'area', schema: areaGridIpc.schemaBase64 },
+    ],
+    area: {
+      cells,
+      grids: [{ lane: 2, sums: [] }],
+    },
+    stats: {},
+  };
+
+  const constantColsMeta = {
+    ...baseMeta,
+    view: {
+      mode: 'Chart Mode',
+      colorField: 'const_num',
+      colorMin: 250.0,
+      colorMax: 250.0,
+      sizeField: 'const_num',
+      sizeMin: 250.0,
+      sizeMax: 250.0,
+      colorScale: 'viridis',
+      preserveAspect: true,
+    },
+    lanes: [
+      { name: 'place', kind: 'columns', schema: placeSchema },
+      { name: 'row_id', kind: 'columns', schema: rowIdSchema },
+      { name: 'const_num', kind: 'columns', schema: constNumSchema },
+      { name: 'const_cat', kind: 'columns', schema: constCatSchema },
+      { name: 'empty_metric', kind: 'columns', schema: emptyNumSchema },
+      { name: 'area.0', kind: 'area', schema: areaGridIpc.schemaBase64 },
+    ],
+    area: {
+      cells,
+      grids: [{ lane: 5, sums: [] }],
+    },
+    stats: {
+      const_num: { type: 'numeric', min: 250.0, max: 250.0, null_count: 0 },
+      const_cat: {
+        type: 'categorical',
+        categories: ['Town'],
+        counts: [totalRows],
+        null_count: 0,
+      },
+    },
+  };
+
+  const embedModelMeta = {
+    ...baseMeta,
+    view: {
+      mode: 'Chart Mode',
+      colorField: 'model',
+      colorScale: 'viridis',
+      preserveAspect: true,
+    },
+    lanes: [
+      { name: 'place', kind: 'columns', schema: placeSchema },
+      { name: 'row_id', kind: 'columns', schema: rowIdSchema },
+      { name: 'model', kind: 'columns', schema: modelCatSchema },
+      { name: 'area.0', kind: 'area', schema: areaGridIpc.schemaBase64 },
+    ],
+    area: {
+      cells,
+      grids: [{ lane: 3, sums: [] }],
+    },
+    stats: {
+      model: {
+        type: 'categorical',
+        categories: ['gpt-4', 'claude-3'],
+        counts: [model0Count, model1Count],
+        null_count: 0,
+      },
+    },
+  };
+
+  return {
+    xyOnlyArchive: packPmtilesV3(maxZoom, xyOnlyMeta, xyPieces),
+    constantColsArchive: packPmtilesV3(maxZoom, constantColsMeta, constPieces),
+    embedModelArchive: packPmtilesV3(maxZoom, embedModelMeta, embedModelPieces),
+    totalRows,
+  };
+}

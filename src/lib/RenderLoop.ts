@@ -146,7 +146,8 @@ export class RenderLoop {
         const yf = cfg?.y?.field ?? '';
         const cf = cfg?.color?.field ?? '';
         const rawSf = cfg?.size?.field ?? '';
-        const isCategorical = Boolean(cf && store.categoricalDictionaries?.[cf]?.length);
+        const dictLen = cf ? (store.categoricalDictionaries?.[cf]?.length ?? 0) : 0;
+        const isCategorical = dictLen > 0;
         const hasRowFilter =
             hasNonGeoFilterClauses(activeFilter) ||
             (this.getHasActiveSlotBitmask?.() ?? false);
@@ -181,6 +182,7 @@ export class RenderLoop {
             mode2EncBounds,
             sizeField: rawSf,
             isCategorical,
+            categoryCount: dictLen,
             computeMode: store.computeMode,
             isOpticalPipeline: store.isOpticalPipeline,
             hasFluxModelConfig: Boolean(store.opticalTone?.fluxModel),
@@ -239,10 +241,11 @@ export class RenderLoop {
                 ? {
                       ...fluxParams,
                       ...sharedSpec,
+                      colorField: areaPlan.neutralSingleColor ? '' : cf,
                       areaKind: 'mode0_split',
                       sizeField: sf,
                       reqPow10: fluxParams.pow10,
-                      isCategoricalColor: isCategorical,
+                      isCategoricalColor: areaPlan.neutralSingleColor ? false : isCategorical,
                       colorMin: cfg.color.domain[0] + cOrigin,
                       colorMax: cfg.color.domain[1] + cOrigin,
                       invertColorScale: Boolean(store.invertColorScale),

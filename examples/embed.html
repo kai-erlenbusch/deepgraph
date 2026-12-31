@@ -21,13 +21,14 @@
       import { Deepgraph } from '../dist/standalone.js';
 
       const readout = document.getElementById('hit-readout');
-      const powerPreference =
-        new URLSearchParams(location.search).get('power') === 'low' ? 'low-power' : 'high-performance';
+      const params = new URLSearchParams(location.search);
+      const url = params.get('file') || '/samples/lmsys_sample.arrowtiles';
+      const powerPreference = params.get('power') === 'low' ? 'low-power' : 'high-performance';
 
       const plot = await Deepgraph.create(document.getElementById('plot'), {
-        url: '/samples/lmsys_sample.arrowtiles',
+        url,
         powerPreference,
-        encoding: { color: 'model', aggregation: 'points' },
+        encoding: { color: 'model' },
       });
 
       const meta = plot.getMetadata();

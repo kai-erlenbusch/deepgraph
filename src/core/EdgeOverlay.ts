@@ -19,6 +19,10 @@ import {
 } from './FilterGpuResources.ts';
 import type { Camera2D, Renderer } from './Renderer.ts';
 import { evaluateColorRampHex24, type TileGpuStore } from './TileGpuStore.ts';
+import {
+    NEUTRAL_DARK_BG_COLOR_HEX,
+    NEUTRAL_LIGHT_BG_COLOR_HEX,
+} from './areaDensityPlan.ts';
 
 export const MAX_EDGES_PER_LAYER = 100_000;
 export type EdgeLayerSlotName = 'static' | 'pinnedEgo' | 'hoverEgo';
@@ -1292,6 +1296,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         const colorCfg = tileStore.currentConfig.color;
         const colorField = colorCfg.field;
         if (!colorField) return null;
+        if (tileStore.isNeutralColorActive()) {
+            return tileStore.lightBackground
+                ? NEUTRAL_LIGHT_BG_COLOR_HEX
+                : NEUTRAL_DARK_BG_COLOR_HEX;
+        }
 
         const dict = tileStore.categoricalDictionaries[colorField];
         if (dict && dict.length > 0) {

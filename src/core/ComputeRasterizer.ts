@@ -605,6 +605,10 @@ fn eval_ramp(t: f32, scaleId: u32) -> vec3<f32> {
     }
     return ramp5(t, ${fmtRamp5(RAMP5_STOPS.viridis)});
 }
+
+fn eval_neutral_rgb(isLightBg: bool) -> vec3<f32> {
+    return select(vec3<f32>(0.82, 0.84, 0.86), vec3<f32>(0.22, 0.24, 0.26), isLightBg);
+}
 `;
 
         const computeShaderCode = /* wgsl */ `
@@ -627,6 +631,9 @@ ${SHARED_PCG_RTC_WGSL}
 ${sharedColormapWGSL}
 
 fn eval_color(rawVal: f32, globalX: f32, globalY: f32) -> vec3<f32> {
+    if ((u.extraFlags & 256u) != 0u) {
+        return eval_neutral_rgb((u.extraFlags & 1u) != 0u);
+    }
     let isCat = (u.flags & 4u) != 0u;
     let colorSrc = (u.flags >> 14u) & 3u;
     var val = rawVal;
@@ -1115,7 +1122,8 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
     }
     let colorSrc = (u.flags >> 14u) & 3u;
     let isCatMode = (u.mode == 1u) && ((u.flags & 4u) != 0u);
-    if (u.mode == 1u && !isCatMode && colorSrc == 0u && hasColorBuf && !(colorVal == colorVal)) {
+    let useNeutralColor = (u.extraFlags & 256u) != 0u;
+    if (u.mode == 1u && !isCatMode && !useNeutralColor && colorSrc == 0u && hasColorBuf && !(colorVal == colorVal)) {
         return;
     }
 
@@ -1169,7 +1177,9 @@ fn splat_point_impl(gid: vec3<u32>, passKind: u32) {
         let useLinPal = (u.extraFlags & 64u) != 0u;
         let isCatFlux = (u.flags & 4u) != 0u;
         var payloadRgba: vec4<f32>;
-        if (useLinPal && !isCatFlux) {
+        if (useLinPal && useNeutralColor) {
+            payloadRgba = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        } else if (useLinPal && !isCatFlux) {
             let hasColorField = (u.extraFlags & 128u) != 0u;
             var valNum = colorVal;
             if (colorSrc == 1u) {
@@ -1502,6 +1512,9 @@ fn eval_mode1_lit_and_cov(w0: u32, w1: u32, isLightBg: bool, isDiscShape: bool, 
         meanRgb = eval_ramp(meanT, (u.flags >> 8u) & 15u);
         count = f32(w0) * 0.25;
     }
+    if ((u.extraFlags & 256u) != 0u) {
+        meanRgb = eval_neutral_rgb(isLightBg);
+    }
     if (mute) {
         meanRgb = mute_rgb(meanRgb);
     }
@@ -1530,6 +1543,7 @@ fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
     let isLightBg = (u.extraFlags & 1u) != 0u;
     let isDiscShape = (u.extraFlags & 8u) != 0u;
     let isLinearFlux0 = (u.mode == 0u) && ((u.extraFlags & 32u) != 0u);
+    let useNeutralColor = (u.extraFlags & 256u) != 0u;
     let bg = palette.bgColor.rgb;
     let dimOp = clamp(filterStyle.styleParams.x, 0.0, 1.0);
     let emptyCol = select(vec4<f32>(bg, 1.0), vec4<f32>(0.0), passKind == 2u);
@@ -1554,7 +1568,9 @@ fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
             let bU = accumBuf[base4 + 2u];
             let isCat = (u.flags & 4u) != 0u;
             var col: vec3<f32>;
-            if (isCat) {
+            if (useNeutralColor) {
+                col = eval_neutral_rgb(isLightBg);
+            } else if (isCat) {
                 let meanLin = clamp(
                     vec3<f32>(f32(rU), f32(gU), f32(bU)) / f32(wU),
                     vec3<f32>(0.0),
@@ -1565,7 +1581,7 @@ fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
                 let meanT = clamp(f32(rU) / f32(gU), 0.0, 1.0);
                 col = eval_ramp(meanT, (u.flags >> 8u) & 15u);
             } else {
-                col = vec3<f32>(0.42, 0.42, 0.46);
+                col = eval_neutral_rgb(isLightBg);
             }
             let sat = palette.optStretch0.y;
             if (abs(sat - 1.0) > 1e-3) {
@@ -1595,7 +1611,11 @@ fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
             if (lum0 <= 0.0) {
                 return emptyCol;
             }
-            let hueCol = clamp(srgbFg / lum0, vec3<f32>(0.0), vec3<f32>(1.0));
+            let hueCol = select(
+                clamp(srgbFg / lum0, vec3<f32>(0.0), vec3<f32>(1.0)),
+                eval_neutral_rgb(true),
+                useNeutralColor
+            );
             let cov = pow(lum0, 0.68);
             if (passKind == 1u) {
                 return vec4<f32>(mix(bg, mute_rgb(hueCol), cov * dimOp), 1.0);
@@ -1636,7 +1656,11 @@ fn resolve_pixel_impl(fragCoord: vec4<f32>, passKind: u32) -> vec4<f32> {
         if ((u.extraFlags & 2u) != 0u) {
             meanT = 1.0 - meanT;
         }
-        let col = eval_ramp(meanT, (u.flags >> 8u) & 15u);
+        let col = select(
+            eval_ramp(meanT, (u.flags >> 8u) & 15u),
+            eval_neutral_rgb(isLightBg),
+            useNeutralColor
+        );
         let coverage = smoothstep(0.0, 2.5, f32(w1) * 0.125);
         return blend_cov_pass(bg, col, coverage, passKind);
     }
@@ -2417,14 +2441,26 @@ fn fs_fg_overlay(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f
 
         const hasRowFilter =
             hasNonGeoFilterClauses(fr.currentFilter) || fr.hasSlotBitmask;
+        const cOrigForPlan = colorField ? (tileStore.colOrigins[colorField] ?? 0) : 0;
+        const cStatForPlan = colorField ? tileStore.numericStats[colorField] : undefined;
         const areaPlan = evaluateAreaDensityPlan({
             hasDataset: true,
             xField: xAxis.field,
             yField: yAxis.field,
             colorField,
             colorScale: cfg.color.range,
+            colorDomain: [
+                cfg.color.domain[0] + cOrigForPlan,
+                cfg.color.domain[1] + cOrigForPlan,
+            ],
+            colorStatBounds: tileStore.hasLoadedStats
+                ? cStatForPlan
+                    ? [cStatForPlan.min, cStatForPlan.max]
+                    : null
+                : undefined,
             sizeField: sizeField ?? '',
             isCategorical,
+            categoryCount: dictLen,
             computeMode,
             isOpticalPipeline: isOptical,
             hasFluxModelConfig: Boolean(tileStore.opticalTone?.fluxModel),

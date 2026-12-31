@@ -50,6 +50,8 @@ export interface AreaDensityPlanInput {
     mode2EncBounds?: readonly [number, number] | null;
     sizeField: string;
     isCategorical: boolean;
+    /** Optional dictionary size for `colorField` (`<= 1` single-category columns use neutral single colour). */
+    categoryCount?: number;
     computeMode: number;
     isOpticalPipeline: boolean;
     /** Whether `opticalTone?.fluxModel` is configured (even if rejected due to negative `size` min). */
@@ -69,6 +71,7 @@ export interface AreaDensityPlan {
     isOrthoSpatial: boolean;
     baseSpatialReady: boolean;
     gainOnly: boolean;
+    neutralSingleColor: boolean;
     hasRowFilter: boolean;
     rawSizeField: string;
     effectiveSizeField: string;
@@ -118,6 +121,9 @@ export function isOrthoSpatialFieldPair(xField: string, yField: string): boolean
     );
 }
 
+export const NEUTRAL_DARK_BG_COLOR_HEX = 0xd1d6db;
+export const NEUTRAL_LIGHT_BG_COLOR_HEX = 0x383d42;
+
 export function isConstantColorScale(
     colorScale: ColorScaleName | CustomColorStops | string | ReadonlyArray<number> | undefined
 ): boolean {
@@ -128,6 +134,29 @@ export function isConstantColorScale(
         if (((colorScale[i] >>> 0) & 0xffffff) !== first) return false;
     }
     return true;
+}
+
+export function isNeutralSingleColorConfig(params: {
+    colorField: string;
+    colorScale?: ColorScaleName | CustomColorStops | string | ReadonlyArray<number>;
+    colorDomain?: readonly [number, number];
+    isCategorical?: boolean;
+    hasNumericStats?: boolean;
+    categoryCount?: number;
+}): boolean {
+    if (isConstantColorScale(params.colorScale)) return false;
+    const cf = params.colorField;
+    if (!cf) return true;
+    if (params.isCategorical || (params.categoryCount ?? 0) > 0) {
+        return false;
+    }
+    if (
+        params.colorDomain != null &&
+        Math.abs(params.colorDomain[1] - params.colorDomain[0]) < 1e-12
+    ) {
+        return true;
+    }
+    return false;
 }
 
 export function formatDensityMessage(reason: DensityReason): string {
@@ -146,6 +175,7 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
             isOrthoSpatial: false,
             baseSpatialReady: false,
             gainOnly: false,
+            neutralSingleColor: false,
             hasRowFilter: input.hasRowFilter,
             rawSizeField,
             effectiveSizeField: rawSizeField,
@@ -172,7 +202,16 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
     const fp = input.fluxParams;
     const gainOnly = fp !== null && fp.pow10 === 0 && Boolean(fp.sampleGain);
     const cat = input.catalog ?? null;
-    const constantColor = !input.isCategorical && isConstantColorScale(input.colorScale);
+    const neutralSingleColor = isNeutralSingleColorConfig({
+        colorField: input.colorField,
+        colorScale: input.colorScale,
+        colorDomain: input.colorDomain,
+        hasNumericStats:
+            input.colorStatBounds !== undefined ? input.colorStatBounds !== null : undefined,
+        categoryCount: input.categoryCount ?? (input.isCategorical ? 2 : 0),
+    });
+    const constantColor =
+        neutralSingleColor || (!input.isCategorical && isConstantColorScale(input.colorScale));
     const mode0ColorField = constantColor ? '' : input.colorField;
 
     const hasDirectSizeMatch = !cat
@@ -195,7 +234,7 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
 
     const canColorUseMode0Area =
         fp !== null &&
-        (!input.isCategorical || (fp.pow10 === 0 && Boolean(fp.sampleGain)));
+        (constantColor || !input.isCategorical || (fp.pow10 === 0 && Boolean(fp.sampleGain)));
     const hasEffectiveMode0Match =
         !cat ||
         (fp !== null &&
@@ -294,6 +333,7 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
             densityReason = 'missing_summary_lane';
         } else if (
             Boolean(input.colorField) &&
+            !constantColor &&
             input.colorStatBounds != null &&
             ((input.colorDomain != null &&
                 (Math.min(input.colorDomain[0], input.colorDomain[1]) >
@@ -321,6 +361,7 @@ export function evaluateAreaDensityPlan(input: AreaDensityPlanInput): AreaDensit
         isOrthoSpatial,
         baseSpatialReady,
         gainOnly,
+        neutralSingleColor,
         hasRowFilter: input.hasRowFilter,
         rawSizeField,
         effectiveSizeField,

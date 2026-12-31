@@ -960,5 +960,63 @@ describe('areaDensityPlan — Shared "area" eligibility, activeAreaData matching
         );
         assert.equal(logFluxSmoothClippedPlan.densityKind, 'estimate');
         assert.equal(logFluxSmoothClippedPlan.densityReason, 'clipped_color_domain');
+
+        // 4. Neutral single-colour views (`colorField: ''` and constant numeric `colorDomain: [250, 250]`)
+        //    need NO colour sum lane even under `sampleGain: false`, while categorical columns (`categoryCount >= 1`)
+        //    and un-statted non-zero-span numeric columns (`domain: [0, 8]`) preserve their palette/ramp colours:
+        const countOnlyCatalog = {
+            hasAnyAreaGrids: true,
+            hasMode2AreaMatch: () => false,
+            hasMode0SplitAreaMatch: (_sf: string, _p10: number, cf: string) => cf === '',
+        };
+        for (const neutralOverride of [
+            { colorField: '', isCategorical: false, categoryCount: 0 },
+            {
+                colorField: 'const_num',
+                isCategorical: false,
+                colorDomain: [250, 250] as [number, number],
+                colorStatBounds: [250, 250] as [number, number],
+            },
+        ]) {
+            const p = evaluateAreaDensityPlan(
+                baseInput({
+                    ...neutralOverride,
+                    sizeField: '',
+                    fluxParams: { pow10: 0, sampleGain: false },
+                    catalog: countOnlyCatalog,
+                })
+            );
+            assert.equal(p.neutralSingleColor, true);
+            assert.equal(p.expectedAreaColorColumn, '');
+            assert.equal(p.densityKind, 'exact');
+            assert.equal(p.densityReason, 'area_counts_and_sums');
+        }
+        assert.equal(
+            evaluateAreaDensityPlan(
+                baseInput({
+                    colorField: 'language',
+                    isCategorical: true,
+                    categoryCount: 1,
+                    sizeField: '',
+                    fluxParams: { pow10: 0, sampleGain: 'local' },
+                    catalog: countOnlyCatalog,
+                })
+            ).neutralSingleColor,
+            false
+        );
+        assert.equal(
+            evaluateAreaDensityPlan(
+                baseInput({
+                    colorField: 'link_count',
+                    isCategorical: false,
+                    colorDomain: [0, 8],
+                    colorStatBounds: null,
+                    sizeField: '',
+                    fluxParams: { pow10: 0, sampleGain: 'local' },
+                    catalog: countOnlyCatalog,
+                })
+            ).neutralSingleColor,
+            false
+        );
     });
 });

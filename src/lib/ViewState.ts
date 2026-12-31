@@ -46,6 +46,35 @@ const AUTO_DOMAIN_COLOR_SNAPSHOTS = new WeakMap<
     { field: string; domain: [number, number] }
 >();
 
+function hasClassicModeEncoding(
+    enc: DeepgraphEncoding | ViewOptionsPatch | undefined
+): boolean {
+    if (!enc) return false;
+    if (enc.pipeline === 'cartesian') return true;
+    if (enc.aggregation !== undefined) return true;
+    if ('size' in enc && enc.size !== undefined && enc.size !== null) return true;
+    if ('sizeField' in enc && Boolean(enc.sizeField)) return true;
+    if (enc.pointShape === 'disc') return true;
+    if (enc.maxDiscPixels !== undefined) return true;
+    if (enc.pointOpacity !== undefined && enc.pointOpacity !== 'auto') return true;
+    if (enc.smoothingKernel !== undefined) return true;
+    if (enc.zoomBalance !== undefined) return true;
+    return false;
+}
+
+function prefersPointsAggregation(
+    enc: DeepgraphEncoding | ViewOptionsPatch | undefined
+): boolean {
+    if (!enc) return false;
+    if (enc.pointShape === 'disc') return true;
+    if (enc.maxDiscPixels !== undefined) return true;
+    if (enc.pointOpacity !== undefined && enc.pointOpacity !== 'auto') return true;
+    if ('size' in enc && enc.size !== undefined && enc.size !== null) return true;
+    if ('sizeField' in enc && Boolean(enc.sizeField)) return true;
+    if (enc.zoomBalance !== undefined) return true;
+    return false;
+}
+
 export function formatColorBoundValue(val: number): string {
     if (!Number.isFinite(val)) return String(val);
     if (Object.is(val, -0) || Math.abs(val) < 1e-12) return '0';
@@ -241,7 +270,8 @@ export class ViewState {
     ): void {
         const { summary, embeddedView } = session;
         const schemaFields = summary.schemaFields;
-        const defaultField = schemaFields.length > 0 ? schemaFields[0] : 'x_u16';
+        const hasPayloadCols = schemaFields.length > 0;
+        const defaultField = hasPayloadCols ? schemaFields[0] : '';
 
         const rawPrio = (summary.rawMetadata as Record<string, any> | undefined)?.priority;
         const isRandomPriority =
@@ -252,13 +282,14 @@ export class ViewState {
         const hasPresetModeOverride =
             preset?.renderPipeline !== undefined ||
             preset?.defaultEncoding?.pipeline !== undefined ||
-            preset?.defaultEncoding?.aggregation !== undefined ||
-            preset?.defaultEncoding?.size !== undefined ||
-            preset?.defaultEncoding?.opticalTone !== undefined;
+            preset?.defaultEncoding?.opticalTone !== undefined ||
+            hasClassicModeEncoding(preset?.defaultEncoding);
         const hasUserModeOverride =
             encodingOverride?.pipeline !== undefined ||
-            encodingOverride?.aggregation !== undefined ||
-            encodingOverride?.size !== undefined;
+            encodingOverride?.opticalTone !== undefined ||
+            hasClassicModeEncoding(encodingOverride);
+        const wouldAutoDensityWithoutUser =
+            hasAnyAreaGrids && isRandomPriority && !hasPresetModeOverride;
 
         this.boundSession = session;
         this.lastKnownStats = summary.stats as Record<
@@ -267,11 +298,7 @@ export class ViewState {
         >;
         this.lastKnownCategories = summary.categories;
         this.isSessionRandomPriority = isRandomPriority;
-        this.autoDefaultDensityLook =
-            hasAnyAreaGrids &&
-            isRandomPriority &&
-            !hasPresetModeOverride &&
-            !hasUserModeOverride;
+        this.autoDefaultDensityLook = wouldAutoDensityWithoutUser && !hasUserModeOverride;
 
         this.pipeline = this.autoDefaultDensityLook
             ? 'optical'
@@ -289,15 +316,23 @@ export class ViewState {
             const s = summary.stats[f];
             return s && s.type !== 'categorical' && Number.isFinite(s[k]) ? s[k] : undefined;
         };
-        const initialColorField = embeddedView.colorField || defaultField;
-        const initialSizeField = embeddedView.sizeField || defaultField;
-        const cMinStat = statNum(initialColorField, 'min');
-        const cMaxStat = statNum(initialColorField, 'max');
+        const rawEmbeddedColor = embeddedView.colorField || '';
+        const initialColorField =
+            !hasPayloadCols && (rawEmbeddedColor === 'x_u16' || rawEmbeddedColor === 'y_u16')
+                ? ''
+                : rawEmbeddedColor || defaultField;
+        const rawEmbeddedSize = embeddedView.sizeField || '';
+        const initialSizeField =
+            !hasPayloadCols && (rawEmbeddedSize === 'x_u16' || rawEmbeddedSize === 'y_u16')
+                ? ''
+                : rawEmbeddedSize || defaultField;
+        const cMinStat = initialColorField ? statNum(initialColorField, 'min') : undefined;
+        const cMaxStat = initialColorField ? statNum(initialColorField, 'max') : undefined;
 
         this.colorField = initialColorField;
-        this.colorMin = embeddedView.colorMin ?? cMinStat ?? 0.0;
-        this.colorMax = embeddedView.colorMax ?? cMaxStat ?? 100.0;
-        if (this.autoDefaultDensityLook) {
+        this.colorMin = initialColorField ? (embeddedView.colorMin ?? cMinStat ?? 0.0) : 0.0;
+        this.colorMax = initialColorField ? (embeddedView.colorMax ?? cMaxStat ?? 100.0) : 0.0;
+        if (this.autoDefaultDensityLook && initialColorField) {
             if (
                 embeddedView.colorMin !== undefined &&
                 embeddedView.colorMax !== undefined &&
@@ -343,6 +378,22 @@ export class ViewState {
         if (preset?.defaultEncoding?.aggregation === undefined) {
             const isInitialCategorical = Boolean(summary.categories[this.colorField]);
             this.aggregation = isInitialCategorical ? 'points' : 'mean_field';
+            if (
+                wouldAutoDensityWithoutUser &&
+                hasUserModeOverride &&
+                encodingOverride?.aggregation === undefined &&
+                encodingOverride?.pipeline !== 'optical' &&
+                encodingOverride?.opticalTone === undefined
+            ) {
+                if (
+                    encodingOverride?.smoothingKernel !== undefined &&
+                    encodingOverride.pointShape !== 'disc'
+                ) {
+                    this.aggregation = 'mean_field';
+                } else if (prefersPointsAggregation(encodingOverride)) {
+                    this.aggregation = 'points';
+                }
+            }
         }
 
         if (encodingOverride) {
@@ -417,7 +468,6 @@ export class ViewState {
         const effStats = stats ?? this.getActiveStatsMap();
         const effCategories = categories ?? this.getActiveCategoriesMap();
 
-        const prevPipeline = this.pipeline;
         if (encoding.pipeline !== undefined) {
             this.pipeline = encoding.pipeline;
         }
@@ -505,7 +555,9 @@ export class ViewState {
                     this.colorScale = Array.isArray(obj.scale) ? [...obj.scale] : obj.scale;
                 }
                 if (obj?.invert !== undefined) this.invertScale = obj.invert;
-                if (obj?.domain) {
+                if (!nextF) {
+                    this.hasUserColorDomain = false;
+                } else if (obj?.domain) {
                     [this.colorMin, this.colorMax] = obj.domain;
                     const autoSnap = AUTO_DOMAIN_COLOR_SNAPSHOTS.get(obj);
                     const isUnmodifiedAutoSnapshot =
@@ -576,13 +628,30 @@ export class ViewState {
             if (encoding.pipeline === undefined && this.pipeline === 'optical') {
                 this.pipeline = 'cartesian';
             }
+        } else if (
+            encoding.pointShape === 'disc' &&
+            encoding.smoothingKernel === undefined
+        ) {
+            this.aggregation = 'points';
         }
         if (
-            prevPipeline === 'optical' &&
-            this.pipeline === 'cartesian' &&
-            encoding.opticalTone === undefined
+            this.autoDefaultDensityLook &&
+            this.pipeline === 'optical' &&
+            encoding.pipeline === undefined &&
+            encoding.opticalTone === undefined &&
+            hasClassicModeEncoding(encoding)
         ) {
-            this.opticalTone = null;
+            this.pipeline = 'cartesian';
+            if (encoding.aggregation === undefined) {
+                if (
+                    encoding.smoothingKernel !== undefined &&
+                    encoding.pointShape !== 'disc'
+                ) {
+                    this.aggregation = 'mean_field';
+                } else if (prefersPointsAggregation(encoding)) {
+                    this.aggregation = 'points';
+                }
+            }
         }
         this.applyCommonOpts(encoding);
         this.syncAutoColorDomain();
@@ -591,7 +660,27 @@ export class ViewState {
     public patch(patch: ViewOptionsPatch): void {
         if (patch.pipeline !== undefined) this.pipeline = patch.pipeline;
         if (patch.detailOffset !== undefined) this.detailOffset = patch.detailOffset;
-        if (patch.aggregation !== undefined) this.aggregation = patch.aggregation;
+        if (patch.aggregation !== undefined) {
+            this.aggregation = patch.aggregation;
+        } else if (patch.pointShape === 'disc' && patch.smoothingKernel === undefined) {
+            this.aggregation = 'points';
+        }
+        if (
+            this.autoDefaultDensityLook &&
+            this.pipeline === 'optical' &&
+            patch.pipeline === undefined &&
+            patch.opticalTone === undefined &&
+            hasClassicModeEncoding(patch)
+        ) {
+            this.pipeline = 'cartesian';
+            if (patch.aggregation === undefined) {
+                if (patch.smoothingKernel !== undefined && patch.pointShape !== 'disc') {
+                    this.aggregation = 'mean_field';
+                } else if (prefersPointsAggregation(patch)) {
+                    this.aggregation = 'points';
+                }
+            }
+        }
         if (patch.xField !== undefined) {
             const nextX = normalizeSpatialField(patch.xField, 'x_u16');
             if (nextX !== this.xField) {
@@ -940,22 +1029,30 @@ export class ViewState {
         const isColorCategorical = Boolean(
             tileStore.categoricalDictionaries?.[this.colorField]
         );
-        const computeMode = isOptical
-            ? 0
-            : !isColorCategorical && this.aggregation === 'mean_field'
-              ? 2
-              : 1;
-
-        const mapped = this.resolveAxisMapping(session);
-        const origins = session.colOrigins ?? {};
-        tileStore.colOrigins = { ...origins };
         const numStats: Record<string, { min: number; max: number }> = {};
         for (const [k, st] of Object.entries(session.summary.stats)) {
             if (st && st.type !== 'categorical' && Number.isFinite(st.min) && Number.isFinite(st.max)) {
                 numStats[k] = { min: st.min, max: st.max };
             }
         }
+        const hasNumericColorStats =
+            this.colorField === 'x_u16' ||
+            this.colorField === 'y_u16' ||
+            Boolean(numStats[this.colorField]);
+        const computeMode = isOptical
+            ? 0
+            : Boolean(this.colorField) &&
+                !isColorCategorical &&
+                hasNumericColorStats &&
+                this.aggregation === 'mean_field'
+              ? 2
+              : 1;
+
+        const mapped = this.resolveAxisMapping(session);
+        const origins = session.colOrigins ?? {};
+        tileStore.colOrigins = { ...origins };
         tileStore.numericStats = numStats;
+        tileStore.hasLoadedStats = true;
         tileStore.archiveTotalRows = session.summary.totalRows ?? 0;
         const rawPrio = (session.summary.rawMetadata as Record<string, any> | undefined)?.priority;
         tileStore.isRandomPriority = Boolean(

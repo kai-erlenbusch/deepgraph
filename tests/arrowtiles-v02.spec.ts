@@ -10,6 +10,7 @@ import {
   buildNoAreaV02Archive,
   buildShopSalesV02Archive,
   buildSmallV01Archive,
+  buildV02SmallTownsDarkTableArchives,
 } from './helpers/v02TestArchiveBuilder.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -10450,6 +10451,602 @@ test.describe('Step 2A — Mode 2 Mean-Field "area" Grids (SPEC.md §7.5, Off-Ma
       expect(finalGpu.liveBuffers).toBe(0);
       expect(finalGpu.liveTextures).toBe(0);
       expect(finalGpu.liveBytes).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await rangeSrv.close();
+    }
+  });
+
+  test('Part 3 review fixes (2026-12-30_07_AUDIT): Section 3 settings behavior, optical<->cartesian tone preservation (v0.1 & v0.2), neutral light/dark single-colour tables & examples/embed.html v0.2 default look', async ({
+    page,
+  }) => {
+    test.setTimeout(120000);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
+    page.on('console', (m) => {
+      if (m.type() === 'error' && !m.text().includes('favicon.ico')) {
+        consoleErrors.push(m.text());
+      }
+    });
+
+    const shopArch = buildShopSalesV02Archive(12_000, {
+      defaultColorField: 'revenue',
+    });
+    const townsArch = buildV02SmallTownsDarkTableArchives(300);
+    const v01Buf = fs.readFileSync(path.join(FIXTURES_DIR, 'real_builder_v01.arrowtiles'));
+
+    const rangeSrv = await attachSameOriginRangeRouter(page);
+    const shopUrl = rangeSrv.registerBuffer('shop_fix_test.arrowtiles', shopArch.archive);
+    const xyUrl = rangeSrv.registerBuffer('towns_xy_only.arrowtiles', townsArch.xyOnlyArchive);
+    const constUrl = rangeSrv.registerBuffer(
+      'towns_const_cols.arrowtiles',
+      townsArch.constantColsArchive
+    );
+    const embedModelUrl = rangeSrv.registerBuffer(
+      'embed_v02_model.arrowtiles',
+      townsArch.embedModelArchive
+    );
+    const v01Url = rangeSrv.registerBuffer('real_v01.arrowtiles', v01Buf);
+
+    try {
+      await page.route('**/__part3_audit_fixes.html', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:0;background:#0e1015"><div id="stage" style="width:640px;height:420px"></div></body></html>`,
+        });
+      });
+      await page.goto('/__part3_audit_fixes.html', { waitUntil: 'domcontentloaded' });
+
+      const res = await page.evaluate(
+        async ({ shopUrl, xyUrl, constUrl, v01Url, pref }) => {
+          const { installGpuStatsInstrumentation, getGpuStats } = await import(
+            '/tests/helpers/gpuStats.ts'
+          );
+          installGpuStatsInstrumentation();
+          const { Deepgraph } = await import('/src/index.ts');
+          const { INTERNAL_DIAGNOSTICS } = await import('/src/lib/diagnostics.ts');
+          const stage = document.getElementById('stage')!;
+
+          const waitPlotSettled = async (plot: any, expectArea: boolean) => {
+            const diag = plot[INTERNAL_DIAGNOSTICS]();
+            const tm = diag.getTileManager();
+            const st = diag.tileStore;
+            const cr = plot.computeRasterizer;
+            const rl = plot.renderLoop;
+            await new Promise((r) => requestAnimationFrame(r));
+            const deadline = performance.now() + 12000;
+            while (performance.now() < deadline) {
+              const shown = st.slots.filter((s: any) => s?.visible && s.activeRows > 0);
+              const dInfo = plot.getDensityInfo();
+              const areaOk = !expectArea || dInfo.kind === 'exact' || dInfo.kind === 'estimate';
+              if (
+                !st.isTransitioning &&
+                !st.hasPendingLanesState &&
+                st.isDiscScaleSettled !== false &&
+                !rl.hasPendingUpdates &&
+                shown.length > 0 &&
+                (!tm ||
+                  (!tm.cacheChanged &&
+                    tm.loadingTiles.size === 0 &&
+                    tm.queue.size === 0 &&
+                    tm.queue.pending === 0 &&
+                    !tm.hasPendingColumnAppends &&
+                    !tm.hasPendingAreaWork)) &&
+                areaOk
+              ) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            for (const sl of st.slots) {
+              if (sl) sl.spawnTime = -10.0;
+            }
+            cr.autoExpSolved = false;
+            rl.markDirty();
+            await new Promise((r) =>
+              requestAnimationFrame(() => requestAnimationFrame(r))
+            );
+          };
+
+          const readPixels = (plot: any, includePng = false) => {
+            const diag = plot[INTERNAL_DIAGNOSTICS]();
+            const st = diag.tileStore;
+            const cr = plot.computeRasterizer;
+            const rw = plot.rendererWrapper;
+            const rl = plot.renderLoop;
+            const projCtx = rl.getProjectionContexts(plot.session).current;
+            cr.render(rw.camera, st, undefined, projCtx);
+            cr.render(rw.camera, st, undefined, projCtx);
+            const c = stage.querySelector('canvas') as HTMLCanvasElement;
+            const oc = document.createElement('canvas');
+            oc.width = c.width;
+            oc.height = c.height;
+            const ctx = oc.getContext('2d')!;
+            ctx.drawImage(c, 0, 0);
+            return {
+              w: oc.width,
+              h: oc.height,
+              data: ctx.getImageData(0, 0, oc.width, oc.height).data,
+              pngDataUrl: includePng ? oc.toDataURL('image/png') : '',
+            };
+          };
+
+          const diffPixels = (a: Uint8ClampedArray, b: Uint8ClampedArray, tol = 0) => {
+            let changed = 0;
+            let maxStep = 0;
+            for (let i = 0; i < a.length; i += 4) {
+              const dr = Math.abs(a[i] - b[i]);
+              const dg = Math.abs(a[i + 1] - b[i + 1]);
+              const db = Math.abs(a[i + 2] - b[i + 2]);
+              const m = Math.max(dr, dg, db);
+              if (m > tol) changed++;
+              if (m > maxStep) maxStep = m;
+            }
+            return { changed, maxStep };
+          };
+
+          // ===================================================================
+          // 1. Fix 1 & All Section 3 `docs/API.md` settings:
+          // ===================================================================
+          // 1a. `size: null` MUST NOT turn off the new default look:
+          const plotSizeNull = await Deepgraph.create(stage, {
+            url: shopUrl,
+            powerPreference: pref,
+            encoding: { size: null },
+          });
+          await waitPlotSettled(plotSizeNull, true);
+          const vsSizeNull = plotSizeNull.getViewState();
+          const densSizeNull = plotSizeNull.getDensityInfo();
+          const pxDefaultBase = readPixels(plotSizeNull);
+
+          // Settings that work IN the default look (`exposure`, `pointSize`, `flipY`, `color`, `backgroundColor`/`lightBackground`, `x`/`y`):
+          plotSizeNull.setEncoding({ exposure: 2.2 });
+          await waitPlotSettled(plotSizeNull, true);
+          const diffExposure = diffPixels(pxDefaultBase.data, readPixels(plotSizeNull).data, 4);
+
+          plotSizeNull.setEncoding({ exposure: 'auto', pointSize: 2.6 });
+          await waitPlotSettled(plotSizeNull, true);
+          const diffPointSize = diffPixels(pxDefaultBase.data, readPixels(plotSizeNull).data, 4);
+
+          plotSizeNull.setEncoding({ pointSize: 1.0, flipY: true });
+          await waitPlotSettled(plotSizeNull, true);
+          const diffFlipY = diffPixels(pxDefaultBase.data, readPixels(plotSizeNull).data, 4);
+
+          plotSizeNull.setEncoding({
+            flipY: false,
+            color: { field: 'revenue', scale: 'turbo', domain: [10, 500], invert: true },
+          });
+          await waitPlotSettled(plotSizeNull, true);
+          const vsColorInDefault = plotSizeNull.getViewState();
+          const diffColorInDefault = diffPixels(
+            pxDefaultBase.data,
+            readPixels(plotSizeNull).data,
+            8
+          );
+
+          plotSizeNull.setEncoding({
+            color: 'revenue',
+            backgroundColor: '#f8fafc',
+            lightBackground: true,
+          });
+          await waitPlotSettled(plotSizeNull, true);
+          const vsBgInDefault = plotSizeNull.getViewState();
+          const diffBgInDefault = diffPixels(pxDefaultBase.data, readPixels(plotSizeNull).data, 32);
+
+          plotSizeNull.setEncoding({
+            backgroundColor: null,
+            lightBackground: false,
+            x: 'items',
+            y: 'profit',
+          });
+          // Skip 2s axis transition directly to target coordinates for deterministic check:
+          const stDefault = plotSizeNull[INTERNAL_DIAGNOSTICS]().tileStore;
+          stDefault.transitionStartTime = performance.now() - 5000;
+          await waitPlotSettled(plotSizeNull, false);
+          const vsAxesInDefault = plotSizeNull.getViewState();
+          const diffAxesInDefault = diffPixels(
+            pxDefaultBase.data,
+            readPixels(plotSizeNull).data,
+            8
+          );
+
+          plotSizeNull.setEncoding({ x: null, y: null });
+          stDefault.transitionStartTime = performance.now() - 5000;
+          await waitPlotSettled(plotSizeNull, true);
+
+          // ===================================================================
+          // 2. Fix 2 — `optical -> cartesian -> optical` preserves `opticalTone` & picture (`0` pixel diffs!)
+          // ===================================================================
+          const pxV02BeforeSwitch = readPixels(plotSizeNull);
+          plotSizeNull.setEncoding({ pipeline: 'cartesian' });
+          await waitPlotSettled(plotSizeNull, false);
+          const vsV02Away = plotSizeNull.getViewState();
+          plotSizeNull.setEncoding({ pipeline: 'optical' });
+          await waitPlotSettled(plotSizeNull, true);
+          const vsV02Back = plotSizeNull.getViewState();
+          const densV02Back = plotSizeNull.getDensityInfo();
+          const pxV02AfterBack = readPixels(plotSizeNull);
+          const v02RoundTripDiff = diffPixels(pxV02BeforeSwitch.data, pxV02AfterBack.data, 0);
+          plotSizeNull.destroy();
+
+          // Classic-look settings on v0.2 (`pointShape: 'disc'`, `maxDiscPixels`, `pointOpacity`, `smoothingKernel`, `size`, `zoomBalance`, `aggregation`):
+          const plotDisc = await Deepgraph.create(stage, {
+            url: shopUrl,
+            powerPreference: pref,
+            encoding: { pointShape: 'disc', pointSize: 3.0 },
+          });
+          await waitPlotSettled(plotDisc, false);
+          const vsDisc = plotDisc.getViewState();
+          const pxDisc = readPixels(plotDisc);
+          plotDisc.setEncoding({ pointShape: 'soft' });
+          await waitPlotSettled(plotDisc, false);
+          const diffDiscVsSoft = diffPixels(pxDisc.data, readPixels(plotDisc).data, 4);
+
+          plotDisc.setEncoding({ pointShape: 'disc', pointSize: 5.0, maxDiscPixels: 10_000 });
+          await waitPlotSettled(plotDisc, false);
+          const pxDiscCap4 = readPixels(plotDisc);
+          plotDisc.setEncoding({ maxDiscPixels: null });
+          await waitPlotSettled(plotDisc, false);
+          const diffMaxDiscPixels = diffPixels(pxDiscCap4.data, readPixels(plotDisc).data, 8);
+          plotDisc.destroy();
+
+          const plotSizezb = await Deepgraph.create(stage, {
+            url: shopUrl,
+            powerPreference: pref,
+            encoding: { size: { field: 'items', range: [0.5, 1.5] }, zoomBalance: 0.0 },
+          });
+          await waitPlotSettled(plotSizezb, false);
+          const vsSizeNonNull = plotSizezb.getViewState();
+          const pxSizeSmall = readPixels(plotSizezb);
+          plotSizezb.setEncoding({ size: { field: 'items', range: [2.0, 9.0] } });
+          await waitPlotSettled(plotSizezb, false);
+          const diffSizeRange = diffPixels(pxSizeSmall.data, readPixels(plotSizezb).data, 4);
+
+          plotSizezb.setViewport({ zoom: plotSizezb.getViewport().zoom * 4.0 });
+          await waitPlotSettled(plotSizezb, false);
+          const pxZb0 = readPixels(plotSizezb);
+          plotSizezb.setEncoding({ zoomBalance: 1.0 });
+          await waitPlotSettled(plotSizezb, false);
+          const diffZoomBalance = diffPixels(pxZb0.data, readPixels(plotSizezb).data, 4);
+          plotSizezb.destroy();
+
+          const plotAgg = await Deepgraph.create(stage, {
+            url: shopUrl,
+            powerPreference: pref,
+            encoding: { aggregation: 'points' },
+          });
+          await waitPlotSettled(plotAgg, false);
+          const vsAggPoints = plotAgg.getViewState();
+          const pxAggPoints = readPixels(plotAgg);
+          plotAgg.setEncoding({ aggregation: 'mean_field' });
+          await waitPlotSettled(plotAgg, true);
+          const diffAggregation = diffPixels(pxAggPoints.data, readPixels(plotAgg).data, 8);
+          plotAgg.destroy();
+
+          const plotOp = await Deepgraph.create(stage, {
+            url: shopUrl,
+            powerPreference: pref,
+            encoding: { pointOpacity: 0.06 },
+          });
+          await waitPlotSettled(plotOp, false);
+          const vsOp = plotOp.getViewState();
+          const pxOpLow = readPixels(plotOp);
+          plotOp.setEncoding({ pointOpacity: 0.95 });
+          await waitPlotSettled(plotOp, false);
+          const diffPointOpacity = diffPixels(pxOpLow.data, readPixels(plotOp).data, 8);
+          plotOp.destroy();
+
+          const plotKernel = await Deepgraph.create(stage, {
+            url: shopUrl,
+            powerPreference: pref,
+            encoding: { smoothingKernel: 0 },
+          });
+          await waitPlotSettled(plotKernel, true);
+          const vsKernel = plotKernel.getViewState();
+          const pxKernel0 = readPixels(plotKernel);
+          plotKernel.setEncoding({ smoothingKernel: 2 });
+          await waitPlotSettled(plotKernel, true);
+          const diffSmoothingKernel = diffPixels(pxKernel0.data, readPixels(plotKernel).data, 4);
+          plotKernel.destroy();
+
+          // Fix 2 on `.arrowtiles 0.1` with custom `opticalTone`:
+          const customV01Tone = {
+            overviewContrast: {
+              logZoomFade: [1.0, 5.0] as [number, number],
+              sizeRamp: [0.0, 1.0] as [number, number],
+              sizeGain: [1.8, 2.4] as [number, number],
+              opacityRamp: [0.0, 1.0] as [number, number],
+              opacityGain: [2.2, 3.0] as [number, number],
+            },
+          };
+          const plotV01 = await Deepgraph.create(stage, {
+            url: v01Url,
+            powerPreference: pref,
+            encoding: {
+              pipeline: 'optical',
+              color: { field: 'val_f32', scale: 'turbo' },
+              size: { field: 'sort_val' },
+              opticalTone: customV01Tone,
+            },
+          });
+          await waitPlotSettled(plotV01, false);
+          const pxV01Before = readPixels(plotV01);
+          plotV01.setEncoding({ pipeline: 'cartesian' });
+          await waitPlotSettled(plotV01, false);
+          plotV01.setEncoding({ pipeline: 'optical' });
+          await waitPlotSettled(plotV01, false);
+          const vsV01Back = plotV01.getViewState();
+          const pxV01After = readPixels(plotV01);
+          const v01RoundTripDiff = diffPixels(pxV01Before.data, pxV01After.data, 0);
+          plotV01.destroy();
+
+          // ===================================================================
+          // 3. Fix 3 — Dark tables (`(x, y)`-only, constant numeric, single-category, all-null, `color: null`)
+          // ===================================================================
+          const measureForegroundStats = (
+            img: Uint8ClampedArray,
+            bgRgb: [number, number, number]
+          ) => {
+            let fgCount = 0;
+            let maxLum = 0;
+            let minLum = 255;
+            let purplePixels = 0;
+            let maxChannelSpread = 0;
+            for (let i = 0; i < img.length; i += 4) {
+              const r = img[i];
+              const g = img[i + 1];
+              const b = img[i + 2];
+              const distBg = Math.max(
+                Math.abs(r - bgRgb[0]),
+                Math.abs(g - bgRgb[1]),
+                Math.abs(b - bgRgb[2])
+              );
+              if (distBg >= 24) {
+                fgCount++;
+                const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                if (lum > maxLum) maxLum = lum;
+                if (lum < minLum) minLum = lum;
+                // Viridis(0) dark purple has R~68, G~1, B~84 (G << R and G << B):
+                if (b - g > 35 && r - g > 25) purplePixels++;
+                const spread = Math.max(r, g, b) - Math.min(r, g, b);
+                if (spread > maxChannelSpread) maxChannelSpread = spread;
+              }
+            }
+            return { fgCount, maxLum, minLum, purplePixels, maxChannelSpread };
+          };
+
+          const plotXy = await Deepgraph.create(stage, {
+            url: xyUrl,
+            powerPreference: pref,
+          });
+          await waitPlotSettled(plotXy, true);
+          const vsXyDark = plotXy.getViewState();
+          const densXyDark = plotXy.getDensityInfo();
+          const pxXyDark = readPixels(plotXy, true);
+          const statsXyDark = measureForegroundStats(pxXyDark.data, [17, 17, 17]);
+
+          plotXy.setEncoding({ lightBackground: true, backgroundColor: '#ffffff' });
+          await waitPlotSettled(plotXy, true);
+          const pxXyWhite = readPixels(plotXy, true);
+          const statsXyWhite = measureForegroundStats(pxXyWhite.data, [255, 255, 255]);
+          plotXy.destroy();
+
+          const plotConst = await Deepgraph.create(stage, {
+            url: constUrl,
+            powerPreference: pref,
+          });
+          await waitPlotSettled(plotConst, true);
+          const pxConstNumDark = readPixels(plotConst, true);
+          const statsConstNumDark = measureForegroundStats(pxConstNumDark.data, [17, 17, 17]);
+
+          plotConst.setEncoding({ color: 'const_cat' });
+          await waitPlotSettled(plotConst, true);
+          const statsConstCatDark = measureForegroundStats(
+            readPixels(plotConst).data,
+            [17, 17, 17]
+          );
+
+          plotConst.setEncoding({ color: 'empty_metric' });
+          await waitPlotSettled(plotConst, true);
+          const statsAllNullDark = measureForegroundStats(
+            readPixels(plotConst).data,
+            [17, 17, 17]
+          );
+
+          plotConst.setEncoding({
+            pipeline: 'optical',
+            color: null,
+            lightBackground: true,
+            backgroundColor: '#ffffff',
+          });
+          await waitPlotSettled(plotConst, true);
+          const pxColorNullWhite = readPixels(plotConst, true);
+          const statsColorNullWhite = measureForegroundStats(
+            pxColorNullWhite.data,
+            [255, 255, 255]
+          );
+          plotConst.destroy();
+
+          return {
+            vsSizeNull,
+            densSizeNull,
+            diffExposure,
+            diffPointSize,
+            diffFlipY,
+            vsColorInDefault,
+            diffColorInDefault,
+            vsBgInDefault,
+            diffBgInDefault,
+            vsAxesInDefault,
+            diffAxesInDefault,
+            vsV02Away,
+            vsV02Back,
+            densV02Back,
+            v02RoundTripDiff,
+            vsDisc,
+            diffDiscVsSoft,
+            diffMaxDiscPixels,
+            vsSizeNonNull,
+            diffSizeRange,
+            diffZoomBalance,
+            vsAggPoints,
+            diffAggregation,
+            vsOp,
+            diffPointOpacity,
+            vsKernel,
+            diffSmoothingKernel,
+            vsV01Back,
+            v01RoundTripDiff,
+            vsXyDark,
+            densXyDark,
+            statsXyDark,
+            statsXyWhite,
+            statsConstNumDark,
+            statsConstCatDark,
+            statsAllNullDark,
+            statsColorNullWhite,
+            xyDarkPng: pxXyDark.pngDataUrl,
+            xyWhitePng: pxXyWhite.pngDataUrl,
+            constNumDarkPng: pxConstNumDark.pngDataUrl,
+            colorNullWhitePng: pxColorNullWhite.pngDataUrl,
+            gpu: getGpuStats(),
+          };
+        },
+        {
+          shopUrl,
+          xyUrl,
+          constUrl,
+          v01Url,
+          pref: expectedPowerPref,
+        }
+      );
+
+      // Fix 1 & Section 3 settings assertions:
+      expect(res.vsSizeNull.pipeline).toBe('optical');
+      expect(Boolean(res.vsSizeNull.opticalTone?.fluxModel)).toBe(true);
+      expect(res.densSizeNull.kind).toBe('exact');
+      expect(res.diffExposure.changed).toBeGreaterThan(200);
+      expect(res.diffPointSize.changed).toBeGreaterThan(200);
+      expect(res.diffFlipY.changed).toBeGreaterThan(200);
+      expect(res.vsColorInDefault.pipeline).toBe('optical');
+      expect(res.diffColorInDefault.changed).toBeGreaterThan(200);
+      expect(res.vsBgInDefault.pipeline).toBe('optical');
+      expect(res.vsBgInDefault.lightBackground).toBe(true);
+      expect(res.diffBgInDefault.changed).toBeGreaterThan(10_000);
+      expect(res.vsAxesInDefault.pipeline).toBe('optical');
+      expect(res.diffAxesInDefault.changed).toBeGreaterThan(200);
+
+      expect(res.vsDisc.pipeline).toBe('cartesian');
+      expect(res.vsDisc.aggregation).toBe('points');
+      expect(res.vsDisc.pointShape).toBe('disc');
+      expect(res.diffDiscVsSoft.changed).toBeGreaterThan(100);
+      expect(res.diffMaxDiscPixels.changed).toBeGreaterThan(100);
+
+      expect(res.vsSizeNonNull.pipeline).toBe('cartesian');
+      expect(res.vsSizeNonNull.aggregation).toBe('points');
+      expect(res.diffSizeRange.changed).toBeGreaterThan(100);
+      expect(res.diffZoomBalance.changed).toBeGreaterThan(50);
+
+      expect(res.vsAggPoints.pipeline).toBe('cartesian');
+      expect(res.vsAggPoints.aggregation).toBe('points');
+      expect(res.diffAggregation.changed).toBeGreaterThan(100);
+
+      expect(res.vsOp.pipeline).toBe('cartesian');
+      expect(res.vsOp.aggregation).toBe('points');
+      expect(res.diffPointOpacity.changed).toBeGreaterThan(500);
+
+      expect(res.vsKernel.pipeline).toBe('cartesian');
+      expect(res.vsKernel.aggregation).toBe('mean_field');
+      expect(res.diffSmoothingKernel.changed).toBeGreaterThan(100);
+
+      // Fix 2 assertions (`0` changed pixels on BOTH v0.2 and v0.1 after `optical -> cartesian -> optical`):
+      expect(res.vsV02Away.pipeline).toBe('cartesian');
+      expect(res.vsV02Back.pipeline).toBe('optical');
+      expect(Boolean(res.vsV02Back.opticalTone?.fluxModel)).toBe(true);
+      expect(res.densV02Back.kind).toBe('exact');
+      expect(res.v02RoundTripDiff.changed).toBe(0);
+
+      expect(res.vsV01Back.pipeline).toBe('optical');
+      expect(Boolean(res.vsV01Back.opticalTone?.overviewContrast)).toBe(true);
+      expect(res.v01RoundTripDiff.changed).toBe(0);
+
+      // Fix 3 assertions (300 small towns clearly visible in neutral light/dark colour, 0 dark-purple pixels):
+      expect(res.vsXyDark.colorField).toBe('');
+      expect(res.densXyDark.kind).toBe('exact');
+      for (const sDark of [
+        res.statsXyDark,
+        res.statsConstNumDark,
+        res.statsAllNullDark,
+      ]) {
+        expect(sDark.fgCount).toBeGreaterThan(150);
+        expect(sDark.maxLum).toBeGreaterThan(145);
+        expect(sDark.purplePixels).toBe(0);
+        expect(sDark.maxChannelSpread).toBeLessThanOrEqual(20);
+      }
+      // Single-category categorical column renders its bright Tableau `#4e79a7` legend blue (0 Viridis purple):
+      expect(res.statsConstCatDark.fgCount).toBeGreaterThan(150);
+      expect(res.statsConstCatDark.maxLum).toBeGreaterThan(110);
+      expect(res.statsConstCatDark.purplePixels).toBe(0);
+      for (const sWhite of [res.statsXyWhite, res.statsColorNullWhite]) {
+        expect(sWhite.fgCount).toBeGreaterThan(150);
+        expect(sWhite.minLum).toBeLessThan(120);
+        expect(sWhite.purplePixels).toBe(0);
+        expect(sWhite.maxChannelSpread).toBeLessThanOrEqual(20);
+      }
+
+      expect(res.gpu.liveDevices).toBe(0);
+      expect(res.gpu.liveBuffers).toBe(0);
+      expect(res.gpu.liveBytes).toBe(0);
+
+      // Optional PNG proof write to disk (plain fs.writeFileSync, never printed as base64):
+      const fixProofDir = process.env.DEEPGRAPH_PART3_FIX_PROOF_DIR;
+      if (fixProofDir) {
+        fs.mkdirSync(fixProofDir, { recursive: true });
+        const savePng = (name: string, dataUrl: string) => {
+          const b64 = dataUrl.replace(/^data:image\/png;base64,/, '');
+          fs.writeFileSync(path.join(fixProofDir, name), Buffer.from(b64, 'base64'));
+        };
+        savePng('part3_fix3_300towns_xy_only_dark.png', res.xyDarkPng);
+        savePng('part3_fix3_300towns_xy_only_white.png', res.xyWhitePng);
+        savePng('part3_fix3_300towns_const_num_dark.png', res.constNumDarkPng);
+        savePng('part3_fix3_300towns_color_null_white.png', res.colorNullWhitePng);
+      }
+
+      // 4. Verify `examples/embed.html` renders `.arrowtiles v0.2` (with `"area"` grids) in the new default density-accurate look!
+      const powerQuery = allowDgpu ? 'high' : 'low';
+      await page.goto(
+        `/examples/embed.html?file=${encodeURIComponent(embedModelUrl)}&power=${powerQuery}`,
+        { waitUntil: 'domcontentloaded' }
+      );
+      await page.waitForFunction(
+        () => Boolean((window as any).__embedPlot?.getMetadata()?.version === '0.2'),
+        null,
+        { timeout: 15000 }
+      );
+      const embedV02State = await page.evaluate(async () => {
+        const plot = (window as any).__embedPlot;
+        const deadline = performance.now() + 10000;
+        while (performance.now() < deadline) {
+          if (plot.getDensityInfo().kind === 'exact') break;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const vs = plot.getViewState();
+        const dens = plot.getDensityInfo();
+        plot.destroy();
+        return {
+          pipeline: vs.pipeline,
+          hasFluxModel: Boolean(vs.opticalTone?.fluxModel),
+          densityKind: dens.kind,
+        };
+      });
+      expect(embedV02State.pipeline).toBe('optical');
+      expect(embedV02State.hasFluxModel).toBe(true);
+      expect(embedV02State.densityKind).toBe('exact');
+
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {

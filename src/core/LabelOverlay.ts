@@ -16,6 +16,10 @@ import {
     evaluateColorRampHex24,
     type TileGpuStore,
 } from './TileGpuStore.ts';
+import {
+    NEUTRAL_DARK_BG_COLOR_HEX,
+    NEUTRAL_LIGHT_BG_COLOR_HEX,
+} from './areaDensityPlan.ts';
 
 const DEFAULT_FIT_ZOOM = 1.61;
 const DEFAULT_MAX_VISIBLE = 28;
@@ -170,6 +174,11 @@ function resolveAutoPillColorHex(
     const colorCfg = tileStore.currentConfig.color;
     const field = colorCfg.field;
     if (!attrs || !field || field === 'x_u16' || field === 'y_u16') return null;
+    if (tileStore.isNeutralColorActive()) {
+        return tileStore.lightBackground
+            ? NEUTRAL_LIGHT_BG_COLOR_HEX
+            : NEUTRAL_DARK_BG_COLOR_HEX;
+    }
     const raw = attrs[field];
     if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
     const dict = tileStore.categoricalDictionaries[field];
